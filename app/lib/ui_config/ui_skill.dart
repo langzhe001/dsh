@@ -47,15 +47,6 @@ const guideSkillName = 'dsh-go-guide';
 /// and turns a symptom into a redacted environment summary / issue draft.
 const supportSkillName = 'dsh-go-support';
 
-/// Uses the same report, prompt and checked adapter as companion light mode.
-const companionAdaptSkillName = 'companion-adapt';
-
-/// The fifth: turns a clawd-on-desk theme into an importable pet pack. The converter
-/// and its friends ship as text next to SKILL.md (app/tool/pet_theme_convert.py is
-/// the source of truth) and are written to the skill folder's scripts/ so the agent
-/// can run them on the host.
-const petThemeSkillName = 'pet-theme';
-
 /// The full manual for visual replies (```dsh-ui cards, ```dsh-app mini apps).
 /// Installed whatever the 可视化回复 setting: a folder the app wrote is never
 /// taken back, so the setting gates it in the skill's own `whenToUse` and in
@@ -191,8 +182,6 @@ final extraSkillLoadersProvider = Provider<List<UiSkillBundleLoader>>((ref) {
     // Before the companion skills: iOS and HarmonyOS do not take those, and a
     // refused one can end the batch.
     () => loadUiSkillBundle(null, visualSkillName),
-    () => loadUiSkillBundle(null, companionAdaptSkillName),
-    () => loadUiSkillBundle(null, petThemeSkillName),
   ];
 });
 

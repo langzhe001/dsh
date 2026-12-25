@@ -444,11 +444,11 @@ void main() {
       final edited = harness.client.creates.last;
       await harness.controller.requestPendingAbandonment();
       await harness.controller.confirmPendingAbandonment(harness.state.abandonOffer!);
-      expect(harness.controller.setPreview(const WorkshopPreviewInput.petIdle()), isTrue);
+      expect(harness.controller.setPreview(WorkshopPreviewInput.themePng(workshopPng(2, 3))), isTrue);
       expect(harness.controller.setInput(harness.state.input.copyWith(rightsConfirmed: true)), isTrue);
       await harness.controller.prepare();
       await harness.controller.submit();
-      expect(harness.client.creates.last.metadata.previewSource, 'pet-idle');
+      expect(harness.client.creates.last.metadata.previewSource, 'theme-preview');
       expect(harness.client.creates.last.metadata.sha256, edited.metadata.sha256);
       expect(harness.client.creates.last.requestId, isNot(edited.requestId));
       expect(harness.client.creates, hasLength(4));

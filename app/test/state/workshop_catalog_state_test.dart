@@ -26,7 +26,7 @@ void main() {
       await stateSignal(entered, pending);
       final state = container.read(workshopCatalogProvider);
       expect(state.snapshot!.stale, isTrue);
-      expect(state.items.single.entry.metadata.identity, 'pet/cat');
+      expect(state.items.single.entry.metadata.identity, 'theme/cat');
       expect(state.localStateKnown, isFalse);
       expect(state.loading, isFalse);
       expect(state.refreshing, isTrue);
@@ -153,16 +153,17 @@ void main() {
       expect(container.read(workshopCatalogProvider).visibleItems, contains(original));
       controller.setQuery('golden');
       expect(container.read(workshopCatalogProvider).visibleItems, [original]);
-      controller.setKind(WorkshopKindFilter.companion);
+      controller.setKind(WorkshopKindFilter.theme);
       expect(container.read(workshopCatalogProvider).visibleItems, isEmpty);
       controller.setQuery('');
-      expect(container.read(workshopCatalogProvider).visibleItems.single.entry.metadata.kind, 'companion');
-      expect(container.read(workshopItemProvider('pet/cat')), same(original));
-      expect(container.read(workshopItemProvider('companion/model'))!.unavailable, 'workshop_companion_disabled');
-      expect(container.read(workshopItemProvider('pet/new-app'))!.unavailable, 'workshop_min_app');
+      expect(container.read(workshopCatalogProvider).visibleItems.map((e) => e.entry.metadata.id),
+        containsAll(['cat', 'new-app', 'withdrawn']));
+      expect(container.read(workshopItemProvider('theme/cat')), same(original));
+      expect(container.read(workshopItemProvider('companion/model'))!.unavailable, 'workshop_unsupported_kind');
+      expect(container.read(workshopItemProvider('theme/new-app'))!.unavailable, 'workshop_min_app');
       expect(container.read(workshopItemProvider('future/unknown'))!.unavailable, 'workshop_unsupported_kind');
-      expect(container.read(workshopItemProvider('pet/withdrawn'))!.unavailable, 'workshop_version_withdrawn');
-      expect(container.read(workshopItemProvider('pet/absent')), isNull);
+      expect(container.read(workshopItemProvider('theme/withdrawn'))!.unavailable, 'workshop_version_withdrawn');
+      expect(container.read(workshopItemProvider('theme/absent')), isNull);
     } finally { container.dispose(); }
   });
 
@@ -174,7 +175,7 @@ void main() {
     try {
       final controller = container.read(workshopCatalogProvider.notifier);
       await controller.ready;
-      expect(container.read(workshopCatalogProvider).items.single.entry.metadata.identity, 'pet/cat');
+      expect(container.read(workshopCatalogProvider).items.single.entry.metadata.identity, 'theme/cat');
       expect(container.read(workshopCatalogProvider).localStateKnown, isFalse);
       expect(container.read(workshopCatalogProvider).localError, 'workshop_storage');
       packages.list = null;
@@ -279,12 +280,12 @@ void main() {
     }
 
     final cat = richEntry(
-      kind: 'pet',
+      kind: 'theme',
       id: 'pixel-neko',
       zh: '小橘猫',
       en: 'Orange Neko',
       author: 'Alice',
-      category: 'animal',
+      category: 'other',
       description: '一只会打呼噜的橘猫',
       tags: ['治愈', '猫'],
     );
@@ -299,7 +300,7 @@ void main() {
       tags: ['纸墨', '衬线'],
     );
     final companion = richEntry(
-      kind: 'companion',
+      kind: 'theme',
       id: 'starlight-live2d',
       zh: '星野',
       en: 'Starlight',
@@ -330,16 +331,16 @@ void main() {
 
       // Category & tag filtering + resetting mismatched category/tag on kind switch.
       controller.resetFilters();
-      controller.setKind(WorkshopKindFilter.pet);
-      controller.setCategory('animal');
+      controller.setKind(WorkshopKindFilter.theme);
+      controller.setCategory('other');
       controller.setTag('猫');
       expect(container.read(workshopCatalogProvider).visibleItems.map((e) => e.entry.metadata.id), ['pixel-neko']);
 
-      controller.setKind(WorkshopKindFilter.theme);
+      controller.setKind(WorkshopKindFilter.all);
       final afterSwitch = container.read(workshopCatalogProvider);
-      expect(afterSwitch.category, isNull, reason: 'animal category is invalid for theme');
-      expect(afterSwitch.tag, isNull, reason: 'no theme carries tag 猫');
-      expect(afterSwitch.visibleItems.map((e) => e.entry.metadata.id), ['cobalt-codex']);
+      expect(afterSwitch.category, 'other');
+      expect(afterSwitch.tag, '猫');
+      expect(afterSwitch.visibleItems.map((e) => e.entry.metadata.id), ['pixel-neko']);
 
       // Detail-sheet tag tap clears narrower filters and filters globally by tag.
       controller.selectTagFromDetail('治愈');
@@ -383,11 +384,11 @@ void main() {
       'generatedAt': '2026-12-10T00:00:00.000Z',
       'features': {'uploads': true, 'companion': true},
       'entries': [
-        makeJson(kind: 'pet', id: 'small-alpha', size: 1024, publishedAt: '2026-12-01T00:00:00.000Z'),
+        makeJson(kind: 'theme', id: 'small-alpha', size: 1024, publishedAt: '2026-12-01T00:00:00.000Z'),
         makeJson(kind: 'theme', id: 'small-beta', size: 2048, publishedAt: '2026-12-05T00:00:00.000Z'),
       ],
       'largeEntries': [
-        makeJson(kind: 'companion', id: 'big-star', size: 32 * 1024 * 1024, publishedAt: '2026-12-09T00:00:00.000Z'),
+        makeJson(kind: 'theme', id: 'big-star', size: 32 * 1024 * 1024, publishedAt: '2026-12-09T00:00:00.000Z'),
       ],
       'withdrawn': <Object?>[],
     };
@@ -399,9 +400,9 @@ void main() {
     final stats = MarketStatsSnapshot(
       generatedAt: DateTime.utc(2026, 12, 10),
       workshop: const {
-        'pet/small-alpha': ItemEngagementStats(downloads: 500, likes: 10, recentScore: 20),
+        'theme/small-alpha': ItemEngagementStats(downloads: 500, likes: 10, recentScore: 20),
         'theme/small-beta': ItemEngagementStats(downloads: 100, likes: 80, recentScore: 50),
-        'companion/big-star': ItemEngagementStats(downloads: 300, likes: 120, recentScore: 200),
+        'theme/big-star': ItemEngagementStats(downloads: 300, likes: 120, recentScore: 200),
       },
     );
 

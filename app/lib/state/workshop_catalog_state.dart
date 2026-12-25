@@ -9,7 +9,7 @@ import '../workshop/workshop_repository.dart';
 import 'market_stats.dart';
 import 'workshop_dependencies.dart';
 
-enum WorkshopKindFilter { all, pet, companion, theme }
+enum WorkshopKindFilter { all, theme }
 
 const _unchanged = Object();
 
@@ -125,6 +125,7 @@ class WorkshopCatalogState {
 
   bool _matches(WorkshopItemState item, {required String search, required String? activeTag}) {
     final metadata = item.entry.metadata;
+    if (!metadata.supported) return false;
     if (kind != WorkshopKindFilter.all && metadata.kind != kind.name) return false;
     if (category != null && metadata.category != category) return false;
     if (activeTag != null && activeTag.isNotEmpty && !metadata.tags.any((t) => t.toLowerCase() == activeTag)) {

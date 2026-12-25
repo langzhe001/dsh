@@ -25,12 +25,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/star_prompt.dart';
-import '../../state/workshop_account_state.dart';
-import '../../whale_island/whale_island_dna.dart' show WhaleIslandDna;
-import '../../whale_island/whale_island_preview_cache.dart';
-import '../whale_island/whale_island_stage_sheet.dart' show showWhaleIslandStageSheet;
 import '../common/app_dialog.dart';
-import '../settings/stargazer_plaque.dart' show WhaleIslandCoverThumbnail;
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 
@@ -186,8 +181,6 @@ class StarPromptDialog extends StatelessWidget {
                   style: theme.textTheme.bodyMedium?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(height: 14),
-                const _WhaleIslandStarInviteCard(),
-                const SizedBox(height: 14),
                 FilledButton.icon(
                   key: const ValueKey('star-go'),
                   style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10)),
@@ -221,122 +214,6 @@ class StarPromptDialog extends StatelessWidget {
   }
 }
 
-/// Compact `GlassSurface` Whale Island 3D cabin preview card embedded inside
-/// [StarPromptDialog], letting people explore the 360° diorama before starring.
-class _WhaleIslandStarInviteCard extends ConsumerWidget {
-  const _WhaleIslandStarInviteCard();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final account = ref.watch(workshopAccountProvider);
-    final signedIn = account.phase == WorkshopAccountPhase.signedIn;
-    // The island this person would get, and the snapshot the 360° stage saved
-    // of it if they have already looked around.
-    final dna = WhaleIslandDna.previewFor(
-      githubId: signedIn ? account.id : null,
-      login: signedIn ? account.login : null,
-    );
-    final cachedPreview = ref
-        .watch(whaleIslandPreviewBytesProvider(WhaleIslandPreviewKey(dnaHash: dna.dnaHash, serialNo: null, starLit: false)))
-        .value;
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final surfaces = DshSurfaces.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final l10n = context.l10n;
-    final cardStyle = dark
-        ? null
-        : surfaces.card.copyWith(
-            fill: scheme.surfaceContainerLow.withValues(alpha: 0.78),
-            fallbackFill: scheme.surfaceContainerLow,
-            hairline: surfaces.card.hairline.withValues(alpha: 0.10),
-          );
-    return GlassSurface(
-      key: const ValueKey('star-whale-island-preview'),
-      tier: GlassTier.card,
-      borderRadius: AppShape.radiusMd,
-      style: cardStyle,
-      padding: const EdgeInsets.all(10),
-      onTap: () {
-        Feel.tap();
-        unawaited(showWhaleIslandStageSheet(context));
-      },
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              WhaleIslandCoverThumbnail(
-                theme: dna.theme,
-                cachedPreview: cachedPreview,
-                width: 68,
-                height: 48,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      l10n.whaleIslandStarPromptCardTitle,
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w600,
-                        height: 1.3,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      l10n.whaleIslandStarPromptCardSub,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        height: 1.3,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerRight,
-            child: GlassSurface(
-              key: const ValueKey('star-whale-island-preview-btn'),
-              tier: GlassTier.pill,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(AppIcons.generating, size: 12, color: scheme.primary),
-                  const SizedBox(width: 4),
-                  Flexible(
-                    child: Text(
-                      l10n.whaleIslandStarPromptPreviewBtn,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.primary,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 2),
-                  Icon(AppIcons.disclosure, size: 12, color: scheme.primary),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// [text] centred, its lines as even as the width allows (CSS's `text-wrap:
-/// balance`): laid out in the narrowest width that keeps its number of lines,
-/// so a title never leaves 「啦~」 alone on its second line.
 class BalancedText extends StatelessWidget {
   const BalancedText(this.text, {super.key, this.style});
 

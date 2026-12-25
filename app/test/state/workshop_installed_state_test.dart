@@ -12,7 +12,7 @@ import 'workshop_state_support.dart';
 void main() {
   test('local rows appear while catalog networking is still pending', () async {
     final healthy = stateInstalled();
-    final brokenPack = stateInstalled(id: 'broken', issue: 'workshop_pet_not_a_pack');
+    final brokenPack = stateInstalled(id: 'broken', issue: 'workshop_theme_not_a_pack');
     const issue = WorkshopInstallationIssue(localId: 'user:untrusted', issue: 'workshop_install_record');
     final packages = StatePackages()..rows = [healthy, brokenPack, issue];
     final client = StateClient();
@@ -30,7 +30,7 @@ void main() {
       expect(rows.map((row) => row.local), [healthy, brokenPack, issue]);
       expect(rows.map((row) => row.canUninstall), [true, true, false]);
       expect(rows.every((row) => !row.remoteKnown), isTrue);
-      expect(rows[1].localIssue, 'workshop_pet_not_a_pack');
+      expect(rows[1].localIssue, 'workshop_theme_not_a_pack');
       expect(rows[2].remoteUnavailable, isNull);
       expect(rows[2].publicEntry, isNull);
     } finally {
@@ -42,7 +42,7 @@ void main() {
   });
 
   test('without a Worker a trusted broken pack remains removable', () async {
-    final entry = stateInstalled(issue: 'workshop_pet_not_a_pack');
+    final entry = stateInstalled(issue: 'workshop_theme_not_a_pack');
     final packages = StatePackages()..rows = [entry];
     final client = StateClient();
     final notices = <({WorkshopInstalled item, bool removed})>[];
@@ -93,7 +93,7 @@ void main() {
   });
 
   test('local issues stay separate from withdrawal disabled and other-origin states', () async {
-    final withdrawn = stateInstalled(issue: 'workshop_pet_not_a_pack');
+    final withdrawn = stateInstalled(issue: 'workshop_theme_not_a_pack');
     final companion = stateInstalled(kind: 'companion', id: 'model');
     final other = stateInstalled(id: 'other', origin: otherStateOrigin);
     const issue = WorkshopInstallationIssue(localId: 'user:bad-receipt', issue: 'workshop_install_record');
@@ -109,10 +109,10 @@ void main() {
       await container.read(workshopCatalogProvider.notifier).ready;
       await controller.refresh();
       final state = container.read(workshopInstalledProvider), rows = state.rows;
-      expect(rows[0].localIssue, 'workshop_pet_not_a_pack');
+      expect(rows[0].localIssue, 'workshop_theme_not_a_pack');
       expect(rows[0].installedWithdrawn, isTrue);
       expect(rows[0].updateAvailable, isTrue);
-      expect(rows[1].remoteUnavailable, 'workshop_companion_disabled');
+      expect(rows[1].remoteUnavailable, 'workshop_not_found');
       expect(rows[2].remoteUnavailable, 'workshop_other_origin');
       expect(rows[2].publicEntry, isNull);
       expect(rows.take(3).every((row) => row.canUninstall), isTrue);

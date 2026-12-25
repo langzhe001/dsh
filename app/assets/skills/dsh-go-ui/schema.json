@@ -77,15 +77,6 @@
       "not": { "required": ["accentPreset", "accent"] },
       "additionalProperties": false
     },
-    "pet": {
-      "type": "object",
-      "properties": {
-        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
-        "position": { "$ref": "#/$defs/petPosition" },
-        "quiet": { "type": "boolean" }
-      },
-      "additionalProperties": false
-    },
     "shortcuts": {
       "type": "array",
       "maxItems": 20,
@@ -147,14 +138,13 @@
     },
     "themeMode": { "enum": ["system", "light", "dark"] },
     "accentPreset": { "enum": ["mist", "daiqing", "dusk", "turquoise", "amber", "graphite"] },
-    "petPosition": { "enum": ["top-left", "top-right", "bottom-left", "bottom-right"] },
     "seatMode": { "enum": ["native", "island", "web", "hidden"] },
     "page": {
       "enum": [
         "session-detail", "artifacts", "files", "terminal", "export", "jobs", "plan-goal", "skills",
         "subagents", "reference", "schedules", "permission", "agent-presets", "models", "subagent-settings",
         "agent-loop", "shell-settings", "web-search", "plugins", "plugin-inventory", "cordis", "agent-team",
-        "cot-translation", "voice-input", "forum", "community", "ds-bot", "share-profile", "search",
+        "cot-translation", "voice-input", "ds-bot", "share-profile", "search",
         "notifications", "workspaces", "general", "account", "remote", "phone", "system-actions", "engine", "diagnostics", "web",
         "new-chat", "settings"
       ]

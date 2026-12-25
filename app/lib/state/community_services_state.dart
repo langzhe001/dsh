@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 一项可单独开关的社区/作者服务。
-enum CommunityService { market, workshop, share, forum, social, remoteServer, updateMirror }
+enum CommunityService { market, workshop, share, remoteServer, updateMirror }
 
 const _masterKey = 'community_master';
 
@@ -13,8 +13,6 @@ String _keyFor(CommunityService service) => switch (service) {
   CommunityService.market => 'community_market',
   CommunityService.workshop => 'community_workshop',
   CommunityService.share => 'community_share',
-  CommunityService.forum => 'community_forum',
-  CommunityService.social => 'community_social',
   CommunityService.remoteServer => 'community_remote_server',
   CommunityService.updateMirror => 'community_update_mirror',
 };
@@ -26,8 +24,6 @@ class CommunityServices {
     this.market = false,
     this.workshop = false,
     this.share = false,
-    this.forum = false,
-    this.social = false,
     this.remoteServer = false,
     this.updateMirror = false,
     this.loaded = false,
@@ -38,8 +34,6 @@ class CommunityServices {
   final bool market;
   final bool workshop;
   final bool share;
-  final bool forum;
-  final bool social;
   final bool remoteServer;
   final bool updateMirror;
 
@@ -51,8 +45,6 @@ class CommunityServices {
     CommunityService.market => market,
     CommunityService.workshop => workshop,
     CommunityService.share => share,
-    CommunityService.forum => forum,
-    CommunityService.social => social,
     CommunityService.remoteServer => remoteServer,
     CommunityService.updateMirror => updateMirror,
   };
@@ -65,8 +57,6 @@ class CommunityServices {
     bool? market,
     bool? workshop,
     bool? share,
-    bool? forum,
-    bool? social,
     bool? remoteServer,
     bool? updateMirror,
     bool? loaded,
@@ -75,8 +65,6 @@ class CommunityServices {
     market: market ?? this.market,
     workshop: workshop ?? this.workshop,
     share: share ?? this.share,
-    forum: forum ?? this.forum,
-    social: social ?? this.social,
     remoteServer: remoteServer ?? this.remoteServer,
     updateMirror: updateMirror ?? this.updateMirror,
     loaded: loaded ?? this.loaded,
@@ -86,8 +74,6 @@ class CommunityServices {
     CommunityService.market => copyWith(market: value),
     CommunityService.workshop => copyWith(workshop: value),
     CommunityService.share => copyWith(share: value),
-    CommunityService.forum => copyWith(forum: value),
-    CommunityService.social => copyWith(social: value),
     CommunityService.remoteServer => copyWith(remoteServer: value),
     CommunityService.updateMirror => copyWith(updateMirror: value),
   };
@@ -99,15 +85,12 @@ class CommunityServices {
       other.market == market &&
       other.workshop == workshop &&
       other.share == share &&
-      other.forum == forum &&
-      other.social == social &&
       other.remoteServer == remoteServer &&
       other.updateMirror == updateMirror &&
       other.loaded == loaded;
 
   @override
-  int get hashCode =>
-      Object.hash(master, market, workshop, share, forum, social, remoteServer, updateMirror, loaded);
+  int get hashCode => Object.hash(master, market, workshop, share, remoteServer, updateMirror, loaded);
 }
 
 class CommunityServicesController extends Notifier<CommunityServices> {
@@ -128,8 +111,6 @@ class CommunityServicesController extends Notifier<CommunityServices> {
         market: prefs.getBool(_keyFor(CommunityService.market)) ?? false,
         workshop: prefs.getBool(_keyFor(CommunityService.workshop)) ?? false,
         share: prefs.getBool(_keyFor(CommunityService.share)) ?? false,
-        forum: prefs.getBool(_keyFor(CommunityService.forum)) ?? false,
-        social: prefs.getBool(_keyFor(CommunityService.social)) ?? false,
         remoteServer: prefs.getBool(_keyFor(CommunityService.remoteServer)) ?? false,
         updateMirror: prefs.getBool(_keyFor(CommunityService.updateMirror)) ?? false,
         loaded: true,

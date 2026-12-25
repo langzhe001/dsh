@@ -1,4 +1,3 @@
-import 'package:dsh_app/pets/pet_state.dart';
 import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/live_activity_state.dart';
@@ -13,11 +12,11 @@ const _activity = LiveActivity(
   text: 'Private request',
   chip: '待确认',
   publicText: 'DSH 等你确认',
-  mood: PetStateName.notification,
-  target: PetTarget(HostRef.ssh('lab'), 'root'),
+  mood: 'notification',
+  target: LiveTarget('{"kind":"ssh","id":"lab"}', 'root'),
   eventId: 'e1',
 );
-const _push = LivePush(enabled: true, packId: 'pet', activity: _activity);
+const _push = LivePush(enabled: true, activity: _activity);
 
 class _Push extends Notifier<LivePush> {
   @override
@@ -125,7 +124,6 @@ void main() {
     expect(calls.map((c) => c.method), ['live', 'live']);
     expect(calls[0].arguments, {
       'enabled': true,
-      'packId': 'pet',
       'activity': {
         'kind': 'waiting',
         'title': 'Private conversation',
@@ -138,7 +136,7 @@ void main() {
         'eventId': 'e1',
       },
     });
-    expect((calls[0].arguments as Map).keys.toList(), ['enabled', 'packId', 'activity']);
+    expect((calls[0].arguments as Map).keys.toList(), ['enabled', 'activity']);
     expect(((calls[0].arguments as Map)['activity'] as Map).keys.toList(), [
       'kind',
       'title',
@@ -185,7 +183,7 @@ void main() {
       try {
         container.listen<void>(liveActivityBridgeProvider, (_, _) {});
         expect(channel.pushes, [_push]);
-        container.read(_pushProvider.notifier).set(const LivePush(enabled: true, packId: 'pet', activity: _activity));
+        container.read(_pushProvider.notifier).set(const LivePush(enabled: true, activity: _activity));
         await container.pump();
         expect(channel.pushes, [_push]);
         container.read(_pushProvider.notifier).set(const LivePush(enabled: true));

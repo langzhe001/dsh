@@ -51,7 +51,7 @@ jobs:
       startup_policy: ${{ (steps.scope.outputs.all == 'true' || steps.filter.outputs.startup_policy == 'true') && !startsWith(github.head_ref, 'pro/') }}
       packages: ${{ (steps.scope.outputs.all == 'true' || steps.filter.outputs.packages == 'true') && !startsWith(github.head_ref, 'pro/') }}
       # The packages whose tests a pull request runs; a push (or an empty file list) runs all four.
-      dart_packages: ${{ steps.scope.outputs.all == 'true' && 'dsh_client dsh_remote dsh_tavern dartssh2' || format('{0} {1} {2} {3}', steps.filter.outputs.pkg_client == 'true' && 'dsh_client' || '', steps.filter.outputs.pkg_remote == 'true' && 'dsh_remote' || '', steps.filter.outputs.pkg_tavern == 'true' && 'dsh_tavern' || '', steps.filter.outputs.pkg_ssh == 'true' && 'dartssh2' || '') }}
+      dart_packages: ${{ steps.scope.outputs.all == 'true' && 'dsh_client dsh_remote dartssh2' || format('{0} {1} {2}', steps.filter.outputs.pkg_client == 'true' && 'dsh_client' || '', steps.filter.outputs.pkg_remote == 'true' && 'dsh_remote' || '', steps.filter.outputs.pkg_ssh == 'true' && 'dartssh2' || '') }}
       runtime: ${{ (steps.scope.outputs.all == 'true' || steps.filter.outputs.runtime == 'true' || steps.filter.outputs.memory == 'true') && !startsWith(github.head_ref, 'pro/') }}
       memory: ${{ (steps.scope.outputs.all == 'true' || steps.filter.outputs.memory == 'true') && !startsWith(github.head_ref, 'pro/') }}
       ios_runtime: ${{ steps.filter.outputs.ios_runtime == 'true' && !startsWith(github.head_ref, 'pro/') }}
@@ -72,10 +72,9 @@ jobs:
             # dsh_remote depends on dsh_client and dartssh2; nothing else depends on another.
             pkg_client: [*ci, 'packages/dsh_client/**']
             pkg_remote: [*ci, 'packages/dsh_remote/**', 'packages/dsh_client/**', 'packages/dartssh2/**', 'services/share-worker/scripts/fish-mail-e2e.dart', 'services/share-worker/test/fish-mail-e2e.mjs', 'services/share-worker/test/fish-mail-cleanup.test.ts', 'services/share-worker/package.json', 'services/share-worker/package-lock.json']
-            pkg_tavern: [*ci, 'packages/dsh_tavern/**']
             pkg_ssh: [*ci, 'packages/dartssh2/**']
             runtime: [*ci, 'runtime/**', 'app/android/app/src/main/assets/phone/**', 'app/assets/islands/island.js', 'app/test/plugins/islands/support/island_page_harness.mjs', 'app/assets/engine/auth/**', 'packages/dsh_client/test/fixtures/companion_signal_results.json', 'app/ohos/entry/src/main/ets/runtime/**', 'app/ohos/entry/src/main/ets/entryability/EntryAbility.ets', 'app/ohos/entry/src/main/ets/phone/PhoneBridge.ets', 'tooling/ohos/**', 'examples/**', 'sdk/plugin-kit/**', 'app/tool/engine_auth/**', 'app/test/plugin_config/fixtures/**', 'app/test/media/fixtures/**', 'app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SafeMode.kt', 'app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneGuest.kt']
-            memory: [*ci, 'tooling/companion/**', 'tooling/test_companion_memory_replay.py', 'packages/dsh_client/lib/**', 'packages/dsh_client/pubspec.*', 'packages/dsh_client/test/companion*.dart', 'packages/dsh_client/test/support/**', 'packages/dsh_client/tool/companion_memory_replay_test.dart', 'app/lib/companion/**', 'app/lib/ui/companion/**', 'app/lib/l10n/parts/companion_*.arb', 'app/pubspec.*', 'app/test/companion/**', 'app/test/support/**', 'app/test/flutter_test_config.dart', 'app/tool/companion_memory_replay_test.dart', 'runtime/bridge/dsh-go-bridge/lib/companion/**', 'runtime/tests/companion*.test.mjs', 'runtime/tests/fixtures/companion*.mjs', 'runtime/patches/companion*.diff', 'runtime/locks/**', 'runtime/lib/rtbuild.py']
+            memory: [*ci, 'tooling/companion/**', 'tooling/test_companion_memory_replay.py', 'packages/dsh_client/lib/**', 'packages/dsh_client/pubspec.*', 'packages/dsh_client/test/companion*.dart', 'packages/dsh_client/test/support/**', 'packages/dsh_client/tool/companion_memory_replay_test.dart', 'app/lib/l10n/parts/companion_*.arb', 'app/pubspec.*', 'app/test/support/**', 'app/test/flutter_test_config.dart', 'app/tool/companion_memory_replay_test.dart', 'runtime/bridge/dsh-go-bridge/lib/companion/**', 'runtime/tests/companion*.test.mjs', 'runtime/tests/fixtures/companion*.mjs', 'runtime/patches/companion*.diff', 'runtime/locks/**', 'runtime/lib/rtbuild.py']
             # The simulator regression takes about 25 minutes on macOS, so a pull request
             # runs it only for files the iOS build owns. Every push to main runs
             # ios-compile.yml in full (runtime/, packages/, app/), which catches the rest
@@ -216,7 +215,7 @@ jobs:
       # fake device boundaries), and the model replay, whose adapt checker runs on this job's Dart.
       - name: Companion stage contracts
         working-directory: .
-        run: node --test tooling/companion/*.test.mjs app/test/companion/*.test.cjs
+        run: node --test tooling/companion/*.test.mjs
 
   flutter:
     name: Flutter ${{ matrix.shard }}
@@ -235,18 +234,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-        split_file: [none]
-        split_index: [0]
-        split_total: [0]
-        include:
-          - { shard: page-0, split_file: test/companion/companion_page_test.dart, split_index: 0, split_total: 3 }
-          - { shard: page-1, split_file: test/companion/companion_page_test.dart, split_index: 1, split_total: 3 }
-          - { shard: page-2, split_file: test/companion/companion_page_test.dart, split_index: 2, split_total: 3 }
-          - { shard: visit-0, split_file: test/companion/companion_agent_visit_test.dart, split_index: 0, split_total: 2 }
-          - { shard: visit-1, split_file: test/companion/companion_agent_visit_test.dart, split_index: 1, split_total: 2 }
     env:
-      SPLIT_PAGE_TEST: test/companion/companion_page_test.dart
-      SPLIT_VISIT_TEST: test/companion/companion_agent_visit_test.dart
       DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
       NOTO_CJK_VERSION: 1:20230817+repack1-3
       NOTO_EMOJI_VERSION: v2.051
@@ -308,18 +296,16 @@ jobs:
       # version is in the key. Split companion shards never run SSH tests.
       - name: Name the runner image
         id: image
-        if: matrix.split_file == 'none'
         run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: Restore the account shells for SSH bootstrap tests
         id: shells
-        if: matrix.split_file == 'none'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/test-shells
           key: test-shells-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}
       - name: Download the shells
         # fish/zsh are installed on the local runner already.
-        if: matrix.split_file == 'none' && steps.shells.outputs.cache-hit != 'true' && !startsWith(runner.name, 'dshgo-arch')
+        if: steps.shells.outputs.cache-hit != 'true' && !startsWith(runner.name, 'dshgo-arch')
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends --download-only fish zsh
@@ -327,13 +313,13 @@ jobs:
           echo "$ImageVersion" > ~/test-shells/image
           find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp {} ~/test-shells/ \;
       - name: Save the shells
-        if: matrix.split_file == 'none' && steps.shells.outputs.cache-hit != 'true' && !startsWith(runner.name, 'dshgo-arch')
+        if: steps.shells.outputs.cache-hit != 'true' && !startsWith(runner.name, 'dshgo-arch')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/test-shells
           key: ${{ steps.shells.outputs.cache-primary-key }}
       - name: Install the shells
-        if: ${{ matrix.split_file == 'none' && !startsWith(runner.name, 'dshgo-arch') }}
+        if: ${{ !startsWith(runner.name, 'dshgo-arch') }}
         run: |
           debs=(~/test-shells/*.deb)
           [ ! -e "${debs[0]}" ] || sudo dpkg -i "${debs[@]}"
@@ -345,9 +331,9 @@ jobs:
       # that fails in its bundle is run again by itself, and that result is the one that counts.
       # A hosted runner has four cores and 16 GiB to itself: four testers at a time.
       - name: Test this shard's bundles
-        if: github.event_name == 'pull_request' && matrix.split_file == 'none'
+        if: github.event_name == 'pull_request'
         run: |
-          python3 tool/bundle_tests.py --shard ${{ matrix.shard }}/10 --without "$SPLIT_PAGE_TEST" --without "$SPLIT_VISIT_TEST" > "$RUNNER_TEMP/targets.txt"
+          python3 tool/bundle_tests.py --shard ${{ matrix.shard }}/10 > "$RUNNER_TEMP/targets.txt"
           flutter test --no-pub --concurrency=4 --reporter github --file-reporter "json:$RUNNER_TEMP/bundles.json" $(cat "$RUNNER_TEMP/targets.txt") && exit
           # No report means flutter test stopped before any test (a build hook, say); its output above says why.
           test -s "$RUNNER_TEMP/bundles.json" || exit 1
@@ -362,12 +348,8 @@ jobs:
       # the bundles are held to.
       # Split by file, not with --total-shards: that still compiles every file on every shard.
       - name: Test this shard's files one by one
-        if: github.event_name != 'pull_request' && matrix.split_file == 'none'
-        run: flutter test --no-pub --concurrency=4 --reporter github $(find test -name '*_test.dart' | grep -vxF -e "$SPLIT_PAGE_TEST" -e "$SPLIT_VISIT_TEST" | sort | awk 'NR % 10 == ${{ matrix.shard }}')
-      # One compile, split cases across dedicated runners for the slowest outlier suites.
-      - name: Test part of a split suite
-        if: matrix.split_file != 'none'
-        run: flutter test --no-pub --reporter github --total-shards ${{ matrix.split_total }} --shard-index ${{ matrix.split_index }} "${{ matrix.split_file }}"
+        if: github.event_name != 'pull_request'
+        run: flutter test --no-pub --concurrency=4 --reporter github $(find test -name '*_test.dart' | sort | awk 'NR % 10 == ${{ matrix.shard }}')
       - name: Keep golden diffs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

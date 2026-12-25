@@ -2,8 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dsh_app/companion/companion_pack.dart';
-import 'package:dsh_app/pets/pet_library.dart';
 import 'package:dsh_app/workshop/workshop_export.dart';
 import 'package:dsh_app/workshop/workshop_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -172,21 +170,4 @@ void main() {
     expect(Link(link.path).existsSync(), isTrue);
   });
 
-  test('real pet and companion exports share the same final destination gate', () async {
-    final pets = PetLibrary(() async => Directory('${temp.path}/pets'));
-    await pets.install(workshopZip(temp, {'pack.json': utf8.encode(jsonEncode(workshopPet())), 'idle.png': workshopPng()}));
-    final companion = CompanionPackStore(Directory('${temp.path}/companion'), expectedRuntime: workshopRuntimeDigest());
-    await companion.install(workshopZip(temp, {...workshopRuntime(), ...workshopCharacter()}).path);
-    final target = File('${temp.path}/shared.zip');
-    Future<Object> attempt(Future<File> value) async {
-      try { return await value; } on WorkshopException catch (error) { return error; }
-    }
-    final results = await Future.wait([
-      attempt(pets.exportZip('user-cat', target)), attempt(companion.exportZip(target)),
-    ]);
-    expect(results.whereType<File>(), hasLength(1));
-    expect(results.whereType<WorkshopException>().single.code, 'workshop_export_exists');
-    final members = workshopUnzip(target);
-    expect(members.containsKey('pack.json') != members.containsKey('character/character.json'), isTrue);
-  });
 }

@@ -191,7 +191,6 @@ void main() {
     test('Android: exactly what it always had, in that order, never 回复提醒', () {
       expect(accessFeaturesFor('android'), [
         AccessFeature.files,
-        AccessFeature.pet,
         AccessFeature.phone,
         AccessFeature.background,
         AccessFeature.voice,
@@ -297,7 +296,6 @@ void main() {
       expect(find.text(_zh.accessFeatureVoiceNeeds), findsOneWidget);
       for (final other in [
         _zh.accessFeatureFiles,
-        _zh.accessFeaturePet,
         _zh.accessFeaturePhone,
         _zh.accessFeatureBackground,
       ]) {
@@ -405,7 +403,7 @@ void main() {
       expect(find.byKey(const ValueKey('access-section-alerts')), findsOneWidget);
       expect(find.byKey(const ValueKey('access-section-voice')), findsOneWidget);
       // 系统操作 included: it has no permission to list here.
-      for (final other in ['files', 'pet', 'phone', 'background', 'systemActions']) {
+      for (final other in ['files', 'phone', 'background', 'systemActions']) {
         expect(find.byKey(ValueKey('access-section-$other')), findsNothing, reason: other);
       }
       expect(

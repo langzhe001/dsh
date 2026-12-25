@@ -15,7 +15,7 @@ import 'package:flutter_test/flutter_test.dart';
 final stateOrigin = Uri.parse('https://workshop.example');
 final otherStateOrigin = Uri.parse('https://other-workshop.example');
 
-WorkshopEntry stateEntry({String kind = 'pet', String id = 'cat', String version = '2.0.0',
+WorkshopEntry stateEntry({String kind = 'theme', String id = 'cat', String version = '2.0.0',
   String minApp = '1.0.0', String author = 'Author', String zh = '小猫', String en = 'Cat',
   List<String> blocked = const []}) {
   final hash = 'a' * 64;
@@ -38,7 +38,7 @@ WorkshopCatalogSnapshot stateSnapshot({List<WorkshopEntry>? entries, bool stale 
     refreshError: refreshError, cacheIssue: cacheIssue,
   );
 
-WorkshopInstalled stateInstalled({String kind = 'pet', String id = 'cat', String version = '1.0.0',
+WorkshopInstalled stateInstalled({String kind = 'theme', String id = 'cat', String version = '1.0.0',
   String? localId, Uri? origin, String? issue}) => WorkshopInstalled(
     localId: localId ?? (kind == 'companion' ? 'companion' : 'user:$id'), issue: issue,
     receipt: WorkshopReceipt(kind: kind, id: id, version: version, sha256: 'a' * 64, origin: origin ?? stateOrigin),

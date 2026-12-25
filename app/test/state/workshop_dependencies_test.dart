@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:dsh_app/pets/overlay_channel.dart';
-import 'package:dsh_app/pets/pet_prefs.dart';
 import 'package:dsh_app/state/workshop_dependencies.dart';
 import 'package:dsh_app/update/update_http.dart';
 import 'package:dsh_app/workshop/workshop_http.dart';
@@ -45,37 +43,6 @@ class _Packages implements WorkshopPackages {
 
 final _retryProvider = Provider<void Function(bool)>((ref) =>
   (includeLocal) => retryWorkshopDependencies(ref, includeLocal: includeLocal));
-
-class _PetPreferences extends PetPrefsController {
-  _PetPreferences(this.initial);
-  final PetPrefs initial;
-  final started = Completer<void>();
-  final replacements = <String>[];
-  bool restored = false;
-  @override
-  PetPrefs build() { if (!started.isCompleted) started.complete(); return initial; }
-  void restore(PetPrefs value) { restored = true; state = value; }
-  @override
-  Future<void> replacePack(String id) async {
-    replacements.add(id);
-    state = state.copyWith(packId: id, packExplicit: true);
-  }
-}
-
-class _Overlay extends PetOverlayChannel {
-  final reloaded = <String>[];
-  bool fail = false;
-  @override
-  Future<void> reloadPack(String id) async {
-    reloaded.add(id);
-    if (fail) throw StateError('Synthetic overlay refresh failure');
-  }
-}
-
-WorkshopInstalled _installed({String kind = 'pet'}) => WorkshopInstalled(
-  localId: kind == 'pet' ? 'user-cat' : 'companion',
-  receipt: WorkshopReceipt(kind: kind, id: 'cat', version: '1.0.0', sha256: 'a' * 64, origin: _worker),
-);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -180,85 +147,4 @@ void main() {
     } finally { container.dispose(); }
   });
 
-  for (final selected in ['user-cat', 'user-other']) {
-    test('removal waits for cold preferences before deciding fallback for $selected', () async {
-      final preferences = _PetPreferences(const PetPrefs());
-      final overlay = _Overlay(), item = _installed();
-      final hiddenUntil = DateTime.utc(2026, 11, 12);
-      final restored = PetPrefs(packId: selected, hiddenUntil: hiddenUntil, loaded: true);
-      final container = ProviderContainer(overrides: [
-        petPrefsProvider.overrideWith(() => preferences),
-        petOverlayChannelProvider.overrideWithValue(overlay),
-      ]);
-      final pending = container.read(workshopPackageChangedProvider)(item, removed: true);
-      final settled = _settled(pending);
-      try {
-        await _signal(preferences.started, pending);
-        expect(preferences.replacements, isEmpty);
-        expect(overlay.reloaded, isEmpty);
-        preferences.restore(restored);
-        await pending;
-        expect(preferences.replacements, selected == item.localId ? [defaultPetId] : isEmpty);
-        expect(container.read(petPrefsProvider).packId, selected == item.localId ? defaultPetId : selected);
-        expect(container.read(petPrefsProvider).hiddenUntil, hiddenUntil);
-        expect(overlay.reloaded, [item.localId]);
-      } finally {
-        if (!preferences.restored) preferences.restore(restored);
-        await settled;
-        container.dispose();
-      }
-    });
-  }
-
-  test('disposal releases a callback waiting for cold preferences', () async {
-    final preferences = _PetPreferences(const PetPrefs()), overlay = _Overlay();
-    final container = ProviderContainer(overrides: [
-      petPrefsProvider.overrideWith(() => preferences),
-      petOverlayChannelProvider.overrideWithValue(overlay),
-    ]);
-    var disposed = false;
-    final pending = container.read(workshopPackageChangedProvider)(_installed(), removed: true);
-    final settled = _settled(pending);
-    try {
-      await _signal(preferences.started, pending);
-      container.dispose();
-      disposed = true;
-      await expectLater(pending, _error('workshop_local_refresh'));
-      expect(preferences.replacements, isEmpty);
-      expect(overlay.reloaded, isEmpty);
-    } finally {
-      if (!disposed) container.dispose();
-      await settled;
-    }
-  });
-
-  test('a refresh failure after a package change has a stable local-refresh code', () async {
-    final preferences = _PetPreferences(const PetPrefs(loaded: true));
-    final overlay = _Overlay()..fail = true;
-    final item = _installed();
-    final container = ProviderContainer(overrides: [
-      petPrefsProvider.overrideWith(() => preferences),
-      petOverlayChannelProvider.overrideWithValue(overlay),
-    ]);
-    try {
-      await expectLater(container.read(workshopPackageChangedProvider)(item, removed: false),
-        _error('workshop_local_refresh'));
-      expect(overlay.reloaded, [item.localId]);
-      expect(preferences.started.isCompleted, isFalse, reason: 'install refresh does not read or overwrite pet selection');
-    } finally { container.dispose(); }
-  });
-
-  test('companion changes do not fall back a pixel-pet selection', () async {
-    final preferences = _PetPreferences(const PetPrefs()), overlay = _Overlay();
-    final container = ProviderContainer(overrides: [
-      petPrefsProvider.overrideWith(() => preferences),
-      petOverlayChannelProvider.overrideWithValue(overlay),
-    ]);
-    try {
-      await container.read(workshopPackageChangedProvider)(_installed(kind: 'companion'), removed: true);
-      expect(preferences.started.isCompleted, isFalse);
-      expect(preferences.replacements, isEmpty);
-      expect(overlay.reloaded, isEmpty);
-    } finally { container.dispose(); }
-  });
 }

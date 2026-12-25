@@ -8,7 +8,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_remote/dsh_remote.dart' show RemoteHostSession, RemoteRpcException, RemoteTunnelCarrier;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../companion/companion_state.dart';
 import '../diagnostics/app_error_log.dart';
 import '../l10n/l10n.dart';
 import '../usage/usage_stats.dart';
@@ -1698,9 +1697,7 @@ class ChatController extends Notifier<ChatState> {
   void _sent() {
     if (!ref.mounted) return;
     ref.read(usageStatsProvider.notifier).count(UsageCount.turns);
-    if (!ref.read(companionSessionFilterProvider)(ref.read(activeHostProvider), sessionId)) {
-      ref.read(talkDaysProvider.notifier).count();
-    }
+    ref.read(talkDaysProvider.notifier).count();
   }
 
   void _finishUsageTurn(UsageOutcome outcome) {

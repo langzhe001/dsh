@@ -13,7 +13,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
-import '../../state/easter_egg_state.dart';
 import '../../state/market_stats.dart';
 import '../../state/workshop_account_state.dart';
 import '../../state/workshop_auth_state.dart';
@@ -67,39 +66,12 @@ class WorkshopMineSliver extends ConsumerStatefulWidget {
 }
 
 class _WorkshopMineSliverState extends ConsumerState<WorkshopMineSliver> {
-  Object? _lastCreatorProgressKey;
-
   @override
   void initState() {
     super.initState();
     // Coming to the tab reads the list again (old rows stay up meanwhile).
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _load(onlyFirst: false);
-    });
-  }
-
-  void _syncCreatorProgress({
-    required Object session,
-    required int approvedCount,
-    required int totalDownloads,
-    required int totalLikes,
-    required String? topWorkTitle,
-  }) {
-    if (approvedCount <= 0) return;
-    final key = (session, approvedCount, totalDownloads, totalLikes, topWorkTitle);
-    if (_lastCreatorProgressKey == key) return;
-    _lastCreatorProgressKey = key;
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
-      final easterEgg = ref.read(easterEggProvider.notifier);
-      await easterEgg.ready;
-      if (!mounted) return;
-      easterEgg.recordWorkshopCreatorProgress(
-        hasApprovedWork: true,
-        totalLikes: totalLikes,
-        totalDownloads: totalDownloads,
-        topWorkTitle: topWorkTitle,
-      );
     });
   }
 
@@ -245,16 +217,6 @@ class _WorkshopMineSliverState extends ConsumerState<WorkshopMineSliver> {
     final creatorStats = canComputeCreatorStats
         ? _computeCreatorStats(items, statsSnapshot, engagement, locale)
         : (approvedCount: 0, totalDownloads: 0, totalLikes: 0, topWorkTitle: null);
-    if (creatorStats.approvedCount > 0) {
-      _syncCreatorProgress(
-        session: subs.session,
-        approvedCount: creatorStats.approvedCount,
-        totalDownloads: creatorStats.totalDownloads,
-        totalLikes: creatorStats.totalLikes,
-        topWorkTitle: creatorStats.topWorkTitle,
-      );
-    }
-
     return SliverMainAxisGroup(
       slivers: [
         if (creatorStats.approvedCount > 0)

@@ -14,8 +14,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../desktop/platform.dart';
 import '../../desktop/ui/desktop_frame.dart';
 import '../../links/app_links.dart';
-import '../../pets/overlay_channel.dart' show petOverlayChannelProvider;
-import '../../pets/pet_overlay_bridge.dart';
 import '../../state/adaptive_layout_state.dart';
 import '../../state/android_features.dart';
 import '../../state/drawer_view_state.dart' show drawerSelectionProvider;
@@ -28,17 +26,14 @@ import '../common/fluid_bits.dart' show FluidFadeIn;
 import '../chat/agent_chat_screen.dart';
 import '../chat/chat_screen.dart';
 import '../chat/composer_toast.dart' show composerToastGap;
-import '../companion/social/social_invite_host.dart';
 import '../engine/engine_screen.dart';
 import '../engine/reset_outcome.dart';
 import '../features/all_features_page.dart';
-import '../forum/forum_link_host.dart';
 import '../notify/background_net_host.dart';
 import '../notify/background_pause_host.dart';
 import '../notify/chat_alert_host.dart';
 import '../notify/voice_model_host.dart';
 import '../plugins/plugins_screen.dart';
-import '../pets/pet_settings_page.dart';
 import '../phone/phone_stop_watcher.dart';
 import '../phone/system_actions_host.dart';
 import '../remote/host_switcher.dart' show showHostSheet;
@@ -49,7 +44,6 @@ import '../session/session_detail_page.dart';
 import '../settings/search/settings_search_page.dart';
 import '../settings/settings_screen.dart';
 import '../share_code/share_code_host.dart';
-import '../tavern/tavern_intake.dart';
 import '../star/star_prompt_host.dart';
 import '../theme/theme.dart';
 import '../update/update_launch_check.dart';
@@ -115,22 +109,15 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
   /// The pulled-over drawer's identity bar height: its notices stand above it.
   final _identityBar = ValueNotifier<double>(0);
 
-  /// 「宠物设置」 from the floating pet's menu (every tap, not deduplicated).
-  StreamSubscription<void>? _petSettings;
-
   @override
   void initState() {
     super.initState();
     _drawer.addListener(() => _drawerOpen.value = _drawer.value > 0);
     _quickPanel.addListener(() => _quickPanelOpen.value = _quickPanel.value > 0);
-    _petSettings = ref.read(petOverlayChannelProvider).settingsRequests.listen((_) {
-      if (mounted) unawaited(PetSettingsPage.open(context));
-    });
   }
 
   @override
   void dispose() {
-    unawaited(_petSettings?.cancel());
     _drawer.dispose();
     _quickPanel.dispose();
     _drawerOpen.dispose();
@@ -324,16 +311,10 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     StarPromptHost(drawer: _drawer, quickPanel: _quickPanel),
     // App links / shared files: routes them to their feature (draws nothing).
     const LinkHost(),
-    // Pairing links for the companion's neighbors: asks before pairing (draws nothing).
-    const SocialInviteHost(),
     // Share codes (分享码): registers its links and files with the router.
     const ShareCodeHost(),
-    // Character cards opened with the app: into 酒馆.
-    const TavernIntakeHost(),
     // Share sheet, launcher shortcuts, the tile: into the chat (draws nothing).
     SystemEntryHost(onReveal: _revealChat),
-    // Forum links (sign-in return, topics): registers them with the router.
-    const ForumLinkHost(),
     // DS Bot: keeps its feed and notifications alive with the shell.
     const BotAlertsHost(),
   ];
@@ -362,8 +343,6 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
               ? FluidFadeIn(child: AgentChatScreen(onOpenDrawer: _onMenu))
               : ChatScreen(onOpenDrawer: _onMenu, backdrop: false),
         );
-    // The floating pet outside the app hears every pet state.
-    ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
     // Keep the phone's cross-device HiveNode mesh link alive while connected to a paired computer.
     if (!desktop) ref.listen<void>(hiveAcrossBridgeProvider, (_, _) {});
 

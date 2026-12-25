@@ -59,7 +59,7 @@ void main() {
       expect(state.error, isNull);
       expect(notices, [(item: state.result!, removed: false)]);
       expect(container.read(workshopInstalledProvider).rows.single.local, same(state.result));
-      expect(container.read(workshopItemProvider('pet/cat'))!.updateAvailable, isFalse);
+      expect(container.read(workshopItemProvider('theme/cat'))!.updateAvailable, isFalse);
       expect(container.read(workshopMutationProvider), isNull);
     } finally {
       if (!release.isCompleted) release.complete();

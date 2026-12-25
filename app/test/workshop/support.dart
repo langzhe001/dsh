@@ -5,7 +5,6 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
-import 'package:dsh_app/companion/companion_pack.dart';
 import 'package:dsh_app/update/update_http.dart';
 import 'package:dsh_app/workshop/workshop_http.dart';
 import 'package:dsh_app/workshop/workshop_models.dart';
@@ -21,7 +20,7 @@ Matcher workshopError(String code, {bool? unknown}) => throwsA(isA<WorkshopExcep
   .having((e) => e.code, 'code', code)
   .having((e) => e.resultUnknown, 'resultUnknown', unknown ?? anything));
 
-Map<String, Object?> workshopMeta({String kind = 'pet', String id = 'cat', String version = '1.0.0',
+Map<String, Object?> workshopMeta({String kind = 'theme', String id = 'cat', String version = '1.0.0',
   String minApp = '1.0.0', List<int> bytes = const [1, 2, 3, 4]}) => {
   'kind': kind, 'id': id, 'version': version, 'minApp': minApp, 'title': {'zh': '小猫', 'en': 'Cat'},
   'author': 'Author', 'license': 'CC0-1.0', 'source': 'https://source.example/cat',
@@ -40,7 +39,7 @@ Map<String, Object?> workshopCatalogJson({List<Object?>? entries, List<Object?> 
 
 Map<String, Object?> workshopCaps({bool uploads = true, bool companion = true, String? account,
   String? clientId = 'test-client-id'}) => {
-  'schema': 1, 'features': {'uploads': uploads, 'companion': companion}, 'kinds': ['pet', 'companion'],
+  'schema': 1, 'features': {'uploads': uploads, 'companion': companion}, 'kinds': ['theme'],
   'licenses': workshopLicenses.toList(), 'account': {'origin': account ?? workshopTestAccount.toString(), 'clientId': clientId},
   'maxMocVersion': 6,
   'limits': {'archiveBytes': workshopArchiveBytes, 'expandedBytes': workshopExpandedBytes, 'companionMemberBytes': 32 * 1024 * 1024, 'companionEntries': 1000, 'petEntries': 256},
@@ -72,38 +71,6 @@ UpdateHttpResponse workshopJsonResponse(Object? json, {int status = 200, Map<Str
 }
 
 Uint8List workshopPng([int width = 32, int height = 16]) => image.encodePng(image.Image(width: width, height: height, numChannels: 4));
-
-Map<String, Object?> workshopPet({String id = 'cat'}) => {
-  'schema': 1, 'id': id, 'name': 'Cat', 'author': 'Author', 'license': 'CC0-1.0', 'source': 'https://source.example/cat',
-  'canvas': {'w': 16, 'h': 16}, 'contentBox': {'x': 0, 'y': 0, 'w': 16, 'h': 16},
-  'animations': {'idle': {'sheet': 'idle.png', 'frameW': 16, 'frameH': 16, 'cols': 2,
-    'box': {'x': 0, 'y': 0, 'w': 16, 'h': 16}, 'frames': [{'i': 0, 'ms': 200}, {'i': 1, 'ms': 300}]}},
-  'states': {'idle': ['idle']},
-};
-
-Map<String, List<int>> workshopRuntime() => {
-  'runtime/live2dcubismcore.min.js': utf8.encode('test core'),
-  'runtime/cubism-framework.js': utf8.encode('test framework'),
-  'runtime/shaders/test.vert': utf8.encode('test shader'),
-};
-
-String workshopRuntimeDigest() => runtimeDigest({for (final e in workshopRuntime().entries) e.key: sha256.convert(e.value).toString()});
-
-Map<String, List<int>> workshopCharacter({String name = 'Private name', int moc = 6}) => {
-  'character/character.json': utf8.encode(jsonEncode({'schema': 1, 'name': name, 'persona': 'PRIVATE_PERSONA',
-    'model': 'm.model3.json', 'author': 'Author', 'license': 'CC0-1.0', 'source': 'https://source.example/cat',
-    'apiKey': 'PRIVATE_CHARACTER_KEY', 'tail': ['ParamTail'], 'framing': {'zoom': 1.2, 'y': 0, 'key': 'PRIVATE_FRAMING_KEY'}})),
-  'character/m.model3.json': utf8.encode(jsonEncode({'Version': 3, 'FileReferences': {'Moc': 'm.moc3', 'Textures': ['texture.png'],
-    'Motions': {'Idle': [{'File': 'idle.motion3.json', 'Sound': 'voice.wav'}]}, 'key': 'PRIVATE_REF_KEY'},
-    'custom': {'key': 'PRIVATE_MODEL_KEY'}})),
-  'character/m.moc3': [...ascii.encode('MOC3'), moc, ...List.filled(32, 0)],
-  'character/texture.png': workshopPng(1, 1),
-  'character/idle.motion3.json': utf8.encode(jsonEncode({'Version': 3, 'Meta': {'Duration': 1.0, 'Fps': 30, 'Loop': true, 'CurveCount': 0, 'TotalSegmentCount': 0, 'TotalPointCount': 0},
-    'Curves': [], 'UserData': [{'Time': 0, 'Value': 'PRIVATE_EVENT'}], 'apiKey': 'PRIVATE_MOTION_KEY'})),
-  'character/voice.wav': utf8.encode('PRIVATE_AUDIO'),
-  'character/notes.json': utf8.encode('{"apiKey":"PRIVATE_NOTES"}'),
-  'character/LICENSE.txt': utf8.encode('Public licence text'),
-};
 
 File workshopZip(Directory directory, Map<String, List<int>> files) {
   final archive = Archive();

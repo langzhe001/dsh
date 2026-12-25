@@ -22,7 +22,6 @@ import '../speech/deepseek_speech.dart';
 import '../speech/speech_audio.dart';
 import '../speech/speech_out.dart';
 import '../state/android_features.dart';
-import 'companion_agent_phone_tools.dart' show companionPhoneWindow;
 import 'companion_voice_source.dart';
 
 enum CompanionVoiceEventType {
@@ -876,7 +875,7 @@ Stream<void> companionPhoneUserStops(Stream<PhoneStatus> statuses, {String? Func
     var stopped = false;
     for (final task in status.tasks) {
       final id = task.sessionId;
-      if (id == null || (companionPhoneWindow(id) == null && id != fullSessionId?.call())) continue;
+      if (id == null || id != fullSessionId?.call()) continue;
       // A stopped old task can remain beside a new one in the same Full session.
       final key = (id, task.id);
       if (!task.stopped) {

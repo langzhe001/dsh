@@ -19,16 +19,13 @@ import '../../state/android_features.dart';
 import '../../state/connection_state.dart' show activeConnectionProvider;
 import '../../state/hosts_state.dart' show activeHostProvider;
 import '../../state/plugins_state.dart';
-import '../../state/slim_mode_state.dart';
 import '../common/feature_tile.dart';
 import '../agents/team_page.dart';
 import '../hive/hive_front.dart';
 import '../hive/hive_page.dart';
 import '../bots/bots_page.dart';
-import '../community/community_page.dart';
 import '../cordis/cordis_page.dart';
 import '../files/files_page.dart';
-import '../forum/forum_home_page.dart';
 import '../phone/phone_control_screen.dart';
 import '../phone/system_actions_page.dart';
 import '../plugins/native/native_taps.dart' show openNativeCanvas;
@@ -161,10 +158,6 @@ class FeatureSection {
 }
 
 String _session(String? id) => id ?? '';
-
-/// 社区, with the forum card at its top opening the forum's home.
-Widget communityPage() =>
-    Builder(builder: (context) => CommunityPage(onOpenForum: () => Navigator.of(context).push(ForumHomePage.route())));
 
 /// Back to the chat, where the composer does the rest (`@`, the mic).
 void _backToChat(BuildContext context, WidgetRef ref, String? _) =>
@@ -358,21 +351,6 @@ final featureSections = <FeatureSection>[
   ]),
   FeatureSection.localized((l10n) => l10n.catalogCommunitySharingSection, [
     FeatureItem.localized(
-      id: 'forum',
-      title: (l10n) => l10n.catalogForum,
-      summary: (l10n) => l10n.catalogForumSummary,
-      icon: AppIcons.forum,
-      native: (_) => const ForumHomePage(),
-    ),
-    FeatureItem.localized(
-      id: 'community',
-      title: (l10n) => l10n.catalogCommunity,
-      summary: (l10n) => l10n.catalogCommunitySummary,
-      icon: AppIcons.community,
-      tile: FeatureKind.community,
-      native: (_) => communityPage(),
-    ),
-    FeatureItem.localized(
       id: 'ds-bot',
       title: (_) => 'DS Bot',
       summary: (l10n) => l10n.catalogBotSummary,
@@ -489,26 +467,6 @@ final _sectionsWithoutAndroid = <FeatureSection>[
 /// The section the host's plugin panels join.
 String get pluginFeatureSection => appL10n.catalogPlugins;
 
-/// What 精简模式's 社区 takes out of 全部功能.
-const _communityItems = {'forum', 'community'};
-
-/// [sections] without the forum and the groups.
-List<FeatureSection> _withoutCommunity(List<FeatureSection> sections) => [
-  for (final section in sections)
-    if (section.items.any((item) => _communityItems.contains(item.id)))
-      FeatureSection.localized(
-        section.titleIn,
-        [
-          for (final item in section.items)
-            if (!_communityItems.contains(item.id)) item,
-        ],
-        note: section.note,
-        id: section.id,
-      )
-    else
-      section,
-];
-
 /// Whether DSH-only entries in 全部功能 should be shown and probed.
 ///
 /// False on hosts without DSH (`hasDsh == false`) or while an external agent is
@@ -544,8 +502,7 @@ List<FeatureSection> _withoutDsh(List<FeatureSection> sections) => [
 /// [featureSections] without either (on Android).
 final featureSectionsProvider = Provider.autoDispose<List<FeatureSection>>((ref) {
   final base = ref.watch(androidSystemFeaturesProvider) ? featureSections : _sectionsWithoutAndroid;
-  final community = ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.community)));
-  final sections = community ? base : _withoutCommunity(base);
+  final sections = base;
   if (!ref.watch(dshFeaturesAvailableProvider)) return _withoutDsh(sections);
   final plan = ref.watch(seatPlanProvider(const SeatRequest(slot: Slots.main, placement: SeatPlacement.page)));
   final items = plan.visible;

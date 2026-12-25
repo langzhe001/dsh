@@ -98,7 +98,7 @@ enum _LocalIssue { broken, unreadable, record, other }
 
 _LocalIssue _localIssue(String code) => switch (code) {
   'workshop_install_record' || 'workshop_install_conflict' => _LocalIssue.record,
-  'workshop_storage' || 'workshop_companion_storage' => _LocalIssue.unreadable,
+  'workshop_storage' => _LocalIssue.unreadable,
   _ when workshopPackageValidationCodes.contains(code) => _LocalIssue.broken,
   _ => _LocalIssue.other,
 };
@@ -126,7 +126,6 @@ String? _remoteText(L10n l10n, WorkshopInstalledRow row) => switch (row.remoteUn
   'workshop_other_origin' => l10n.workshopInstalledNoteOtherOrigin,
   'workshop_not_found' => l10n.workshopInstalledNoteNotListed,
   'workshop_version_rewritten' => l10n.workshopInstalledNoteRewritten,
-  'workshop_companion_disabled' => l10n.workshopErrorCompanionOff,
   'workshop_min_app' || 'workshop_app_version_unknown' || 'workshop_app_too_old' => l10n.workshopInstalledNoteMinApp,
   'workshop_version_withdrawn' when row.installedWithdrawn == true => null,
   _ => l10n.workshopInstalledNoteUnavailable,

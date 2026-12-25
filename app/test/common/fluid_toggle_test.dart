@@ -1,10 +1,8 @@
 import 'dart:convert';
 
 import 'package:dsh_app/l10n/gen/app_localizations.dart';
-import 'package:dsh_app/state/community_state.dart';
 import 'package:dsh_app/ui/chat/widgets/image_actions.dart';
 import 'package:dsh_app/ui/common/fluid_bits.dart';
-import 'package:dsh_app/ui/community/community_widgets.dart';
 import 'package:dsh_app/ui/plugins/plugin_widgets.dart';
 import 'package:dsh_app/ui/settings/appearance/theme_studio_controls.dart';
 import 'package:dsh_app/ui/shell/page_frame.dart';
@@ -223,22 +221,6 @@ void main() {
       expect(find.byIcon(AppIcons.copy), findsOneWidget);
     });
 
-    testWidgets('CommunityGroupSheet uses DrawnCheck in fluid tier and AppIcons.done in standard tier', (tester) async {
-      const group = CommunityGroup(kind: 'qq', title: '测试群', copy: '123456');
-
-      await tester.pumpWidget(_app(fluid: true, child: const CommunityGroupSheet(group: group)));
-      await tester.tap(find.byKey(const ValueKey('group-copy')));
-      await tester.pump();
-      expect(find.byType(DrawnCheck), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 1700));
-
-      await tester.pumpWidget(_app(fluid: false, child: const CommunityGroupSheet(group: group)));
-      await tester.tap(find.byKey(const ValueKey('group-copy')));
-      await tester.pump();
-      expect(find.byType(DrawnCheck), findsNothing);
-      expect(find.byIcon(AppIcons.done), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 1700));
-    });
 
     testWidgets('GallerySaveButton draws check in fluid tier and uses GlassIconButton tick in standard tier', (
       tester,

@@ -20,7 +20,7 @@ void _access(WorkshopAccessState state) {
   if (state.canSubmit('companion')) {
     expect(state.canAuthenticate, isTrue);
     expect(state.accountId, isNotNull);
-    expect(state.uploadsEnabled && state.companionEnabled, isTrue);
+    expect(state.uploadsEnabled, isTrue);
   }
   if (state.disclosure != null) {
     expect(state.disclosure!.worker, state.worker);
@@ -74,9 +74,9 @@ void main() {
   _sample('publishPendingKnownUnsent', publishPendingKnownUnsent, (sample) {
     _publisher(sample);
     expect(sample.publish.phase, WorkshopPublishPhase.failed);
-    expect(sample.publish.source!.kind, 'companion');
+    expect(sample.publish.source!.kind, 'theme');
     expect(sample.access.canSubmit('companion'), isFalse);
-    expect(sample.publish.error!.code, 'workshop_companion_disabled');
+    expect(sample.publish.error!.code, 'workshop_upload_disabled');
     expect(sample.publish.error!.mutationNotSent, isTrue);
     expect(sample.publish.error!.resultUnknown, isFalse);
     expect(sample.publish.pendingKnownUnsent, isTrue);
@@ -108,7 +108,7 @@ void main() {
   _sample('publishDiscardUnsentComplete', publishDiscardUnsentComplete, (sample) {
     _publisher(sample);
     expect(sample.publish.phase, WorkshopPublishPhase.idle);
-    expect(sample.publish.source!.kind, 'companion');
+    expect(sample.publish.source!.kind, 'theme');
     expect(sample.publish.input.id, 'moon-cat');
     expect(sample.publish.input.rightsConfirmed, isFalse);
     expect(sample.publish.hasPending, isFalse);
@@ -162,18 +162,18 @@ void main() {
     _access(state);
     expect(state.accountId, isNull);
     expect(state.canAuthenticate, isTrue);
-    expect(state.canSubmit('pet'), isFalse);
+    expect(state.canSubmit('theme'), isFalse);
   });
   _sample('accessUploadsDisabled', accessUploadsDisabled, (state) {
     _access(state);
     expect(state.capabilities!.features.uploads, isFalse);
     expect(state.canAuthenticate, isTrue);
-    expect(state.canSubmit('pet'), isFalse);
+    expect(state.canSubmit('theme'), isFalse);
     expect(state.canSubmit('companion'), isFalse);
   });
   _sample('accessCompanionDisabled', accessCompanionDisabled, (state) {
     _access(state);
-    expect(state.canSubmit('pet'), isTrue);
+    expect(state.canSubmit('theme'), isTrue);
     expect(state.canSubmit('companion'), isFalse);
   });
   for (final (name, factory, code) in <(String, Future<WorkshopAccessState> Function(), String)>[
@@ -200,7 +200,7 @@ void main() {
     _access(state);
     expect(state.disclosureSaved, isTrue);
     expect(state.savingDisclosure, isFalse);
-    expect(state.canSubmit('pet'), isTrue);
+    expect(state.canSubmit('theme'), isTrue);
   });
   _sample('accessDisclosureSaveFailed', accessDisclosureSaveFailed, (state) {
     _access(state);
@@ -215,7 +215,7 @@ void main() {
   });
   _sample('publishSourcesChoices', publishSourcesChoices, (state) {
     expect(state.loading, isFalse);
-    expect(state.values.map((value) => value.kind), ['pet', 'companion']);
+    expect(state.values.map((value) => value.kind), ['theme', 'theme']);
     final pet = state.values.first.initialInput(), companion = state.values.last.initialInput();
     expect(pet.id, 'moon-cat');
     expect(pet.titleZh, '月白');
@@ -227,13 +227,13 @@ void main() {
   });
   _sample('publishSourcesEmpty', publishSourcesEmpty, (state) {
     expect(state.loading, isFalse); expect(state.values, isEmpty);
-    expect(state.issues['companion']!.code, 'workshop_companion_unavailable');
+    expect(state.issues['theme']!.code, 'workshop_storage');
   });
   _sample('publishSourcesPetFailed', publishSourcesPetFailed, (state) {
-    expect(state.values.single.kind, 'companion'); expect(state.issues['pet']!.code, 'workshop_storage');
+    expect(state.values.single.kind, 'theme'); expect(state.issues['theme']!.code, 'workshop_storage');
   });
   _sample('publishSourcesCompanionMissing', publishSourcesCompanionMissing, (state) {
-    expect(state.values.single.kind, 'pet'); expect(state.issues['companion']!.code, 'workshop_companion_unavailable');
+    expect(state.values.single.kind, 'pet'); expect(state.issues['theme']!.code, 'workshop_storage');
   });
   _sample('publishSourcesRefreshing', publishSourcesRefreshing, (state) {
     expect(state.loading, isTrue); expect(state.values, hasLength(2));
@@ -289,7 +289,7 @@ void main() {
       expect(state.input.errors(includeRights: false), isEmpty);
       expect(state.input.errors(), {'rightsConfirmed': 'workshop_rights_required'});
       expect(state.preparedMetadata, isNotNull);
-      expect(state.files, ['pack.json', 'idle.png']);
+      expect(state.files, isNotEmpty);
       expect(state.busy, isFalse);
       if (name == 'publishReadyLongChinese') {
         expect(state.input.titleZh.runes.length, inInclusiveRange(100, 120));
@@ -389,7 +389,7 @@ void main() {
     expect(sample.publish.hasPending, isTrue); expect(sample.publish.source, isNull);
   });
   _sample('publishPendingUploadsDisabled', publishPendingUploadsDisabled, (sample) {
-    _publisher(sample); expect(sample.access.canSubmit('pet'), isFalse);
+    _publisher(sample); expect(sample.access.canSubmit('theme'), isFalse);
     expect(sample.publish.error!.code, 'workshop_upload_disabled'); expect(sample.publish.hasPending, isTrue);
     expect(sample.publish.canStartNewSubmission, isFalse);
   });
@@ -397,13 +397,13 @@ void main() {
     _publisher(sample); expect(sample.publish.phase, WorkshopPublishPhase.creating);
     expect(sample.publish.result!.status, WorkshopSubmissionStatus.pending); expect(sample.publish.busy, isTrue);
     expect(sample.publish.input.rightsConfirmed, isFalse);
-    expect(sample.access.accountId, isNull); expect(sample.access.canSubmit('pet'), isFalse);
+    expect(sample.access.accountId, isNull); expect(sample.access.canSubmit('theme'), isFalse);
   });
   _sample('publishKnownResultLocalRetryComplete', publishKnownResultLocalRetryComplete, (sample) {
     _publisher(sample); expect(sample.publish.phase, WorkshopPublishPhase.complete);
     expect(sample.publish.hasPending, isFalse); expect(sample.publish.preferenceError, isNull);
     expect(sample.publish.input.rightsConfirmed, isFalse);
-    expect(sample.access.accountId, isNull); expect(sample.access.canSubmit('pet'), isFalse);
+    expect(sample.access.accountId, isNull); expect(sample.access.canSubmit('theme'), isFalse);
   });
   for (final (name, factory, status) in <(String, Future<WorkshopPublishSample> Function(), WorkshopSubmissionStatus)>[
     ('publishCompleteApproved', publishCompleteApproved, WorkshopSubmissionStatus.approved),

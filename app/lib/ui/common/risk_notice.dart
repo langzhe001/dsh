@@ -169,15 +169,6 @@ abstract final class RiskNotices {
     action: appL10n.phonePrivilegedRootPrepare,
   );
 
-  /// 宠物 › App 外显示, before the trip to 「显示在其他应用上层」.
-  static RiskNotice get petOverlay => RiskNotice(
-    id: 'pets.overlay-permission',
-    level: RiskLevel.medium,
-    title: appL10n.riskPetOverlayTitle,
-    body: appL10n.riskPetOverlayBody,
-    action: appL10n.riskPetOverlayAction,
-  );
-
   // Plugin-gated Root: the copy is the app's own; a plugin can ask for these
   // sheets (`hostRoot` effects) but never word them.
 

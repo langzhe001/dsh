@@ -89,22 +89,6 @@ void main() {
       expect(index.search('First').single.synonym, 'First');
     });
 
-    test('iOS search keeps the available PiP setting and filters unsupported renderer controls', () {
-      List<String?> ids(String query) => [
-        for (final hit in searchSettings(
-          query,
-          spots: SettingsIndex.spots,
-          features: const [],
-          zh: _zh,
-          en: _en,
-          androidFeatures: false,
-          ios: true,
-        ))
-          hit.spot?.id,
-      ];
-      expect(ids('桌面宠物'), contains(Spots.petOutsideApp.id));
-      expect(ids('悬浮窗里显示'), isNot(contains(Spots.petOverlayShows.id)));
-    });
 
     test('Android system commands find the phone page, not the engine shell', () {
       final androidShell = SettingsIndex.entry(SettingsPageId.phoneAndroidShell);
@@ -202,10 +186,6 @@ void main() {
       expect(ids, contains(Spots.webSearchKey.id));
     });
 
-    test('「宠物」: the pets page first', () {
-      expect(_ids('宠物').first, SettingsIndex.entry(SettingsPageId.pets).id);
-      expect(_ids('pets').first, SettingsIndex.entry(SettingsPageId.pets).id);
-    });
 
     test('a title beats a synonym, a synonym the path; frequent wins a tie', () {
       final hits = _search('通知');

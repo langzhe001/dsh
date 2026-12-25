@@ -277,8 +277,8 @@ void main() {
           _known(stateInstalled(id: 'pulled'), unavailable: 'workshop_version_withdrawn', withdrawn: true),
           _known(stateInstalled(id: 'far', origin: otherStateOrigin), unavailable: 'workshop_other_origin'),
           _known(stateInstalled(id: 'lost'), unavailable: 'workshop_not_found'),
-          _local(stateInstalled(id: 'broken', issue: 'workshop_pet_bad_pack')),
-          _local(stateInstalled(kind: 'companion', id: 'she', version: '3.1.0')),
+          _local(stateInstalled(id: 'broken', issue: 'workshop_theme_bad_pack')),
+          _local(stateInstalled(id: 'she', version: '3.1.0')),
           _local(_untrusted),
         ]),
       );
@@ -286,14 +286,14 @@ void main() {
       // No public entry: the receipt's id is the name; no catalogue half:
       // nothing about updates or withdrawal.
       expect(find.text('plain'), findsOneWidget);
-      expect(find.text('像素宠物 · 1.0.0'), findsOneWidget);
+      expect(find.text('主题包 · 1.0.0'), findsOneWidget);
       expect(find.text('新猫'), findsOneWidget);
       expect(find.text('1.0.0 · 有更新'), findsOneWidget);
       expect(find.text('1.0.0 · 这个版本已被撤回'), findsOneWidget);
       expect(find.text('1.0.0 · 来自别的工坊'), findsOneWidget);
       expect(find.text('1.0.0 · 工坊里现在找不到它'), findsOneWidget);
       expect(find.text('1.0.0 · 这个包损坏了'), findsOneWidget);
-      expect(find.text('伙伴 · 3.1.0'), findsOneWidget);
+      expect(find.text('主题包 · 3.1.0'), findsOneWidget);
       // No trusted receipt: the local id and the problem, nothing guessed.
       expect(find.text('user:untrusted'), findsOneWidget);
       expect(find.text('安装记录对不上'), findsOneWidget);
@@ -387,7 +387,7 @@ void main() {
         tester,
         _list([
           _known(
-            stateInstalled(issue: 'workshop_pet_bad_pack'),
+            stateInstalled(issue: 'workshop_theme_bad_pack'),
             unavailable: 'workshop_version_withdrawn',
             withdrawn: true,
           ),
@@ -625,14 +625,14 @@ void main() {
     });
 
     testWidgets('failed: the row keeps saying so and its sheet says why, in words', (tester) async {
-      final local = stateInstalled(kind: 'companion', id: 'she');
+      final local = stateInstalled(id: 'she');
       final bench = await _pump(
         tester,
         _list([_local(local)], removal: WorkshopRemovalState(phase: WorkshopRemovalPhase.removing, target: local)),
       );
 
       // A re-read hands out a new object for the same receipt.
-      final again = stateInstalled(kind: 'companion', id: 'she');
+      final again = stateInstalled(id: 'she');
       bench.installed.show(
         _list(
           [_local(again)],
@@ -660,7 +660,7 @@ void main() {
     });
 
     testWidgets('a failed uninstall is put away by 「知道了」, and the row says what the phone says again', (tester) async {
-      final local = stateInstalled(kind: 'companion', id: 'she');
+      final local = stateInstalled(id: 'she');
       final bench = await _pump(
         tester,
         _list(
@@ -751,11 +751,11 @@ void main() {
       );
 
       expect(find.text('已卸载'), findsNothing);
-      expect(find.text('像素宠物 · 1.0.0'), findsOneWidget);
+      expect(find.text('主题包 · 1.0.0'), findsOneWidget);
     });
 
     testWidgets('share my setup button opens workshop setup share sheet with installed items and plugins', (tester) async {
-      final pet = stateInstalled(kind: 'pet', id: 'cat', version: '1.0.0');
+      final pet = stateInstalled(id: 'cat', version: '1.0.0');
       final theme = stateInstalled(kind: 'theme', id: 'cobalt-codex', version: '1.2.0');
       final thirdPartyBundle = PluginBundle.fromJson({
         'name': 'dsh-plugin-weather',
@@ -773,7 +773,7 @@ void main() {
         _list([
           WorkshopInstalledRow(
             local: pet,
-            remote: WorkshopInstalledState(installed: pet, entry: stateEntry(kind: 'pet', id: 'cat', zh: '小猫')),
+            remote: WorkshopInstalledState(installed: pet, entry: stateEntry(id: 'cat', zh: '小猫')),
           ),
           WorkshopInstalledRow(
             local: theme,
@@ -795,7 +795,7 @@ void main() {
 
       // Setup share sheet lists preselected workshop creations and third-party plugin.
       expect(find.byKey(const ValueKey('share-workshop-setup-name')), findsOneWidget);
-      expect(find.byKey(const ValueKey('share-setup-item-workshop:pet/cat')), findsOneWidget);
+      expect(find.byKey(const ValueKey('share-setup-item-workshop:theme/cat')), findsOneWidget);
       expect(find.byKey(const ValueKey('share-setup-item-workshop:theme/cobalt-codex')), findsOneWidget);
       expect(find.byKey(const ValueKey('share-setup-item-plugin:dsh-plugin-weather')), findsOneWidget);
     });

@@ -415,7 +415,6 @@ void main() {
       }
       for (final (feature, title) in [
         (AccessFeature.files, '读写手机里的文件'),
-        (AccessFeature.pet, '桌宠与悬浮窗'),
         (AccessFeature.phone, '手机操控'),
         (AccessFeature.background, '后台持续运行'),
         (AccessFeature.voice, '语音输入'),

@@ -65,7 +65,7 @@ void main() {
 
   test('cover downloads coalesce, survive restart only after validation, and stop on withdrawal', () async {
     final bytes = [1, 2, 3], digest = sha256.convert(bytes).toString();
-    final meta = {...workshopMeta(), 'previewSource': 'pet-idle'};
+    final meta = {...workshopMeta(), 'previewSource': 'theme-preview'};
     final entry = {...workshopEntryJson(metadata: meta), 'preview': {
       'sha256': digest, 'size': 3, 'width': 1, 'height': 1,
       'path': '/market/workshop/pet/cat/1.0.0/${meta['sha256']}/preview/$digest.png',
@@ -384,7 +384,7 @@ void main() {
     expect((await client.submission(workshopTestId, credential: credential)).ownerOrigin, credential.account);
     expect((await client.submissions(credential: credential)).submissions.single.ownerOrigin, credential.account);
     expect((await client.withdraw(workshopTestId, 'take down', credential: credential)).status, WorkshopSubmissionStatus.withdrawn);
-    expect(await client.report(kind: 'pet', id: 'cat', version: '1.0.0', reason: 'report', credential: credential), workshopTestId);
+    expect(await client.report(kind: 'theme', id: 'cat', version: '1.0.0', reason: 'report', credential: credential), workshopTestId);
     expect(authorCalls, 6);
     expect(credential.account.toString(), account);
   });
@@ -512,7 +512,7 @@ void main() {
       return workshopJsonResponse({'reportId': workshopTestId}, status: 201);
     };
     expect((await client.withdraw(workshopTestId, 'take down', credential: credential)).status, WorkshopSubmissionStatus.withdrawn);
-    expect(await client.report(kind: 'pet', id: 'cat', version: '1.0.0', reason: 'report', credential: credential), workshopTestId);
+    expect(await client.report(kind: 'theme', id: 'cat', version: '1.0.0', reason: 'report', credential: credential), workshopTestId);
     await expectLater(client.createSubmission(WorkshopMetadata.fromJson(workshopMeta()), requestId: workshopTestId,
       rightsConfirmed: true, credential: credential), workshopError('workshop_upload_disabled'));
   });
@@ -622,7 +622,7 @@ void main() {
 
   test('createSubmission forwards metadata category to the Worker', () async {
     Map<String, Object?>? postedBody;
-    final meta = WorkshopMetadata.fromJson({...workshopMeta(kind: 'pet', id: 'fox'), 'category': 'animal'});
+    final meta = WorkshopMetadata.fromJson({...workshopMeta(id: 'fox'), 'category': 'glass'});
     http.route = (method, url, _, body) {
       if (url.path.endsWith('/capabilities')) {
         return workshopJsonResponse({...workshopCaps(), 'categories': workshopCategoriesByKind});
@@ -636,7 +636,7 @@ void main() {
       rightsConfirmed: true,
       credential: credential,
     );
-    expect(postedBody?['category'], 'animal');
-    expect(created.metadata.category, 'animal');
+    expect(postedBody?['category'], 'glass');
+    expect(created.metadata.category, 'glass');
   });
 }

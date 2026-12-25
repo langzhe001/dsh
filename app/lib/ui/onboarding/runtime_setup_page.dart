@@ -44,7 +44,6 @@ class RuntimeSetupPage extends ConsumerStatefulWidget {
     this.choose = false,
     this.onRemote,
     this.onLocal,
-    this.onTavern,
     this.waiting = false,
     this.leading,
   });
@@ -64,7 +63,6 @@ class RuntimeSetupPage extends ConsumerStatefulWidget {
   final VoidCallback? onLocal;
 
   /// 和角色聊天 in the choice (first run): 酒馆 without the runtime.
-  final VoidCallback? onTavern;
 
   /// Set up while unpacking and done with it: the progress says it will go
   /// on by itself (and, when it can, that a notification will say so).
@@ -169,7 +167,6 @@ class _RuntimeSetupPageState extends ConsumerState<RuntimeSetupPage> {
               leading: widget.leading,
               onLocal: widget.onLocal ?? () => _install(),
               onRemote: widget.onRemote!,
-              onTavern: widget.onTavern,
             )
           : KeyedSubtree(key: const ValueKey('progress'), child: _progress(context, state, view)),
     );

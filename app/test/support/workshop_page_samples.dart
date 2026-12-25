@@ -85,7 +85,7 @@ WorkshopPublicationInput workshopSampleInput({
     tags: tags, rightsConfirmed: rights);
 }
 
-WorkshopEntry workshopSampleEntry({String kind = 'pet', String id = 'moon-cat',
+WorkshopEntry workshopSampleEntry({String kind = 'theme', String id = 'moon-cat',
   String version = '2.0.0', String minApp = '1.0.0',
   WorkshopSampleText text = WorkshopSampleText.shortChinese,
   List<String> blocked = const [], String? hash}) {
@@ -96,7 +96,7 @@ WorkshopEntry workshopSampleEntry({String kind = 'pet', String id = 'moon-cat',
     'blockedVersions': blocked});
 }
 
-WorkshopInstalled workshopSampleInstalled({String kind = 'pet', String id = 'moon-cat',
+WorkshopInstalled workshopSampleInstalled({String kind = 'theme', String id = 'moon-cat',
   String version = '2.0.0', Uri? origin, String? issue, String? hash}) => WorkshopInstalled(
     localId: kind == 'companion' ? 'companion' : 'user-$id', issue: issue,
     receipt: WorkshopReceipt(kind: kind, id: id, version: version,

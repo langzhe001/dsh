@@ -46,13 +46,7 @@ enum SpotCondition {
   animationsOn,
 
   /// Only in builds that come with a Workshop.
-  workshopBuilt,
-
-  /// Only while 精简模式 hasn't put the pet away.
-  petsShown,
-
-  /// Only while 精简模式 hasn't put 社区 away.
-  communityShown;
+  workshopBuilt;
 
   String label(L10n l10n) => switch (this) {
     localHost => l10n.searchNeedsLocal,
@@ -62,7 +56,6 @@ enum SpotCondition {
     openChat => l10n.searchNeedsChat,
     animationsOn => l10n.searchNeedsAnimations,
     workshopBuilt => l10n.searchNeedsWorkshop,
-    petsShown || communityShown => l10n.searchNeedsSlimShown,
   };
 }
 
@@ -88,7 +81,6 @@ enum SettingsPageId {
   media,
   plugins,
   appearance,
-  pets,
   interface,
   notifications,
   voice,
@@ -537,16 +529,6 @@ final _pages = <SettingsPageMeta>[
     freq: Freq.medium,
     links: const ['appearance'],
   ),
-  SettingsPageMeta(
-    SettingsPageId.pets,
-    title: (l) => l.botsPets,
-    group: _look,
-    keywords: (l) => l.searchKwPets,
-    ohosKeywords: (l) => l.harmonyKwPets,
-    freq: Freq.medium,
-    links: const ['pets'],
-    condition: SpotCondition.petsShown,
-  ),
   // 通用
   SettingsPageMeta(
     SettingsPageId.interface,
@@ -737,14 +719,6 @@ abstract final class Spots {
     keywords: (l) => l.searchKwHelp,
     condition: SpotCondition.nativeUi,
   );
-  static final community = SettingSpot(
-    'community',
-    page: SettingsPageId.hub,
-    group: _help,
-    title: (l) => l.hubSettingsCommunity,
-    keywords: (l) => l.searchKwCommunity,
-    condition: SpotCondition.communityShown,
-  );
 
   // The agents the Host can run (AgentsPage); a row of the hub, not an
   // indexed page: its rows are whatever the Host has.
@@ -926,77 +900,15 @@ abstract final class Spots {
   );
 
   // 宠物.
-  static final petSize = SettingSpot(
-    'pet-size',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetSize,
-    keywords: (l) => l.searchKwPetSize,
-  );
-  static final petQuiet = SettingSpot(
-    'pet-quiet',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetQuiet,
-    keywords: (l) => l.searchKwPetQuiet,
-  );
-  static final petOutsideApp = SettingSpot(
-    'pet-outside-app',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetOutsideApp,
-    keywords: (l) => l.searchKwPetOutside,
-    androidOnly: true,
-    iosToo: true,
-  );
-  static final petDisplayWhen = SettingSpot(
-    'pet-display-when',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetDisplayWhen,
-    keywords: (l) => l.searchKwPetDisplayWhen,
-    androidOnly: true,
-    iosToo: true,
-  );
-  static final petOverlayFade = SettingSpot(
-    'pet-overlay-fade',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetFadeIdle,
-    keywords: (l) => l.searchKwPetFade,
-    androidOnly: true,
-  );
-  static final petOverlayShows = SettingSpot(
-    'pet-overlay-shows',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetOverlayShows,
-    keywords: (l) => l.searchKwPetOverlayShows,
-    androidOnly: true,
-  );
-  static final petOverlayFraming = SettingSpot(
-    'pet-overlay-framing',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetOverlayFraming,
-    keywords: (l) => l.searchKwPetOverlayFraming,
-    androidOnly: true,
-  );
-  static final petMake = SettingSpot(
-    'pet-make',
-    page: SettingsPageId.pets,
-    title: (l) => l.botsPetMake,
-    keywords: (l) => l.searchKwPets,
-  );
   static final workshop = SettingSpot(
     'workshop',
-    page: SettingsPageId.pets,
+    page: SettingsPageId.hub,
     title: (l) => l.workshopTitle,
     keywords: (l) => l.searchKwWorkshop,
     condition: SpotCondition.workshopBuilt,
   );
 
   // 界面.
-  static final slimMode = SettingSpot(
-    'slim-mode',
-    page: SettingsPageId.interface,
-    title: (l) => l.slimTitle,
-    keywords: (l) => l.searchKwSlimMode,
-    link: 'slim-mode',
-  );
   static final uiMode = SettingSpot(
     'ui-mode',
     page: SettingsPageId.interface,
@@ -1388,7 +1300,6 @@ final _rows = <SettingSpot>[
   Spots.foldTurns,
   Spots.language,
   Spots.askAi,
-  Spots.community,
   Spots.agents,
   Spots.addProvider,
   Spots.permissionCurrent,
@@ -1412,16 +1323,7 @@ final _rows = <SettingSpot>[
   Spots.iconShortcut,
   Spots.launchScreen,
   Spots.wallpaper,
-  Spots.petSize,
-  Spots.petQuiet,
-  Spots.petOutsideApp,
-  Spots.petDisplayWhen,
-  Spots.petOverlayFade,
-  Spots.petOverlayShows,
-  Spots.petOverlayFraming,
-  Spots.petMake,
   Spots.workshop,
-  Spots.slimMode,
   Spots.uiMode,
   Spots.hardwareEnterSends,
   Spots.chatSuggestions,

@@ -11,7 +11,6 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../companion/companion_agent_phone_tools.dart' show companionPhoneWindow;
 import '../l10n/l10n.dart';
 import '../state/connection_state.dart';
 import '../state/hosts_state.dart';
@@ -30,20 +29,10 @@ sealed class LauncherEntry {
     final text = raw['text'] is String ? raw['text'] as String : '';
     final path = raw['path'];
     final draftId = raw['draftId'];
-    final taskId = raw['taskId'];
-    final taskRev = raw['taskRev'];
-    final companion = companionPhoneWindow(sessionId is String ? sessionId : null);
     return switch (raw['kind']) {
       'new' => NewChatEntry(text: text),
       'voice' => NewChatEntry(voice: true, text: text),
-      'companion_assistant' => CompanionAssistantEntry(
-        page: raw['page'] is String ? raw['page'] as String : null,
-        returnToApp: raw['returnToApp'] == true,
-      ),
       'screenshot' when path is String && path.startsWith('/') && !path.contains('\u0000') => ScreenshotEntry(path),
-      // A companion phone task's way back comes on its own session id: she is
-      // no conversation in the chat.
-      'chat' when companion != null => OpenCompanionEntry(room: companion == 'room'),
       'chat' when draftId != null && ((host != null && host != HostRef.local.encode()) ||
           draftId is! String || !_draftUuid.hasMatch(draftId)) => null,
       'chat' when sessionId is String && sessionId.isNotEmpty => OpenChatEntry(
@@ -51,25 +40,12 @@ sealed class LauncherEntry {
         sessionId,
         draftId: draftId as String?,
       ),
-      'companion_task'
-          when taskId is String && taskId.isNotEmpty && !taskId.contains('\u0000') && taskRev is int && taskRev > 0 =>
-        OpenCompanionTaskEntry(taskId, taskRev),
       _ => null,
     };
   }
 
   static final _draftUuid = RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
 
-  /// Her full-mode session works the phone too. Its way back (a finished
-  /// task, 回到 DSH Go, a prompt) is her room like her own runs', never a chat.
-  /// Her room shows the [active] host's conversation: one on another host
-  /// opens as the chat it is there.
-  LauncherEntry forCompanion(bool Function(HostRef host, String sessionId) hers, {required HostRef active}) =>
-      switch (this) {
-        OpenChatEntry(:final host, :final sessionId) when host == active && hers(host, sessionId) =>
-          const OpenCompanionEntry(room: true),
-        _ => this,
-      };
 }
 
 /// A new conversation; [voice] starts dictation in its composer.
@@ -81,13 +57,6 @@ class NewChatEntry extends LauncherEntry {
   final bool voice;
 }
 
-/// The Android digital assistant opened the room, optionally with a system Assist snapshot.
-class CompanionAssistantEntry extends LauncherEntry {
-  const CompanionAssistantEntry({this.page, this.returnToApp = false});
-
-  final String? page;
-  final bool returnToApp;
-}
 
 /// A pet screenshot in the app's private cache, authenticated by the native
 /// entry bridge. It is attached to a new-chat draft, never sent automatically.
@@ -106,23 +75,6 @@ class OpenChatEntry extends LauncherEntry {
   final String? draftId;
 }
 
-/// Back from a companion phone task (it finished, 回到 DSH Go, a prompt
-/// opened): her [room] when it was asked for there; from her floating self or
-/// her notification, the app as the person left it.
-class OpenCompanionEntry extends LauncherEntry {
-  const OpenCompanionEntry({required this.room});
-
-  final bool room;
-}
-
-/// A trusted reminder notification opens its stored task, without choosing a
-/// host or claiming that the current revision is the one that fired.
-class OpenCompanionTaskEntry extends LauncherEntry {
-  const OpenCompanionTaskEntry(this.taskId, this.taskRev);
-
-  final String taskId;
-  final int taskRev;
-}
 
 /// A conversation as a launcher shortcut.
 class RecentShortcut {

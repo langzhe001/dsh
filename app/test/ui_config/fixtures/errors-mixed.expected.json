@@ -163,21 +163,6 @@
       "message": "颜色要写成 #RRGGBB"
     },
     {
-      "pointer": "/pet/id",
-      "kind": "invalid",
-      "message": "id 只能用小写字母、数字和 -"
-    },
-    {
-      "pointer": "/pet/position",
-      "kind": "invalid",
-      "message": "不支持的值「middle」，可选：top-left、top-right、bottom-left、bottom-right"
-    },
-    {
-      "pointer": "/pet/quiet",
-      "kind": "invalid",
-      "message": "应该是 true 或 false"
-    },
-    {
       "pointer": "/plugins/seats/Bad Slot",
       "kind": "invalid",
       "message": "slot 名格式不对"

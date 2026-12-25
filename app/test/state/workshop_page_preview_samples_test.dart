@@ -13,7 +13,7 @@ import 'workshop_state_support.dart';
 
 void _preview(WorkshopPreview preview, WorkshopMetadata metadata) {
   final png = workshopSamplePreviewPng();
-  final input = WorkshopPreviewInput.companionPng(png);
+  final input = WorkshopPreviewInput.themePng(png);
   expect(preview.sha256, sha256.convert(png).toString());
   expect(preview.size, png.length);
   expect((preview.width, preview.height), (input.width, input.height));
@@ -30,7 +30,7 @@ void _publisher(WorkshopPublishSample sample, String kind) {
   expect(access.worker, stateOrigin);
   expect(access.account, Uri.parse('https://github.com'));
   expect(access.capabilities!.account.origin, access.account);
-  expect(access.capabilities!.preview!.sources, {'pet-idle', 'companion-preview'});
+  expect(access.capabilities!.preview!.sources, {'theme-preview'});
   expect(state.pendingChecked, isTrue);
   expect(state.working, isFalse);
   expect(state.source!.kind, kind);
@@ -49,7 +49,7 @@ void main() {
     expect(state.localStateKnown, isTrue);
     expect(state.refreshError, isNull);
     expect(state.localError, isNull);
-    expect(state.visibleItems, hasLength(3));
+    expect(state.visibleItems, hasLength(2));
     final client = StateClient(origin: state.origin);
     for (final item in state.visibleItems) {
       final entry = item.entry;
@@ -67,14 +67,14 @@ void main() {
         expect(WorkshopEntry.fromJson(entry.toJson()).preview!.toJson(), preview.toJson());
       }
     }
-    expect(state.visibleItems.where((item) => item.entry.preview != null), hasLength(2));
+    expect(state.visibleItems.where((item) => item.entry.preview != null), hasLength(1));
     expect(client.networkReads, 0, reason: 'URI construction is not an image request');
     final copy = workshopSamplePreviewPng()..fillRange(0, 8, 0);
     expect(copy.take(8), everyElement(0));
     expect(workshopSamplePreviewPng().take(8), [137, 80, 78, 71, 13, 10, 26, 10]);
   });
 
-  for (final kind in ['pet', 'companion']) {
+  for (final kind in ['theme']) {
     test('$kind detail takes its preview from the actual catalog item projection', () async {
       final sample = await detailWithPublicPreview(kind: kind);
       expect(sample.catalog.refreshError, isNull);
@@ -88,8 +88,7 @@ void main() {
     });
 
     test('$kind selected, ready and known pending snapshots retain one preview intent', () async {
-      final selected = await (kind == 'pet'
-        ? publishPetPreviewSelected() : publishCompanionPreviewSelected());
+      final selected = await publishPetPreviewSelected();
       _publisher(selected, kind);
       expect(selected.publish.phase, WorkshopPublishPhase.idle);
       expect(selected.publish.input.rightsConfirmed, isFalse);
@@ -98,15 +97,9 @@ void main() {
       expect(selected.publish.result, isNull);
       expect(selected.publish.error, isNull);
       final input = selected.publish.source!.preview!;
-      if (kind == 'companion') {
-        expect((input.width, input.height, input.size), (2, 3, workshopSamplePreviewPng().length));
-      } else {
-        expect(input.width, isNull, reason: 'the pet selection contains a mode, not derived image bytes');
-        expect(input.size, isNull);
-      }
+      expect((input.width, input.height, input.size), (2, 3, workshopSamplePreviewPng().length));
 
-      final ready = await (kind == 'pet'
-        ? publishPetPreviewReady() : publishCompanionPreviewReady());
+      final ready = await publishPetPreviewReady();
       _publisher(ready, kind);
       final metadata = ready.publish.preparedMetadata!;
       expect(ready.publish.phase, WorkshopPublishPhase.ready);
@@ -115,17 +108,9 @@ void main() {
       expect(ready.publish.result, isNull);
       expect(ready.publish.error, isNull);
       expect(metadata.toJson(), workshopSamplePreviewEntry(kind: kind).metadata.toJson());
-      if (kind == 'pet') {
-        expect(ready.publish.files, ['pack.json', 'idle.png']);
-      } else {
-        expect(ready.publish.files, [
-          'character/character.json', 'character/model.model3.json',
-          'character/model.moc3', 'character/texture.png', 'character/preview.png',
-        ]);
-      }
+      expect(ready.publish.files, ['theme.json', 'preview.png']);
 
-      final pending = await (kind == 'pet'
-        ? publishPetPreviewAwaitingReview() : publishCompanionPreviewAwaitingReview());
+      final pending = await publishPetPreviewAwaitingReview();
       _publisher(pending, kind);
       final result = pending.publish.result!;
       expect(pending.publish.phase, WorkshopPublishPhase.complete);
@@ -146,8 +131,8 @@ void main() {
   }
 
   for (final (kind, code, factory) in [
-    ('pet', 'workshop_preview_dimensions', publishPetPreviewDimensionsFailed),
-    ('companion', 'workshop_preview_conflict', publishCompanionPreviewConflictFailed),
+    ('theme', 'workshop_preview_dimensions', publishPetPreviewDimensionsFailed),
+    ('theme', 'workshop_preview_conflict', publishCompanionPreviewConflictFailed),
   ]) {
     test('$kind preparation exposes the actual notifier error for $code', () async {
       final sample = await factory();
@@ -169,10 +154,10 @@ void main() {
     try {
       await harness.start();
       expect(harness.controller.selectSource(const WorkshopPublishSource(
-        kind: 'companion', localId: 'companion', name: 'Companion')), isTrue);
+        kind: 'theme', localId: 'companion', name: 'Companion')), isTrue);
       expect(harness.controller.setInput(workshopSampleInput()), isTrue);
       final before = harness.state;
-      expect(() => WorkshopPreviewInput.companionPng(Uint8List(0)),
+      expect(() => WorkshopPreviewInput.themePng(Uint8List(0)),
         throwsA(isA<WorkshopException>().having((error) => error.code, 'code', 'workshop_preview_size')));
       expect(harness.state, same(before));
       expect(harness.state.source!.preview, isNull);

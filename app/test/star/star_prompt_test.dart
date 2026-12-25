@@ -15,8 +15,6 @@
 import 'dart:convert';
 
 import 'package:dsh_app/l10n/l10n.dart';
-import 'package:dsh_app/pets/pet_mood.dart';
-import 'package:dsh_app/pets/pet_signals.dart';
 import 'package:dsh_app/runtime/runtime_bridge.dart' show RuntimePhase, RuntimeStatus;
 import 'package:dsh_app/runtime/runtime_state.dart';
 import 'package:dsh_app/state/draft_store.dart';
@@ -97,8 +95,6 @@ class Value<T> extends Notifier<T> {
   void put(T value) => state = value;
 }
 
-final _pending = NotifierProvider<Value<List<PetPending>>, List<PetPending>>(() => Value(const []));
-
 class FakePhone extends PhoneTaskSeenController {
   @override
   ({bool active, Duration? lastActive}) build() => (active: false, lastActive: null);
@@ -173,7 +169,6 @@ class _Bench {
       opened.add(uri);
       return browser;
     }),
-    petPendingProvider.overrideWith((ref) => ref.watch(_pending)),
     phoneTaskSeenProvider.overrideWith(FakePhone.new),
   ];
 }
@@ -687,25 +682,7 @@ void main() {
       expect(bench.showing, isTrue, reason: 'once it is quiet again');
     }
 
-    testWidgets('a turn runs in the conversation on screen', (tester) async {
-      const busy = PetFocus(host: HostRef.local, sessionId: 's1', activity: PetActivity.working);
-      await blocked(
-        tester,
-        (b) async => b.container.read(petFocusProvider.notifier).report(busy),
-        lift: (b) async =>
-            b.container.read(petFocusProvider.notifier).report(const PetFocus(host: HostRef.local, sessionId: 's1')),
-      );
-    });
 
-    testWidgets('an approval or a question waits', (tester) async {
-      await blocked(
-        tester,
-        (b) async => b.container.read(_pending.notifier).put([
-          const PetPending(host: HostRef.local, sessionId: 's3', key: 'e1'),
-        ]),
-        lift: (b) async => b.container.read(_pending.notifier).put(const []),
-      );
-    });
 
     testWidgets('a page, sheet or dialog is over the chat', (tester) async {
       await blocked(

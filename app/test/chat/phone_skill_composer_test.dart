@@ -4,8 +4,6 @@ import 'dart:convert';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/phone/phone_channel.dart';
-import 'package:dsh_app/pets/pet_signals.dart';
-import 'package:dsh_app/pets/pet_state.dart';
 import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/composer_insert.dart';
 import 'package:dsh_app/state/connection_state.dart';
@@ -102,7 +100,6 @@ void main() {
     late HostConnection connection;
     SessionFollowEpoch? observedEpoch;
     final overrides = [
-      petScopedStateProvider.overrideWith((ref, scope) => const PetState()),
       // These are plain-text phone-route tests, not media generation tests.
       mediaPluginProvider.overrideWithValue(MediaPluginState.absent),
       for (final override in ui.overrides)

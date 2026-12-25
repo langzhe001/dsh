@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:dsh_app/state/easter_egg_state.dart';
 import 'package:dsh_app/state/market_stats.dart';
 import 'package:dsh_app/state/workshop_account_state.dart';
 import 'package:dsh_app/l10n/l10n.dart';
@@ -141,7 +140,7 @@ void main() {
 
     expect(find.byType(WorkshopSubmissionRow), findsNWidgets(3));
     expect(find.text('小猫'), findsNWidgets(3));
-    expect(find.text('${zh.workshopKindPet} · 1.0.0'), findsNWidgets(3));
+    expect(find.text('${zh.workshopKindTheme} · 1.0.0'), findsNWidgets(3));
     final chips = tester.widgetList<StatusChip>(find.byType(StatusChip)).map((chip) => chip.label).toList();
     expect(chips, [zh.workshopMineStatusPending, zh.workshopMineStatusRejected, zh.workshopMineStatusWithdrawn]);
     // 一个投稿入口，没有第二个实心按钮。
@@ -644,7 +643,7 @@ void main() {
           // Two approved versions of pet/cat should count as 1 unique work without double-counting stats.
           approvedRow(
             sid: personalFirstId,
-            kind: 'pet',
+            kind: 'theme',
             id: 'cat',
             version: '1.0.0',
             zhTitle: '小猫',
@@ -652,7 +651,7 @@ void main() {
           ),
           approvedRow(
             sid: personalSecondId,
-            kind: 'pet',
+            kind: 'theme',
             id: 'cat',
             version: '1.1.0',
             zhTitle: '小猫新版',
@@ -671,7 +670,7 @@ void main() {
       final stats = MarketStatsSnapshot(
         generatedAt: DateTime.utc(2026, 12, 10),
         workshop: const {
-          'pet/cat': ItemEngagementStats(downloads: 40, likes: 8),
+          'theme/cat': ItemEngagementStats(downloads: 40, likes: 8),
           'theme/cobalt-codex': ItemEngagementStats(downloads: 80, likes: 15),
         },
       );
@@ -694,15 +693,6 @@ void main() {
       expect(find.text('120'), findsOneWidget);
       expect(find.text('23'), findsOneWidget);
 
-      // Easter egg creator badge unlocked and milestone echo queued for 伙伴小屋!
-      final container = ProviderScope.containerOf(tester.element(find.byType(WorkshopMineSliver)));
-      final egg = container.read(easterEggProvider);
-      expect(egg.hasBadge(EasterEggBadgeId.workshopCreator), isTrue);
-      expect(egg.workshopLikeMilestone, 10);
-      expect(egg.workshopDownloadMilestone, 50);
-      expect(egg.pendingWorkshopEcho, isNotNull);
-      expect(egg.pendingWorkshopEcho!.kind, WorkshopMilestoneKind.likes);
-      expect(egg.pendingWorkshopEcho!.topWorkTitle, '钴蓝手稿');
       expectNoCodes(tester);
     });
   });

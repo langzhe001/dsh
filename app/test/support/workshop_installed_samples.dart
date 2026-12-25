@@ -19,7 +19,7 @@ Future<WorkshopInstalledListState> _installedRows(List<WorkshopLocalEntry> rows,
 
 Future<WorkshopInstalledListState> installedTrustedHealthy() => _installedRows([workshopSampleInstalled()]);
 Future<WorkshopInstalledListState> installedTrustedLocalIssue() => _installedRows([
-  workshopSampleInstalled(issue: 'workshop_pet_not_a_pack'),
+  workshopSampleInstalled(issue: 'workshop_theme_not_a_pack'),
 ]);
 Future<WorkshopInstalledListState> installedUntrustedReceiptIssue() => _installedRows([
   const WorkshopInstallationIssue(localId: 'user-unreadable', issue: 'workshop_install_record'),
@@ -47,13 +47,13 @@ Future<WorkshopInstalledListState> installedRestrictedNewVersion() => _installed
   withdrawn: [workshopSampleInstalled(version: '1.0.0')]));
 
 Future<WorkshopInstalledListState> installedWithdrawnOldVersionHasUpdate() => _installedRows([
-  workshopSampleInstalled(version: '1.0.0', issue: 'workshop_pet_not_a_pack'),
+  workshopSampleInstalled(version: '1.0.0', issue: 'workshop_theme_not_a_pack'),
 ], catalog: _sampleCatalog(entries: [workshopSampleEntry(blocked: ['1.0.0'])],
   withdrawn: [workshopSampleInstalled(version: '1.0.0')]));
 
 Future<WorkshopInstalledListState> installedEmpty() => _installedRows([]);
 Future<WorkshopInstalledListState> installedWithoutWorker() => _installedRows([
-  workshopSampleInstalled(issue: 'workshop_pet_not_a_pack'),
+  workshopSampleInstalled(issue: 'workshop_theme_not_a_pack'),
 ], configured: false);
 
 Future<WorkshopInstalledListState> installedInitial() async {
@@ -135,7 +135,7 @@ Future<WorkshopInstalledListState> _installedRemoval({bool captureRemoving = fal
   bool untrusted = false, bool fail = false, bool refreshFailure = false}) async {
   final WorkshopLocalEntry row = untrusted
     ? const WorkshopInstallationIssue(localId: 'user-unreadable', issue: 'workshop_install_record')
-    : workshopSampleInstalled(issue: 'workshop_pet_not_a_pack');
+    : workshopSampleInstalled(issue: 'workshop_theme_not_a_pack');
   final gate = _SampleGate();
   final packages = StatePackages()..rows = [row];
   packages.removeAction = (_) async {

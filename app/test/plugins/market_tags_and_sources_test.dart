@@ -2,9 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dsh_app/state/community_state.dart';
+import 'package:dsh_app/state/plugins/plugin_market.dart';
 import 'package:dsh_app/state/plugins_state.dart';
-import 'package:dsh_app/ui/community/community_page.dart';
 import 'package:dsh_app/ui/plugins/market_tab.dart';
 import 'package:dsh_app/ui/plugins/plugin_detail_sheet.dart';
 import 'package:dsh_app/ui/plugins/plugins_screen.dart';
@@ -16,7 +15,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../chat/support/harness.dart';
-import '../community/support.dart';
 import 'support/fake_plugin_host.dart';
 
 const _gitCommit = '0123456789abcdef0123456789abcdef01234567';
@@ -485,39 +483,6 @@ void main() {
       expect(find.descendant(of: proSheet, matching: find.text('此插件来自 Git 仓库，安装时需要连接 GitHub。')), findsOneWidget);
     });
 
-    testWidgets('CommunityPage resolves picks from both official and community catalogs with dynamic attribution', (
-      tester,
-    ) async {
-      usePhoneView(tester);
-      await tester.pumpWidget(
-        testApp(
-          const CommunityPage(),
-          overrides: [
-            ...pluginOverrides(
-              fakeHost(client),
-              index: _proSampleIndex(),
-              official: () async => officialFixtureMarket(),
-            ),
-            communityHttpProvider.overrideWithValue(ScriptedHttp({})),
-            communitySourcesProvider.overrideWithValue(const []),
-            communityBundleProvider.overrideWithValue(
-              () async => jsonEncode({
-                'schema': 1,
-                'revision': 1,
-                'plugins': [
-                  {'name': '@dsh-go/media', 'note': '官方媒体插件'},
-                  {'name': 'pro-mcp-bridge', 'note': '社区 MCP 桥接'},
-                ],
-              }),
-            ),
-          ],
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('官方媒体插件'), findsOneWidget);
-      expect(find.text('社区 MCP 桥接'), findsOneWidget);
-      expect(find.text('插件信息来自 DSH Market Pro'), findsOneWidget);
-    });
 
     testWidgets('PluginsScreen refresh only awaits active view and never blocks on slow inactive source', (
       tester,

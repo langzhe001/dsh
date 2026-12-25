@@ -9,7 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support.dart';
 
-Map<String, Object?> _previewContract({List<String> sources = const ['pet-idle', 'companion-preview']}) => {
+Map<String, Object?> _previewContract({List<String> sources = const ['theme-preview', 'theme-preview']}) => {
   'schema': 1, 'sources': sources, 'format': 'png',
   'maxWidth': 512, 'maxHeight': 512, 'maxPixels': 262144, 'maxBytes': 2097152,
 };
@@ -23,7 +23,7 @@ Map<String, Object?> _previewJson(Map<String, Object?> metadata) {
 }
 
 Map<String, Object?> _previewEntry() {
-  final metadata = {...workshopMeta(), 'previewSource': 'pet-idle'};
+  final metadata = {...workshopMeta(), 'previewSource': 'theme-preview'};
   return {...workshopEntryJson(metadata: metadata), 'preview': _previewJson(metadata)};
 }
 
@@ -47,7 +47,7 @@ void main() {
   });
 
   test('preview source is a kind-bound declaration preserved through publication and metadata', () {
-    for (final pair in {'pet': 'pet-idle', 'companion': 'companion-preview'}.entries) {
+    for (final pair in {'pet': 'theme-preview', 'companion': 'theme-preview'}.entries) {
       final value = {...workshopMeta(kind: pair.key), 'previewSource': pair.value};
       final metadata = WorkshopMetadata.fromJson(value);
       expect(metadata.previewSource, pair.value);
@@ -62,7 +62,7 @@ void main() {
   });
 
   test('known kinds reject mismatched, null and unknown source declarations', () {
-    for (final pair in {'pet': 'companion-preview', 'companion': 'pet-idle'}.entries) {
+    for (final pair in {'pet': 'theme-preview', 'companion': 'theme-preview'}.entries) {
       for (final mode in <Object?>[pair.value, null, '', 'future-preview', 7]) {
         final value = {...workshopMeta(kind: pair.key), 'previewSource': mode};
         expect(() => WorkshopMetadata.fromJson(value), workshopError('workshop_bad_metadata'));
@@ -98,7 +98,7 @@ void main() {
       'preview': value['preview'],
     });
     expect(submission.preview!.toJson(), preview.toJson());
-    expect(submission.metadata.previewSource, 'pet-idle');
+    expect(submission.metadata.previewSource, 'theme-preview');
   });
 
   test('unknown public kinds ignore a future preview shape while known kinds still reject it', () {
@@ -149,12 +149,12 @@ void main() {
 
   test('preview capability is optional but a present v1 contract is checked completely', () {
     final caps = WorkshopCapabilities.fromJson({...workshopCaps(), 'preview': _previewContract()});
-    expect(caps.preview!.sources, {'pet-idle', 'companion-preview'});
+    expect(caps.preview!.sources, {'theme-preview', 'theme-preview'});
     expect(() => caps.preview!.sources.add('later'), throwsUnsupportedError);
     for (final fields in <Map<String, Object?>>[
       {'schema': 2}, {'format': 'jpeg'}, {'maxWidth': 513}, {'maxHeight': 513},
       {'maxPixels': 262145}, {'maxBytes': 2097153},
-      {'sources': ['pet-idle', 'pet-idle']}, {'sources': [7]},
+      {'sources': ['theme-preview', 'theme-preview']}, {'sources': [7]},
     ]) {
       expect(() => WorkshopCapabilities.fromJson({
         ...workshopCaps(), 'preview': {..._previewContract(), ...fields},
@@ -220,10 +220,10 @@ void main() {
     });
 
     test('absent or missing-mode preview capability refuses before the create POST', () async {
-      final metadata = WorkshopMetadata.fromJson({...workshopMeta(), 'previewSource': 'pet-idle'});
+      final metadata = WorkshopMetadata.fromJson({...workshopMeta(), 'previewSource': 'theme-preview'});
       for (final caps in [
         workshopCaps(),
-        {...workshopCaps(), 'preview': _previewContract(sources: ['companion-preview'])},
+        {...workshopCaps(), 'preview': _previewContract(sources: ['theme-preview'])},
       ]) {
         http.route = (_, _, _, _) => workshopJsonResponse(caps);
         await expectLater(client.createSubmission(metadata, requestId: workshopTestId,
@@ -233,23 +233,23 @@ void main() {
     });
 
     test('create sends the requested mode and accepts the unchanged declaration', () async {
-      final metadata = WorkshopMetadata.fromJson({...workshopMeta(), 'previewSource': 'pet-idle'});
+      final metadata = WorkshopMetadata.fromJson({...workshopMeta(), 'previewSource': 'theme-preview'});
       http.route = (method, _, _, body) {
         if (method == 'GET') return workshopJsonResponse({...workshopCaps(), 'preview': _previewContract()});
         final sent = jsonDecode(utf8.decode(body!)) as Map;
-        expect(sent['previewSource'], 'pet-idle');
+        expect(sent['previewSource'], 'theme-preview');
         expect(sent['source'], metadata.source);
         return workshopJsonResponse({'submission': workshopSubmissionJson(metadata: metadata.toJson())}, status: 201);
       };
       final row = await client.createSubmission(metadata, requestId: workshopTestId,
         rightsConfirmed: true, credential: credential);
-      expect(row.metadata.previewSource, 'pet-idle');
+      expect(row.metadata.previewSource, 'theme-preview');
       expect(row.preview, isNull, reason: 'the create response is still a draft, before archive validation');
       expect(http.requests.where((request) => request.method == 'POST').length, 1);
     });
 
     test('a create response that drops the mode is unknown after exactly one POST', () async {
-      final metadata = WorkshopMetadata.fromJson({...workshopMeta(), 'previewSource': 'pet-idle'});
+      final metadata = WorkshopMetadata.fromJson({...workshopMeta(), 'previewSource': 'theme-preview'});
       http.route = (method, _, _, _) => method == 'GET'
         ? workshopJsonResponse({...workshopCaps(), 'preview': _previewContract()})
         : workshopJsonResponse({'submission': workshopSubmissionJson()}, status: 201);
@@ -276,7 +276,7 @@ void main() {
       final fresh = await client.catalog(requireFresh: true);
       expect(fresh.stale, isFalse);
       expect(fresh.catalog.entries.single.preview, isNotNull);
-      expect(fresh.catalog.entries.single.metadata.previewSource, 'pet-idle');
+      expect(fresh.catalog.entries.single.metadata.previewSource, 'theme-preview');
       final disk = jsonDecode(client.cacheFile.readAsStringSync()) as Map;
       expect(disk['schema'], 1);
       expect(disk['previewSchema'], 1);
@@ -290,7 +290,7 @@ void main() {
       };
       final restored = await restarted.catalog(requireFresh: true);
       expect(restored.catalog.entries.single.preview!.toJson(), fresh.catalog.entries.single.preview!.toJson());
-      expect(restored.catalog.entries.single.metadata.previewSource, 'pet-idle');
+      expect(restored.catalog.entries.single.metadata.previewSource, 'theme-preview');
     });
 
     test('an unsolicited 304 cannot mark a legacy lossy copy as upgraded', () async {

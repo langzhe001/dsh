@@ -34,17 +34,17 @@ void main() {
 
   test('publication adds archive identity later and retains display metadata', () {
     final input = _valid().copyWith(description: 'Description', tags: ['cat']);
-    final declaration = input.declaration('pet');
+    final declaration = input.declaration('theme');
     expect(declaration.containsKey('sha256'), isFalse);
     expect(declaration.containsKey('size'), isFalse);
     expect(declaration.containsKey('rightsConfirmed'), isFalse);
-    final metadata = input.publication('pet').withArchive('a' * 64, 4);
+    final metadata = input.publication('theme').withArchive('a' * 64, 4);
     expect(metadata.description, 'Description');
     expect(metadata.tags, ['cat']);
     expect(metadata.sha256, 'a' * 64);
     expect(metadata.size, 4);
-    expect(_valid().declaration('pet').containsKey('description'), isFalse);
-    expect(_valid().declaration('pet').containsKey('tags'), isFalse);
+    expect(_valid().declaration('theme').containsKey('description'), isFalse);
+    expect(_valid().declaration('theme').containsKey('tags'), isFalse);
   });
 
   test('invalid metadata stays in its field and copied input retains unedited values', () {
@@ -57,17 +57,17 @@ void main() {
 
   test('restoring original confirmed metadata does not create a new unchecked intent', () {
     final metadata = _valid().copyWith(description: 'Original', tags: ['original'])
-      .publication('pet').withArchive('a' * 64, 4);
+      .publication('theme').withArchive('a' * 64, 4);
     final restored = WorkshopPublicationInput.fromMetadata(metadata);
     expect(restored.rightsConfirmed, isTrue);
     expect(restored.errors(), isEmpty);
     expect(restored.description, 'Original');
     expect(restored.tags, ['original']);
-    expect(restored.publication('pet').withArchive(metadata.sha256, metadata.size).toJson(), metadata.toJson());
+    expect(restored.publication('theme').withArchive(metadata.sha256, metadata.size).toJson(), metadata.toJson());
   });
 
   test('source prefill uses public pack attribution and never copies a companion name', () {
-    final pet = const WorkshopPublishSource(kind: 'pet', localId: 'user-cat', name: 'Cat',
+    final pet = const WorkshopPublishSource(kind: 'theme', localId: 'user-cat', name: 'Cat',
       author: 'Author', license: 'CC0-1.0', source: 'https://source.example/cat').initialInput();
     expect(pet.id, 'cat');
     expect(pet.titleZh, 'Cat');

@@ -18,7 +18,6 @@ import 'package:dsh_app/ui/engine_settings/runtime_settings_pages.dart';
 import 'package:dsh_app/ui/engine_settings/subagent_settings_page.dart';
 import 'package:dsh_app/ui/engine_settings/web_search_page.dart';
 import 'package:dsh_app/ui/features/permission_page.dart';
-import 'package:dsh_app/ui/pets/pet_settings_page.dart';
 import 'package:dsh_app/ui/common/list_page_row.dart';
 import 'package:dsh_app/ui/phone/phone_control_screen.dart';
 import 'package:dsh_app/ui/phone/phone_widgets.dart';
@@ -53,11 +52,8 @@ import '../../shell/golden_harness.dart';
 /// Rows that carry no spot on purpose, by page: a choice in a list (the
 /// list's spot covers it) or a row that only shows for a moment.
 final Map<SettingsPageId, List<String Function(L10n)>> _unlisted = {
-  // 鲸屿 opens a 3D keepsake, not a setting to look up.
-  SettingsPageId.hub: [(l) => l.whaleIslandSettingsEntryTitle],
   // The author's profiles are links, not settings to look up.
   SettingsPageId.about: [
-    (l) => l.whaleIslandSettingsEntryTitle,
     (_) => AppInfo.author,
     (l) => l.hubAboutWebsite,
     (l) => l.hubAboutBilibili,
@@ -70,7 +66,6 @@ final Map<SettingsPageId, List<String Function(L10n)>> _unlisted = {
     (l) => l.performanceLight,
     (l) => l.performanceFollowMode,
   ],
-  SettingsPageId.pets: [(l) => l.botsPetShowNow, (l) => l.botsPetSwitchDisabled, (l) => l.botsPetHiddenToday],
   SettingsPageId.remote: [(l) => l.remoteWebConsole],
 };
 
@@ -89,7 +84,6 @@ const _sections = {
   'wallpaper',
   'permission-current',
   'permission-default',
-  'slim-mode',
   'ui-mode',
   'quick-panel',
   'table-tint',
@@ -252,15 +246,6 @@ void main() {
     await _check(tester, SettingsPageId.appearance, () => _app(tester, const AppearancePage(), _running()));
   });
 
-  testWidgets('宠物', (tester) async {
-    await _check(
-      tester,
-      SettingsPageId.pets,
-      () => _app(tester, const PetSettingsPage(), _running()),
-      // Once 「App 外显示」 is on.
-      absent: {'pet-display-when', 'pet-overlay-fade', 'pet-overlay-shows', 'pet-overlay-framing'},
-    );
-  });
 
   testWidgets('性能', (tester) async {
     await _check(

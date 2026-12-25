@@ -6,16 +6,11 @@
 // host that can't be read is tried again the next time.
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart';
 
-import '../companion/companion_memory.dart';
-import '../companion/companion_state.dart';
-import '../tavern/tavern_provider.dart';
 import 'connection_state.dart';
 import 'fork_prompt_receipt.dart';
 import 'hosts_state.dart';
@@ -29,9 +24,6 @@ class TalkBackfill {
 
   final Ref _ref;
   Future<void>? _running;
-
-  static const _tavern = 'tavern';
-  static const _companion = 'companion';
 
   /// A bound on one host's reading back: pages of history, across its chats.
   static const _pages = 2000;
@@ -49,35 +41,10 @@ class TalkBackfill {
     final to = talk.since;
     final host = _ref.read(activeHostProvider);
     final hostSource = 'host:${host.kind.name}:${host.id}';
-    if (!to.isAfter(from) || (talk.filled(_tavern) && talk.filled(_companion) && talk.filled(hostSource))) return;
+    if (!to.isAfter(from) || talk.filled(hostSource)) return;
     talk.filling = true;
     try {
-      String? support;
-      try {
-        support = (await getApplicationSupportDirectory()).path;
-      } on Object {
-        // No app folder here (tests): only the host's chats.
-      }
-      if (support != null && !talk.filled(_tavern)) await _guard(() => _fillTavern(talk, support!, from, to));
-      // Her lines are counted from her own records, so her sessions (any she
-      // was ever bound to) are skipped on the host.
-      var hers = <String>{};
-      if (support != null) {
-        await _guard(() async {
-          final lines = await _companionLines(support!, from, to);
-          hers = {
-            for (final line in lines) ...[line.sessionId, ?line.hostSessionId],
-          };
-          if (!talk.filled(_companion)) {
-            talk.fill(_companion, _byDay([
-              for (final line in lines)
-                // The day where she was, as she heard it.
-                DateTime.fromMillisecondsSinceEpoch(line.saidAtUtc + line.offsetMinutes * 60000, isUtc: true),
-            ]), done: true);
-          }
-        });
-      }
-      if (!talk.filled(hostSource)) await _guard(() => _fillHost(talk, hostSource, host, hers, from, to));
+      await _guard(() => _fillHost(talk, hostSource, host, from, to));
     } finally {
       if (_ref.mounted) talk.filling = false;
     }
@@ -101,30 +68,10 @@ class TalkBackfill {
     return days;
   }
 
-  Future<void> _fillTavern(TalkDaysController talk, String support, DateTime from, DateTime to) async {
-    // Never opened: nothing to read yet, and opening it would make one. Left
-    // for next time, in case a backup brings one back.
-    if (!File('$support/tavern/tavern.sqlite3').existsSync()) return;
-    final times = await _ref.read(tavernProvider).sentTimes(from, to);
-    talk.fill(_tavern, _byDay(times.map((time) => time.toLocal())), done: true);
-  }
-
-  Future<List<({int saidAtUtc, int offsetMinutes, String sessionId, String? hostSessionId})>> _companionLines(
-    String support,
-    DateTime from,
-    DateTime to,
-  ) async {
-    final root = '$support/companion';
-    if (!File('$root/memory.sqlite').existsSync()) return const [];
-    final memory = await _ref.read(companionMemoryOwnerProvider(root).future);
-    return memory.store.sentLines(from.millisecondsSinceEpoch, to.millisecondsSinceEpoch);
-  }
-
   Future<void> _fillHost(
     TalkDaysController talk,
     String source,
     HostRef host,
-    Set<String> hers,
     DateTime from,
     DateTime to,
   ) async {
@@ -133,12 +80,10 @@ class TalkBackfill {
     if (!current()) return;
     final client = _ref.read(activeConnectionProvider).value?.client;
     if (client == null) return; // Not connected yet: next time.
-    final isHers = _ref.read(companionSessionFilterProvider);
     final turns = <int, int>{};
     var pages = 0;
     for (final session in await client.listSessions()) {
       if (session.blank || session.isSubagent || session.updatedAt.isBefore(from)) continue;
-      if (hers.contains(session.sessionId) || isHers(host, session.sessionId)) continue;
       try {
         pages += await _readSession(client, session.sessionId, from, to, turns, _pages - pages);
       } on DshRemoteException catch (error) {

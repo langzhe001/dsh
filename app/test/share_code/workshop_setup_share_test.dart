@@ -97,7 +97,7 @@ void main() {
         'name': '我的桌搭',
         'workshop': [
           {
-            'kind': 'pet',
+            'kind': 'theme',
             'id': 'dafeiyu',
             'version': '1.0.6',
             'title': '大肥鱼',
@@ -106,7 +106,7 @@ void main() {
             'sha256': 'b' * 64,
           },
           {
-            'kind': 'pet',
+            'kind': 'theme',
             'id': 'dafeiyu',
             'version': '2.0.0',
             'title': '重复条目应被去重',
@@ -121,7 +121,7 @@ void main() {
       final parsed = SharePayload.fromJson(raw) as ProfileShare;
       expect(parsed.isEmpty, isFalse);
       expect(parsed.workshop.length, 2);
-      expect(parsed.workshop.first.identity, 'pet/dafeiyu');
+      expect(parsed.workshop.first.identity, 'theme/dafeiyu');
       expect(parsed.workshop.first.version, '1.0.6');
       expect(parsed.workshop.first.toJson().containsKey('url'), isFalse);
       expect(parsed.workshop.first.toJson().containsKey('sha256'), isFalse);
@@ -138,11 +138,11 @@ void main() {
         throwsA(isA<ShareFormatException>()),
       );
       expect(
-        () => SharedWorkshopItem.fromJson({'kind': 'pet', 'id': 'BAD_ID'}),
+        () => SharedWorkshopItem.fromJson({'kind': 'theme', 'id': 'BAD_ID'}),
         throwsA(isA<ShareFormatException>()),
       );
       expect(
-        () => SharedWorkshopItem.fromJson({'kind': 'pet', 'id': 'good-id', 'version': 'not-semver'}),
+        () => SharedWorkshopItem.fromJson({'kind': 'theme', 'id': 'good-id', 'version': 'not-semver'}),
         throwsA(isA<ShareFormatException>()),
       );
       expect(
@@ -150,7 +150,7 @@ void main() {
           'v': 1,
           'kind': 'profile',
           'workshop': [
-            for (var i = 0; i < 33; i++) {'kind': 'pet', 'id': 'pet-$i'},
+            for (var i = 0; i < 33; i++) {'kind': 'theme', 'id': 'theme-$i'},
           ],
         }),
         throwsA(isA<ShareFormatException>()),
@@ -160,29 +160,29 @@ void main() {
 
   group('planImport & applyImport with Workshop items and nullable engine target', () {
     test('plans and installs workshop items when no engine host is connected (target == null)', () async {
-      final petEntry = _catalogEntry(kind: 'pet', id: 'dafeiyu', version: '1.0.6', zh: '大肥鱼');
+      final petEntry = _catalogEntry(kind: 'theme', id: 'dafeiyu', version: '1.0.6', zh: '大肥鱼');
       final themeEntry = _catalogEntry(kind: 'theme', id: 'claude-paper', version: '1.0.0', zh: '陶土书页');
-      final compEntry = _catalogEntry(kind: 'companion', id: 'chtholly', version: '1.0.1', zh: '珂朵莉');
+      final compEntry = _catalogEntry(kind: 'theme', id: 'chtholly', version: '1.0.1', zh: '珂朵莉');
 
       const share = ProfileShare(
         name: '我的桌搭',
         plugins: [notesPlugin],
         workshop: [
-          SharedWorkshopItem(kind: 'pet', id: 'dafeiyu', title: '大肥鱼'),
+          SharedWorkshopItem(kind: 'theme', id: 'dafeiyu', title: '大肥鱼'),
           SharedWorkshopItem(kind: 'theme', id: 'claude-paper', title: '陶土书页'),
-          SharedWorkshopItem(kind: 'companion', id: 'chtholly', title: '珂朵莉'),
-          SharedWorkshopItem(kind: 'pet', id: 'missing-pet', title: '已下架宠物'),
+          SharedWorkshopItem(kind: 'theme', id: 'chtholly', title: '珂朵莉'),
+          SharedWorkshopItem(kind: 'theme', id: 'missing-pet', title: '已下架宠物'),
         ],
       );
 
       final workshopRunner = _FakeWorkshopRunner({
-        'pet/dafeiyu': WorkshopImportItemState(entry: petEntry),
+        'theme/dafeiyu': WorkshopImportItemState(entry: petEntry),
         'theme/claude-paper': WorkshopImportItemState(
           entry: themeEntry,
           installedVersion: '1.0.0',
           installedSameOrNewer: true,
         ),
-        'companion/chtholly': WorkshopImportItemState(
+        'theme/chtholly': WorkshopImportItemState(
           entry: compEntry,
           installedVersion: '1.0.0',
         ),
@@ -205,15 +205,15 @@ void main() {
       expect(result.failed, 0);
       expect(result.done, 2);
       expect(result.restorePoint, isFalse);
-      expect(workshopRunner.installed.map((e) => e.metadata.identity), ['pet/dafeiyu', 'companion/chtholly']);
+      expect(workshopRunner.installed.map((e) => e.metadata.identity), ['theme/dafeiyu', 'theme/chtholly']);
 
       // Verify failure propagation for an individual Workshop item without aborting remaining items.
       final failingRunner = _FakeWorkshopRunner(
         {
-          'pet/dafeiyu': WorkshopImportItemState(entry: petEntry),
-          'companion/chtholly': WorkshopImportItemState(entry: compEntry),
+          'theme/dafeiyu': WorkshopImportItemState(entry: petEntry),
+          'theme/chtholly': WorkshopImportItemState(entry: compEntry),
         },
-        failIds: const {'pet/dafeiyu'},
+        failIds: const {'theme/dafeiyu'},
       );
       final plan2 = await planImport(share, null, net: sampleNet(), workshopRunner: failingRunner);
       final res2 = await applyImport(plan2, plan2.defaultSelection, workshopRunner: failingRunner);
@@ -239,12 +239,12 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      final petEntry = _catalogEntry(kind: 'pet', id: 'dafeiyu', version: '1.0.6', zh: '大肥鱼');
+      final petEntry = _catalogEntry(kind: 'theme', id: 'dafeiyu', version: '1.0.6', zh: '大肥鱼');
       final outcome = await DefaultWorkshopRunner(container).install(petEntry);
       await Future<void>.delayed(Duration.zero);
 
       expect(outcome.ok, isTrue);
-      expect(changed, [('pet/dafeiyu', false)]);
+      expect(changed, [('theme/dafeiyu', false)]);
       expect(engagement.reported, ['workshop:pet/dafeiyu']);
     });
   });
@@ -256,12 +256,12 @@ void main() {
 
     testWidgets('ShareImportSheet allows installing workshop setup items even with no connected engine', (tester) async {
       usePhoneSurface(tester);
-      final petEntry = _catalogEntry(kind: 'pet', id: 'dafeiyu', version: '1.0.6', zh: '大肥鱼');
-      final workshopRunner = _FakeWorkshopRunner({'pet/dafeiyu': WorkshopImportItemState(entry: petEntry)});
+      final petEntry = _catalogEntry(kind: 'theme', id: 'dafeiyu', version: '1.0.6', zh: '大肥鱼');
+      final workshopRunner = _FakeWorkshopRunner({'theme/dafeiyu': WorkshopImportItemState(entry: petEntry)});
       const share = ProfileShare(
         name: '小鱼桌搭',
         plugins: [notesPlugin],
-        workshop: [SharedWorkshopItem(kind: 'pet', id: 'dafeiyu', title: '大肥鱼')],
+        workshop: [SharedWorkshopItem(kind: 'theme', id: 'dafeiyu', title: '大肥鱼')],
       );
 
       await tester.pumpWidget(
@@ -285,7 +285,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('share-import-primary')));
       await _settle(tester);
 
-      expect(workshopRunner.installed.single.metadata.identity, 'pet/dafeiyu');
+      expect(workshopRunner.installed.single.metadata.identity, 'theme/dafeiyu');
       expect(find.text('已导入 1 项'), findsOneWidget);
     });
 
@@ -294,7 +294,7 @@ void main() {
     ) async {
       usePhoneSurface(tester);
       final out = RecordingShareOut(cache);
-      const petItem = SharedWorkshopItem(kind: 'pet', id: 'dafeiyu', version: '1.0.6', title: '大肥鱼', author: '林小满');
+      const petItem = SharedWorkshopItem(kind: 'theme', id: 'dafeiyu', version: '1.0.6', title: '大肥鱼', author: '林小满');
       const themeItem = SharedWorkshopItem(kind: 'theme', id: 'claude-paper', version: '1.0.0', title: '陶土书页');
 
       await tester.pumpWidget(
@@ -332,7 +332,7 @@ void main() {
       final link = out.copied.single;
       final decoded = decodeShareCode(ShareLink.parse(Uri.parse(link))!.code!) as ProfileShare;
       expect(decoded.name, '海边桌搭');
-      expect(decoded.workshop.map((w) => w.identity), ['pet/dafeiyu', 'theme/claude-paper']);
+      expect(decoded.workshop.map((w) => w.identity), ['theme/dafeiyu', 'theme/claude-paper']);
       expect(decoded.plugins.map((p) => p.name), ['@acme/dsh-notes']);
       // Verify JSON bytes stay compact and clean.
       expect(jsonDecode(jsonEncode(decoded.toJson()))['kind'], 'profile');

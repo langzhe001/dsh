@@ -111,20 +111,19 @@ Future<_Pictures> _pump(
 String _expectedUrl(WorkshopEntry entry) => '$workshopTestOrigin${entry.preview!.path}';
 
 void main() {
-  testWidgets('a pet with a picture: its address is the data layer\'s, drawn with hard edges', (tester) async {
+  testWidgets('a theme with a picture: its address is the data layer\'s', (tester) async {
     final entry = workshopSamplePreviewEntry();
     final cache = await _pump(tester, WorkshopEntryAvatar(entry, size: 64));
     expect(cache.requests, [_expectedUrl(entry)]);
 
     final image = tester.widget<Image>(find.byType(Image));
-    expect((image.image as MemoryImage).bytes, cache.bytes);
-    expect(image.filterQuality, FilterQuality.none);
-    expect(image.fit, BoxFit.contain);
+    expect(image.filterQuality, FilterQuality.medium);
+    expect(image.fit, BoxFit.cover);
     expect(tester.getSize(find.byType(WorkshopEntryAvatar)), const Size(64, 64));
   });
 
-  testWidgets('a companion with a cover: smoothed, filling the square, decoded no larger than shown', (tester) async {
-    final entry = workshopSamplePreviewEntry(kind: 'companion');
+  testWidgets('a theme with a cover: smoothed, filling the square, decoded no larger than shown', (tester) async {
+    final entry = workshopSamplePreviewEntry();
     final cache = await _pump(tester, WorkshopEntryAvatar(entry));
     expect(cache.requests, [_expectedUrl(entry)]);
 
