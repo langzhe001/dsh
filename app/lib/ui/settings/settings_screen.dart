@@ -65,6 +65,7 @@ import 'about_page.dart';
 import 'appearance/appearance_page.dart';
 import 'background_guide_page.dart';
 import 'chat_text_size_tile.dart';
+import 'community_services_section.dart';
 import 'diagnostics_page.dart';
 import 'interface_page.dart';
 import 'language_tile.dart';
@@ -373,6 +374,7 @@ class SettingsScreen extends ConsumerWidget {
             ...nativeSettingsItems(context, ref, groups: const ['general'], tint: SettingsHues.general),
           ],
         ),
+        const CommunityServicesSection(),
         SettingsSection(
           title: l10n.hubGroupHosts,
           children: [

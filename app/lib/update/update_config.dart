@@ -142,10 +142,10 @@ class UpdateMirror {
 /// 403 to whole networks); everything they serve is checked against the
 /// release's SHA-256 and, at install time, against the installed app's
 /// signing key.
-const publicMirrors = [
-  UpdateMirror(id: 'ghfast', label: 'ghfast.top', prefix: 'https://ghfast.top/'),
-  UpdateMirror(id: 'gh-proxy', label: 'gh-proxy.com', prefix: 'https://gh-proxy.com/'),
-];
+// Public accelerators (ghfast.top/gh-proxy.com) removed in the lz build:
+// update files only come from GitHub or, when the user enables it in
+// 设置「社区与作者服务」, the author's mirror.
+const publicMirrors = <UpdateMirror>[];
 
 const _unset = '\u0000';
 const _mirrorDefine = String.fromEnvironment('DSH_UPDATE_MIRROR', defaultValue: updateDownloadOrigin);
@@ -159,12 +159,12 @@ const _betaOriginDefine = String.fromEnvironment('DSH_BETA_CHANNEL_ORIGIN', defa
 bool get isRunUpdateChannel => _channelDefine.trim().toLowerCase() == runUpdateChannel;
 
 /// The configuration the app ships with (see the library comment for overrides).
-UpdateSources defaultUpdateSources() => buildUpdateSources(
-  mirror: _mirrorDefine,
-  feed: _feedDefine == _unset ? null : _feedDefine,
-  accelerators: _mirrorsDefine == _unset ? null : _mirrorsDefine,
+UpdateSources defaultUpdateSources({bool authorMirror = false}) => buildUpdateSources(
+  mirror: authorMirror ? _mirrorDefine : '',
+  feed: authorMirror ? (_feedDefine == _unset ? null : _feedDefine) : '',
+  accelerators: _mirrorsDefine == _unset ? '' : _mirrorsDefine,
   updateChannel: _channelDefine,
-  channelToken: _betaTokenDefine,
+  channelToken: authorMirror ? _betaTokenDefine : '',
   channelOrigin: _betaOriginDefine,
 );
 

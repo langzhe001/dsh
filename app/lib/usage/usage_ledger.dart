@@ -1,8 +1,8 @@
-// Anonymous usage statistics, the part without Flutter: what one local day
-// counts, which past days are due, and the request body of contracts v1–v3
-// (`POST /api/usage/v1`, services/share-worker/src/usage.ts; the rules are in
-// docs/design/sharing.md). Nothing here leaves the phone except
-// through [usagePayload], whose keys are fixed.
+// Anonymous usage statistics are permanently off in this build (see
+// usage_stats.dart): nothing here is counted or sent any more. The types
+// stay only because call sites and the device-facts channel still name
+// them; the ledger and payload builders are dead code kept for source
+// compatibility, with no endpoint left to send to.
 
 import 'dart:convert';
 import 'dart:math';

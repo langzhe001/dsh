@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
+import '../state/community_services_state.dart';
 import '../state/public_count_cache.dart';
 import 'whale_island_dna.dart';
 
@@ -138,6 +139,9 @@ class WhaleIslandClient {
   /// Throws [WhaleIslandClaimException] with a stable [WhaleIslandClaimError]
   /// on authentication failure, unstarred repository, or network/upstream error.
   Future<WhaleIslandClaimResult> claim(String githubAccessToken, {required String fishId}) async {
+    if (await CommunityServicesGate.blocks(CommunityService.social, baseUrl)) {
+      throw const WhaleIslandClaimException(WhaleIslandClaimError.networkError);
+    }
     final token = githubAccessToken.trim();
     if (token.isEmpty) {
       throw const WhaleIslandClaimException(WhaleIslandClaimError.unauthorized);
@@ -193,6 +197,7 @@ class WhaleIslandClient {
   /// Fails silently by returning `null` on any network, HTTP, or schema error
   /// so UI entry points are never blocked.
   Future<int?> fetchTotalClaimed() async {
+    if (await CommunityServicesGate.blocks(CommunityService.social, baseUrl)) return null;
     final client = _client ?? http.Client();
     final disposeAfter = _ownsClient && _client == null;
     try {

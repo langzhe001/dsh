@@ -20,6 +20,7 @@ import '../update/windows_installer.dart';
 import '../usage/usage_net.dart' show UsageDeviceChannel;
 import 'android_features.dart' show operatingSystemProvider;
 import 'app_info.dart';
+import 'community_services_state.dart';
 import 'artifacts.dart';
 import 'root_state.dart' show localRootUnlockedProvider;
 
@@ -38,7 +39,11 @@ final updateInstallerProvider = Provider<UpdateInstaller>(
   },
 );
 final privilegedInstallerProvider = Provider<PrivilegedInstaller>((ref) => const ChannelPrivilegedInstaller());
-final updateSourcesProvider = Provider<UpdateSources>((ref) => defaultUpdateSources());
+final updateSourcesProvider = Provider<UpdateSources>(
+  (ref) => defaultUpdateSources(
+    authorMirror: ref.watch(communityServicesProvider).allows(CommunityService.updateMirror),
+  ),
+);
 final updateClockProvider = Provider<DateTime Function()>((ref) => DateTime.now);
 
 /// Flutter's `appFlavor` (`--flavor arm64`); the native ABI is the fallback.

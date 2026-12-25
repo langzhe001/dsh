@@ -26,6 +26,18 @@ enum ApkFlavor {
   };
 }
 
+/// Asset URLs are only taken over HTTPS from GitHub or the author's
+/// mirror hosts; anything else in a manifest is dropped.
+bool allowedUpdateAssetUrl(Uri url) =>
+    url.scheme == 'https' &&
+    const {
+      'github.com',
+      'objects.githubusercontent.com',
+      'release-assets.githubusercontent.com',
+      'go.chimneys.ai',
+      'dl.chimneys.ai',
+    }.contains(url.host);
+
 /// File name of the APK for [version] and [flavor]: `dsh-go-1.2.0-arm64.apk`.
 /// No build number: GitHub rewrites `+` in asset names.
 String apkAssetName(AppVersion version, ApkFlavor flavor) => 'dsh-go-${version.name}-${flavor.name}.apk';
@@ -251,7 +263,7 @@ ReleaseInfo parseGithubRelease(Object? json) {
   for (final asset in (json['assets'] as List?)?.whereType<Map>() ?? const <Map>[]) {
     final name = asset['name'];
     final url = Uri.tryParse(asset['browser_download_url'] as String? ?? '');
-    if (name is! String || url == null || !url.hasScheme) continue;
+    if (name is! String || url == null || !allowedUpdateAssetUrl(url)) continue;
     if (name == checksumsName) {
       checksums = url;
       continue;
@@ -313,7 +325,7 @@ ReleaseInfo parseUpdateManifest(Object? json, {Uri? base}) {
         if (name == null || !_fileName.hasMatch(name)) continue;
         final raw = value['url'] as String?;
         final url = raw == null ? githubReleaseAsset(tag, name) : (base?.resolve(raw) ?? Uri.tryParse(raw));
-        if (url == null || !url.hasScheme) continue;
+        if (url == null || !allowedUpdateAssetUrl(url)) continue;
         desktopAsset = ReleaseAsset(
           name: name,
           url: url,
@@ -327,7 +339,7 @@ ReleaseInfo parseUpdateManifest(Object? json, {Uri? base}) {
       final name = value['name'] as String? ?? apkAssetName(version, flavor);
       final raw = value['url'] as String?;
       final url = raw == null ? githubReleaseAsset(tag, name) : (base?.resolve(raw) ?? Uri.tryParse(raw));
-      if (url == null || !url.hasScheme || !_fileName.hasMatch(name)) continue;
+      if (url == null || !allowedUpdateAssetUrl(url) || !_fileName.hasMatch(name)) continue;
       apks[flavor] = ReleaseAsset(
         name: name,
         url: url,

@@ -16,6 +16,7 @@ import 'dart:io' show SocketException, HandshakeException;
 import 'package:http/http.dart' as http;
 
 import '../l10n/l10n.dart';
+import '../state/community_services_state.dart';
 import 'forum_models.dart';
 
 /// What went wrong, in the words a person can act on.
@@ -173,6 +174,9 @@ class DiscourseClient implements ForumApi {
   }
 
   Future<Object?> _send(String method, String path, {Map<String, Object>? query, Map<String, String>? form}) async {
+    if (await CommunityServicesGate.blocks(CommunityService.forum, baseUrl)) {
+      throw const ForumException(ForumErrorKind.network);
+    }
     final uri = endpoint(path, query);
     http.Response response;
     try {
@@ -342,6 +346,9 @@ class DiscourseClient implements ForumApi {
 
   @override
   Future<ForumUpload> upload(List<int> bytes, String filename) async {
+    if (await CommunityServicesGate.blocks(CommunityService.forum, baseUrl)) {
+      throw const ForumException(ForumErrorKind.network);
+    }
     final request = http.MultipartRequest('POST', endpoint('/uploads.json'))
       ..headers.addAll(_headers)
       ..fields['type'] = 'composer'

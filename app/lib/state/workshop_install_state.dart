@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../workshop/workshop_models.dart';
 import '../workshop/workshop_repository.dart';
-import 'market_stats.dart' show marketEngagementProvider, workshopStatsTarget;
 import 'workshop_catalog_state.dart';
 import 'workshop_dependencies.dart';
 import 'workshop_installed_state.dart';
@@ -120,14 +119,7 @@ class WorkshopInstallController extends Notifier<WorkshopInstallState> {
               received: state.received, total: state.total);
           }
         });
-      // Fire-and-forget install telemetry; never blocks or fails the install.
-      if (ref.mounted) {
-        unawaited(
-          ref.read(marketEngagementProvider.notifier).reportInstall(
-            workshopStatsTarget(entry.metadata.kind, entry.metadata.id),
-          ),
-        );
-      }
+      // Install counts are not reported in this build.
       String? refreshError;
       try { await changed(result, removed: false); }
       on Object { refreshError = 'workshop_local_refresh'; }
