@@ -6,8 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_bits.dart' show desktopFocusRing, desktopHoverFill;
 import '../../l10n/l10n.dart';
 import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
@@ -215,18 +213,6 @@ class _SessionSearchPageState extends ConsumerState<SessionSearchPage> {
     _scrollHighlightedIntoView(toStart);
   }
 
-  bool _activateHighlighted() {
-    if (_flatResults.isEmpty) return false;
-    final index = _selectedIndex.clamp(0, _flatResults.length - 1);
-    final result = _flatResults[index];
-    if (result.archived) {
-      unawaited(_openArchived(context, ref, result.session, (id) => Navigator.of(context).pop(id)));
-    } else {
-      Navigator.of(context).pop(result.session.sessionId);
-    }
-    return true;
-  }
-
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
     final composing = _field.value.composing;
@@ -246,10 +232,6 @@ class _SessionSearchPageState extends ConsumerState<SessionSearchPage> {
       if (_flatResults.isEmpty) return KeyEventResult.ignored;
       _moveSelection(-1);
       return KeyEventResult.handled;
-    }
-    if (isDesktop && (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter)) {
-      if (event is KeyRepeatEvent) return KeyEventResult.handled;
-      return _activateHighlighted() ? KeyEventResult.handled : KeyEventResult.ignored;
     }
     return KeyEventResult.ignored;
   }
@@ -289,11 +271,7 @@ class _SessionSearchPageState extends ConsumerState<SessionSearchPage> {
                             controller: _field,
                             focusNode: _focus,
                             onClear: _clear,
-                            onSubmit: isDesktop
-                                ? () {
-                                    if (!_activateHighlighted()) _focus.requestFocus();
-                                  }
-                                : null,
+                            onSubmit: null,
                             autofocus: !widget.archivedOnly,
                             hint: widget.archivedOnly ? l10n.shellArchived : null,
                           );
@@ -449,7 +427,7 @@ class _SearchBody extends ConsumerWidget {
     final host = ref.watch(activeHostProvider);
     final hostName =
         ref.watch(hostNameProvider(host)) ??
-        (host.isLocal ? (isDesktop ? l10n.desktopThisComputer : l10n.commonThisPhone) : l10n.commonRemoteHost);
+        (host.isLocal ? l10n.commonThisPhone : l10n.commonRemoteHost);
 
     if (!connected && (sessions.value?.isEmpty ?? true)) {
       onResults(const []);
@@ -514,8 +492,8 @@ class _SearchBody extends ConsumerWidget {
     }
 
     final flat = [...results.active, ...results.archived];
-    final synced = onResults(flat);
-    final activeHighlight = isDesktop && synced >= 0 ? synced.clamp(0, flat.length - 1) : -1;
+    onResults(flat);
+    const activeHighlight = -1;
     final current = ref.watch(currentSessionProvider);
     final clock = now ?? DateTime.now();
     Widget tile(SessionSearchResult r, int flatIndex) {
@@ -670,7 +648,7 @@ class SearchResultTile extends StatelessWidget {
     final colors = DshColors.of(context);
     final shape = Squircle.border(
       AppShape.md,
-      side: highlighted ? BorderSide(color: desktopFocusRing(context), width: 1.2) : BorderSide.none,
+      side: BorderSide.none,
     );
     final session = result.session;
     final title = sessionTitle(session);
@@ -709,9 +687,7 @@ class SearchResultTile extends StatelessWidget {
               builder: (context, t, child) {
                 final base = sessionSelectionColor(context);
                 final currentFill = base.withValues(alpha: base.a * t);
-                final fill = highlighted
-                    ? Color.alphaBlend(desktopHoverFill(context), currentFill)
-                    : currentFill;
+                final fill = currentFill;
                 return Ink(
                   decoration: ShapeDecoration(color: fill, shape: shape),
                   padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),

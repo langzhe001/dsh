@@ -10,7 +10,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_state.dart';
@@ -38,7 +37,6 @@ import 'feature_widgets.dart';
 /// off. Null when it worked, else the toast to show.
 Future<String?> writePermissionDefault(WidgetRef ref, DshClient client, String value, int revision) async {
   final localNormal =
-      !isDesktop &&
       ref.read(activeConnectionProvider).value?.isLocal == true &&
       !ref.read(localRuntimeProvider).status.inSafeMode;
   final settings = ref.read(settingsProvider.notifier);
@@ -140,7 +138,7 @@ class _PermissionPageState extends ConsumerState<PermissionPage> {
     }
     await notifier.setPhoneStorage(next);
     // Binds are fixed at launch: restart a running engine so the change applies.
-    if (!isDesktop && ref.read(localRuntimeProvider).status.phase == RuntimePhase.running && mounted) {
+    if (ref.read(localRuntimeProvider).status.phase == RuntimePhase.running && mounted) {
       unawaited(EngineControl.restart(ProviderScope.containerOf(context, listen: false)));
     }
   }
@@ -173,7 +171,7 @@ class _PermissionPageState extends ConsumerState<PermissionPage> {
         : const AsyncLoading<PermissionState>();
     final value = connected ? state.value : null;
     final autoApprove = ref.watch(settingsProvider.select((s) => s.autoApproveCommands));
-    final isLocal = !isDesktop && (connection?.isLocal ?? false);
+    final isLocal = connection?.isLocal ?? false;
     // 「自动执行命令」 opens every new conversation on the phone with full access.
     final forced = isLocal && autoApprove && !ref.watch(localRuntimeProvider.select((s) => s.status.inSafeMode));
 
@@ -188,7 +186,7 @@ class _PermissionPageState extends ConsumerState<PermissionPage> {
     ];
 
     final phoneFiles = ref.watch(settingsProvider.select((s) => s.phoneStorage));
-    final android = !isDesktop && ref.watch(androidSystemFeaturesProvider);
+    final android = ref.watch(androidSystemFeaturesProvider);
     final phone = ListPageCard(
       title: l10n.hubPermissionPhone,
       children: [

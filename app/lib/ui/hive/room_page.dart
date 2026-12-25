@@ -21,7 +21,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/ui/file_drop_overlay.dart';
 import '../../l10n/l10n.dart';
 import '../../state/hive_state.dart';
 import '../../state/hive_talk_style.dart';
@@ -171,10 +170,7 @@ class _RoomPageState extends ConsumerState<RoomPage> {
       ],
     );
 
-    return DesktopDropOverlay(
-      enabled: watch != null && room.source.view.attachments != null,
-      onDrop: (paths) => unawaited(_composer.currentState?.drop(paths)),
-      child: AnnotatedRegion<SystemUiOverlayStyle>(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
         value: dshSystemOverlay(theme.brightness),
         child: HiveBackdrop(
           child: RoomSideSheet(
@@ -232,7 +228,6 @@ class _RoomPageState extends ConsumerState<RoomPage> {
             ),
           ),
         ),
-      ),
     );
   }
 

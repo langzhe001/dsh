@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/local_footprint.dart';
 import '../../runtime/runtime_state.dart';
@@ -183,7 +182,7 @@ class HostSheet extends ConsumerWidget {
                 margin: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 0, SheetTitleBar.inset, 12),
                 children: [
                   // The hive is a tap from the drawer: all the agents of all Hosts, and their rooms.
-                  if (!isDesktop) const HiveEntryTile(),
+                  const HiveEntryTile(),
                   SettingsTile(
                     icon: ssh.isEmpty && unmergedRelays.isEmpty && computers.isEmpty ? AppIcons.add : AppIcons.configure,
                     tinted: false,

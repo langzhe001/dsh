@@ -4,7 +4,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../ui_config/ui_config.dart' show UiHideItem, uiHiddenProvider;
@@ -93,30 +92,6 @@ const defaultSuggestions = <ChatSuggestion>[
 /// none about what 精简模式 put away ([hidden]), and on desktop none about
 /// mobile-only gestures (long-press, swipe, launcher icon, floating pets).
 List<String> defaultTips() {
-  if (isDesktop) {
-    return [
-      appL10n.desktopTipSteer,
-      appL10n.viewTipMidRun,
-      appL10n.viewTipSlash,
-      appL10n.viewTipMention,
-      appL10n.desktopTipReplyMenu,
-      appL10n.desktopTipEditResend,
-      appL10n.viewTipQuote,
-      appL10n.viewTipTitleDetails,
-      appL10n.viewTipContextRing,
-      appL10n.desktopTipDrawerMenu,
-      appL10n.desktopTipSearch(commandKeysInText('K')),
-      appL10n.viewTipSearch,
-      appL10n.viewTipModelHere,
-      appL10n.viewTipActivityStrip,
-      appL10n.viewTipQueuedRecall,
-      appL10n.desktopTipShortcuts(commandKeysInText('/')),
-      appL10n.viewTipChartDrag,
-      appL10n.desktopTipCopyPath,
-      appL10n.viewTipAnswerInline,
-      appL10n.viewTipWallpaper,
-    ];
-  }
   return [
     appL10n.viewTipSteer,
     appL10n.viewTipMidRun,
@@ -579,7 +554,7 @@ class ChatEmptyState extends StatelessWidget {
       if (suggestions.isNotEmpty)
         SuggestionCards(suggestions: suggestions, enabled: connected, onSuggestion: onSuggestion, firstIndex: order),
       if (connected && tipList.isNotEmpty) ...[
-        SizedBox(height: isDesktop ? 10 : tipGap),
+        SizedBox(height: tipGap),
         FadeSlideIn(
           index: order + suggestions.length,
           // The tip's bulb sits 10 inside its tap area.

@@ -2,11 +2,8 @@
 // SPDX-License-Identifier: MIT
 // See THIRD_PARTY_NOTICES.md.
 
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
-import '../../desktop/platform.dart';
 import '../../performance/refresh_rate.dart';
 import '../theme/motion.dart';
 import '../theme/semantic_colors.dart';
@@ -59,7 +56,6 @@ class StatusDot extends StatefulWidget {
 
 class _StatusDotState extends State<StatusDot> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   AnimationController? _pulse;
-  _DesktopPulseAnimation? _desktopPulse;
   Animation<double>? _opacity;
   final _passive = PassiveMotionHandle();
   bool _appVisible = true;
@@ -99,30 +95,15 @@ class _StatusDotState extends State<StatusDot> with SingleTickerProviderStateMix
   void _sync() {
     final tickersEnabled = TickerMode.valuesOf(context).enabled;
     final shouldPulse = widget.tone == StatusTone.busy && !AppMotion.reduced(context);
-    if (shouldPulse && isDesktop) {
-      // On desktop Skia, every vsync schedules a full-window swapchain present;
-      // step the ambient 1.2s dot pulse at ~15 Hz instead of 120 Hz.
-      final pulse = _desktopPulse ??= _DesktopPulseAnimation();
-      _opacity = pulse;
-      if (tickersEnabled && _appVisible) {
-        pulse.start();
-      } else {
-        pulse.stop();
-      }
-      _passive.setActive(false);
-    } else if (shouldPulse) {
-      _desktopPulse?.stop();
+    if (shouldPulse) {
       final pulse = _pulse ??= AnimationController(
         vsync: this,
         duration: const Duration(milliseconds: 1200),
       );
-      _opacity = _opacity == null || identical(_opacity, _desktopPulse)
-          ? pulse.drive(Tween(begin: 1.0, end: 0.35).chain(CurveTween(curve: AppMotion.std)))
-          : _opacity;
+      _opacity ??= pulse.drive(Tween(begin: 1.0, end: 0.35).chain(CurveTween(curve: AppMotion.std)));
       if (!pulse.isAnimating) pulse.repeat(reverse: true);
       _passive.setActive(tickersEnabled);
     } else {
-      _desktopPulse?.stop();
       if (_pulse case final pulse?) {
         pulse
           ..stop()
@@ -136,7 +117,6 @@ class _StatusDotState extends State<StatusDot> with SingleTickerProviderStateMix
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _passive.dispose();
-    _desktopPulse?.dispose();
     _pulse?.dispose();
     super.dispose();
   }
@@ -160,53 +140,5 @@ class _StatusDotState extends State<StatusDot> with SingleTickerProviderStateMix
       curve: AppMotion.std,
       builder: (context, c, _) => dotFor(c),
     );
-  }
-}
-
-/// Low-frequency (15 Hz) smooth breathing [Animation] for desktop [StatusDot]s,
-/// keeping a gentle 1.2s half-cycle while avoiding 120 Hz full-window presents.
-class _DesktopPulseAnimation extends Animation<double>
-    with AnimationEagerListenerMixin, AnimationLocalListenersMixin, AnimationLocalStatusListenersMixin {
-  static const _stepInterval = Duration(milliseconds: 66);
-  static const _halfCycleMs = 1200.0;
-  static const _phaseStep = 66.0 / _halfCycleMs;
-
-  Timer? _timer;
-  double _phase = 0;
-
-  @override
-  double get value {
-    final t = _phase <= 1.0 ? _phase : 2.0 - _phase;
-    return 1.0 + (0.35 - 1.0) * AppMotion.std.transform(t.clamp(0.0, 1.0));
-  }
-
-  @override
-  AnimationStatus get status =>
-      _timer == null ? AnimationStatus.dismissed : (_phase <= 1.0 ? AnimationStatus.forward : AnimationStatus.reverse);
-
-  void start() {
-    if (_timer != null) return;
-    _timer = Timer.periodic(_stepInterval, (_) {
-      _phase = (_phase + _phaseStep) % 2.0;
-      notifyListeners();
-    });
-  }
-
-  void stop() {
-    _timer?.cancel();
-    _timer = null;
-    if (_phase != 0) {
-      _phase = 0;
-      notifyListeners();
-    }
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    _timer = null;
-    clearListeners();
-    clearStatusListeners();
-    super.dispose();
   }
 }

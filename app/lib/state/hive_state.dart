@@ -11,8 +11,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../desktop/platform.dart';
-import '../desktop/this_computer.dart';
 import '../l10n/l10n.dart';
 import 'agent_backend_state.dart' show agentBackendsRefreshProvider;
 import 'agent_host_state.dart' show agentHostProvider;
@@ -87,7 +85,6 @@ final _hiveDefaultsProvider = Provider.autoDispose.family<void, _HiveHostClient>
 /// computer, relay, or agent-host/joinHive SSH host with [AppSettings.hiveAcross] enabled,
 /// so both sides keep seeing each other in Hive even when [HivePage] is not open on the phone.
 final hiveAcrossBridgeProvider = Provider.autoDispose<void>((ref) {
-  if (isDesktop) return;
   final across = ref.watch(settingsProvider.select((s) => s.loaded && s.hiveAcross));
   if (!across) return;
   final active = ref.watch(activeHostProvider);
@@ -167,7 +164,7 @@ final _hiveSshAgentHostIdsProvider = FutureProvider.autoDispose<List<String>>((r
     final pref = prefs?.getBool('agent_host.on.$id');
     // On desktop, SshHostConfig.joinHive is the explicit Hive toggle so leaving Hive
     // removes the host even if agent_host.on.<id> was previously true or observed.
-    if (joinedPinned || (!isDesktop && (pref == true || (pref == null && observed.contains(id))))) {
+    if (joinedPinned || pref == true || (pref == null && observed.contains(id))) {
       enabled.add(id);
     }
   }
@@ -180,12 +177,10 @@ final hiveHasCrossDeviceHostsProvider = Provider.autoDispose<bool>((ref) {
   if (computers.isNotEmpty) return true;
   final hasJoinSsh = ref.watch(hostsProvider.select((s) => s.ssh.any(_isPinnedJoinHiveSsh)));
   if (hasJoinSsh) return true;
-  if (!isDesktop) {
-    final relayHosts = ref.watch(
-      relayAccountProvider.select((a) => a.value?.signedIn == true ? a.value!.hosts : const <RelayHost>[]),
-    );
-    if (unmergedRelayHosts(relayHosts, computers).isNotEmpty) return true;
-  }
+  final relayHosts = ref.watch(
+    relayAccountProvider.select((a) => a.value?.signedIn == true ? a.value!.hosts : const <RelayHost>[]),
+  );
+  if (unmergedRelayHosts(relayHosts, computers).isNotEmpty) return true;
   final sshIds = ref.watch(_hiveSshAgentHostIdsProvider).value ?? const <String>[];
   return sshIds.isNotEmpty;
 });
@@ -317,7 +312,7 @@ class HiveSource {
   final bool? mobileDevice;
 
   /// Whether this device is a phone (used for its icon on the map and room picker).
-  bool get mobile => mobileDevice ?? (phone && !isDesktop);
+  bool get mobile => mobileDevice ?? phone;
 }
 
 /// The phone first, then the Host the App works with when that is another device.
@@ -327,14 +322,7 @@ final hiveSourcesProvider = Provider.autoDispose<List<HiveSource>>((ref) => _hiv
 /// not hold already. What the key in the chat's header goes by.
 final hiveNearProvider = Provider.autoDispose<HiveModel>((ref) => HiveModel.of(_hiveSources(ref, across: false)));
 
-List<GatewayDevice> _gatewayDevices(Ref ref) {
-  if (!isDesktop) return const [];
-  try {
-    return ref.watch(thisComputerProvider.select((c) => c.gateway?.devices)) ?? const [];
-  } on UnimplementedError {
-    return const [];
-  }
-}
+List<GatewayDevice> _gatewayDevices(Ref ref) => const [];
 
 List<HiveSource> _hiveSources(Ref ref, {required bool across}) {
   HiveSource source(HostRef host, HostConnection? connection, {required bool phone}) {
@@ -349,7 +337,7 @@ List<HiveSource> _hiveSources(Ref ref, {required bool across}) {
       host: host,
       // The App's own device: on a computer, the computer.
       name: phone
-          ? (isDesktop ? appL10n.desktopThisComputer : appL10n.commonThisPhone)
+          ? appL10n.commonThisPhone
           : connection?.name ?? connection?.label ?? view?.name ?? ref.watch(hostNameProvider(host)) ?? '',
       phone: phone,
       view: view ?? HiveHostView.empty,
@@ -370,11 +358,8 @@ List<HiveSource> _hiveSources(Ref ref, {required bool across}) {
     }, fireImmediately: true);
   }
   // The App's own device: the phone's engine, or on a computer that computer's host.
-  final here = isDesktop ? const HostRef.computer('this') : HostRef.local;
-  final own = !isDesktop
-      ? ref.watch(localConnectionProvider).value
-      : (ref.watch(thisHostAgentsConnectionProvider) ??
-            (active == here ? connection : ref.watch(remoteConnectionProvider(here)).value));
+  final here = HostRef.local;
+  final own = ref.watch(localConnectionProvider).value;
   final remote = active != here && active.kind != HostKind.local && connection != null && !connection.isLocal;
   final near = [source(here, own, phone: true), if (remote) source(active, connection, phone: false)];
   if (!across) return near;
@@ -385,11 +370,9 @@ List<HiveSource> _hiveSources(Ref ref, {required bool across}) {
   ref.watch(_hiveIntroductionsProvider);
   final computers = ref.watch(computersProvider.select((s) => s.computers));
   final sshHosts = ref.watch(hostsProvider.select((s) => s.ssh));
-  final relayHosts = isDesktop
-      ? const <RelayHost>[]
-      : ref.watch(
-          relayAccountProvider.select((a) => a.value?.signedIn == true ? a.value!.hosts : const <RelayHost>[]),
-        );
+  final relayHosts = ref.watch(
+    relayAccountProvider.select((a) => a.value?.signedIn == true ? a.value!.hosts : const <RelayHost>[]),
+  );
   final otherComputers = [
     for (final computer in computers)
       if (HostRef.computer(computer.id) != active && HostRef.computer(computer.id) != here)

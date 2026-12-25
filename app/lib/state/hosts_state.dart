@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../desktop/platform.dart';
 import '../l10n/l10n.dart';
 import '../remote/link_status.dart';
 import '../remote/relay/dsh_remote_backend.dart';
@@ -89,7 +88,7 @@ class HostRef {
 
 /// Chat-header label for a connection: "本机", "电脑 · SSH", "家里的 Mac · 远程".
 String hostLabel(HostKind kind, String? name) => switch (kind) {
-  HostKind.local => isDesktop ? appL10n.desktopThisComputer : appL10n.commonThisPhone,
+  HostKind.local => appL10n.commonThisPhone,
   HostKind.ssh => '${_short(name ?? appL10n.stateSshHost)} · SSH',
   HostKind.relay => appL10n.stateHostRemoteLabel(_short(name ?? appL10n.commonRemoteHost)),
   HostKind.computer => _short(name ?? appL10n.commonRemoteHost),

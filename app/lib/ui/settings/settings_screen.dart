@@ -3,10 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_bits.dart';
-import '../../desktop/ui/desktop_layout_state.dart' show desktopFirstRunDoneProvider;
-import '../../desktop/window.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/local_footprint.dart';
 import '../../runtime/runtime_state.dart';
@@ -105,12 +101,11 @@ class SettingsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
     final settings = ref.watch(settingsProvider);
-    final desktop = isDesktop;
-    final runtime = desktop ? null : ref.watch(localRuntimeProvider);
-    final engine = runtime == null ? null : EngineStatusView.of(runtime);
+    final runtime = ref.watch(localRuntimeProvider);
+    final engine = EngineStatusView.of(runtime);
     final colors = DshColors.of(context);
     final notifier = ref.read(settingsProvider.notifier);
-    final android = !desktop && ref.watch(androidSystemFeaturesProvider);
+    final android = ref.watch(androidSystemFeaturesProvider);
     final uiMode = ref.watch(uiModeProvider.select((s) => s.mode));
     final host = ref.watch(activeHostProvider);
     Widget? text(String? value, {Color? color}) =>
@@ -133,7 +128,7 @@ class SettingsScreen extends ConsumerWidget {
     // 主机.
     final ssh = ref.watch(hostsProvider.select((s) => s.ssh.length));
     final hostName = host.isLocal
-        ? (desktop ? l10n.desktopThisComputer : l10n.commonThisPhone)
+        ? l10n.commonThisPhone
         : ref.watch(hostNameProvider(host)) ?? l10n.commonRemoteHost;
     // 帮助与关于.
     final update = ref.watch(appUpdateProvider);
@@ -143,14 +138,8 @@ class SettingsScreen extends ConsumerWidget {
       title: l10n.commonSettings,
       children: [
         Padding(
-          padding: EdgeInsets.fromLTRB(16, desktop ? 4 : 0, 16, desktop ? 20 : 16),
-          child: desktop
-              ? _DesktopSettingsSearch(
-                  key: const ValueKey('settings-search'),
-                  hint: l10n.searchSettingsHint,
-                  onTap: () => Navigator.of(context).push(SettingsSearchPage.route()),
-                )
-              : SearchCapsuleButton(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: SearchCapsuleButton(
                   key: const ValueKey('settings-search'),
                   hint: l10n.searchSettingsHint,
                   onTap: () => Navigator.of(context).push(SettingsSearchPage.route()),
@@ -198,7 +187,7 @@ class SettingsScreen extends ConsumerWidget {
         SettingsSection(
           title: l10n.hubGroupCapabilities,
           children: [
-            if (!desktop) ...nativeSettingsItems(context, ref, groups: const ['phone'], tint: SettingsHues.abilities),
+            ...nativeSettingsItems(context, ref, groups: const ['phone'], tint: SettingsHues.abilities),
             SettingsTile(
               icon: AppIcons.webSearch,
               tint: SettingsHues.abilities,
@@ -230,7 +219,7 @@ class SettingsScreen extends ConsumerWidget {
             ...nativeSettingsItems(
               context,
               ref,
-              groups: desktop ? const ['plugins', 'phone'] : const ['plugins'],
+              groups: const ['plugins'],
               tint: SettingsHues.abilities,
             ),
           ],
@@ -261,47 +250,10 @@ class SettingsScreen extends ConsumerWidget {
               onTap: () => _push(context, const InterfacePage()),
             ),
             const LanguageSettingsTile(tint: SettingsHues.general),
-            if (!desktop) const NotificationSettingsTile(tint: SettingsHues.general),
-            if (!desktop) const VoiceSettingsTile(tint: SettingsHues.general),
+            const NotificationSettingsTile(tint: SettingsHues.general),
+            const VoiceSettingsTile(tint: SettingsHues.general),
             const PerformanceSettingsTile(tint: SettingsHues.general),
-            if (desktop) ...[
-              ValueListenableBuilder<bool>(
-                valueListenable: DesktopWindow.instance.autoStart,
-                builder: (context, autoStart, _) => SettingsSwitchTile(
-                  key: const ValueKey('settings-auto-start'),
-                  icon: AppIcons.autostart,
-                  tint: SettingsHues.general,
-                  title: l10n.desktopAutoStart,
-                  subtitle: desktopHabits(l10n).autoStartHint,
-                  value: autoStart,
-                  onChanged: (v) => unawaited(DesktopWindow.instance.setAutoStart(v)),
-                ),
-              ),
-              ValueListenableBuilder<bool>(
-                valueListenable: DesktopWindow.instance.closeToTray,
-                builder: (context, closeToTray, _) => SettingsSwitchTile(
-                  key: const ValueKey('settings-close-to-tray'),
-                  icon: AppIcons.computer,
-                  tint: SettingsHues.general,
-                  title: desktopHabits(l10n).closing,
-                  subtitle: desktopHabits(l10n).closingHint,
-                  value: closeToTray,
-                  onChanged: (v) => unawaited(DesktopWindow.instance.setCloseToTray(v)),
-                ),
-              ),
-              SettingsTile(
-                key: const ValueKey('settings-reopen-wizard'),
-                icon: AppIcons.featured,
-                tint: SettingsHues.general,
-                title: l10n.desktopReopenWizard,
-                subtitle: l10n.desktopReopenWizardHint,
-                onTap: () {
-                  unawaited(ref.read(desktopFirstRunDoneProvider.notifier).reopen());
-                  Navigator.of(context).maybePop();
-                },
-              ),
-            ],
-            if (!desktop) ...[
+            ...[
               SettingsTile(
                 icon: AppIcons.keepAlive,
                 tint: SettingsHues.general,
@@ -326,8 +278,7 @@ class SettingsScreen extends ConsumerWidget {
         SettingsSection(
           title: l10n.hubGroupHosts,
           children: [
-            if (!desktop && engine != null)
-              SettingsTile(
+            SettingsTile(
                 icon: AppIcons.engine,
                 tint: SettingsHues.hosts,
                 spot: SettingsIndex.entry(SettingsPageId.engine),
@@ -381,20 +332,12 @@ class SettingsScreen extends ConsumerWidget {
           ],
         ),
         Padding(
-          padding: EdgeInsets.only(top: desktop ? 12 : 8, bottom: desktop ? 8 : 0),
+          padding: const EdgeInsets.only(top: 8),
           child: Center(child: BrandMark(size: 18, color: colors.textDisabled)),
         ),
       ],
     );
-    final themedPage = desktop
-        ? Theme(
-            data: Theme.of(context).copyWith(
-              hoverColor: desktopHoverFill(context),
-              highlightColor: desktopHoverFill(context, pressed: true),
-            ),
-            child: page,
-          )
-        : page;
+    final themedPage = page;
     // Reads which plugins sit where when the engine hasn't said yet; outside
     // the list, so it is built at once and never part of its layout.
     final stack = Stack(
@@ -492,63 +435,11 @@ class _SettingsOverviewState extends ConsumerState<SettingsOverview> {
             ? l10n.hubSettingsHostSemantics(title, hostLink)
             : '当前渠道 $title，$subtitle',
         onTap: () => _push(hostLink != null ? const RemoteScreen() : const ProvidersPage()),
-        footer: isDesktop
-            ? null
-            : OverviewFooter(
+        footer: OverviewFooter(
                 tone: engine.tone,
                 text: [l10n.hubSettingsEngine, engine.label, if (dsh != null) 'DSH $dsh'].join(' · '),
               ),
-        onFooterTap: isDesktop ? null : () => _push(const EngineScreen()),
-      ),
-    );
-  }
-}
-
-/// Desktop settings search capsule: frosted [GlassTier.card] surface with 0.5px
-/// hairline, pointer cursor, and subtle hover fill cohesive with [DevicesPage]
-/// and [DesktopFirstRun].
-class _DesktopSettingsSearch extends StatelessWidget {
-  const _DesktopSettingsSearch({super.key, required this.hint, required this.onTap});
-
-  final String hint;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final dsh = DshColors.of(context);
-    final style = theme.textTheme.bodyMedium!;
-    final height = SearchCapsule.heightOf(context);
-    return GlassSurface(
-      tier: GlassTier.card,
-      stadium: true,
-      child: DesktopHover(
-        onTap: onTap,
-        semanticLabel: hint,
-        borderRadius: BorderRadius.circular(999),
-        cursor: SystemMouseCursors.click,
-        child: SizedBox(
-          height: height,
-          child: Row(
-            children: [
-              SizedBox(
-                width: SearchCapsule.slot,
-                height: height,
-                child: Icon(AppIcons.search, size: 19, color: dsh.textTertiary),
-              ),
-              const SizedBox(width: SearchCapsule.textGap),
-              Expanded(
-                child: Text(
-                  hint,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: style.copyWith(color: dsh.textTertiary),
-                ),
-              ),
-              const SizedBox(width: 16),
-            ],
-          ),
-        ),
+        onFooterTap: () => _push(const EngineScreen()),
       ),
     );
   }

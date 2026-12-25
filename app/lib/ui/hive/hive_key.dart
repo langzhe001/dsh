@@ -7,7 +7,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/hive_state.dart';
@@ -86,7 +85,7 @@ class HeaderHiveKey extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // A computer's window has 蜂巢 at its side all the time.
-    final glance = isDesktop ? null : ref.watch(hiveGlanceProvider);
+    final glance = ref.watch(hiveGlanceProvider);
     final l10n = context.l10n, scheme = Theme.of(context).colorScheme;
     return SmoothSize(
       duration: AppMotion.of(context, AppMotion.quick),

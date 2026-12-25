@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../theme/app_icons.dart';
@@ -80,7 +79,7 @@ class _HiveMenuState extends State<HiveMenu> {
           ],
           child: SizedBox.square(
             key: widget.dots,
-            dimension: widget.size ?? (isDesktop ? 36 : 44),
+            dimension: widget.size ?? 44,
             child: Center(child: Icon(AppIcons.more, size: 16, color: colors.textTertiary)),
           ),
         ),

@@ -11,8 +11,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_frame.dart';
 import '../../links/app_links.dart';
 import '../../state/adaptive_layout_state.dart';
 import '../../state/android_features.dart';
@@ -317,7 +315,6 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
 
   @override
   Widget build(BuildContext context) {
-    final desktop = isDesktop;
     final sessionId = ref.watch(currentSessionProvider);
     // An external agent engine (Claude Code, Codex…) has its own chat, and the
     // panels show its conversation, new or not, instead of the DSH one behind it;
@@ -340,39 +337,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
               : ChatScreen(onOpenDrawer: _onMenu, backdrop: false),
         );
     // Keep the phone's cross-device HiveNode mesh link alive while connected to a paired computer.
-    if (!desktop) ref.listen<void>(hiveAcrossBridgeProvider, (_, _) {});
-
-    // A computer has its own window frame (no drawer or quick panel to pull):
-    // skip mobile-only MediaQuery / adaptive-layout / drawer watches so resizing
-    // the desktop window never rebuilds HomeShell or its chat subtree.
-    if (desktop) {
-      return SafeModeNoticeListener(
-        child: AnnotatedRegion<SystemUiOverlayStyle>(
-            value: dshSystemOverlay(Theme.of(context).brightness),
-            child: WallpaperBackdrop(
-              child: Scaffold(
-                backgroundColor: Colors.transparent,
-                // The chat screen handles the keyboard itself.
-                resizeToAvoidBottomInset: false,
-                body: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ..._backgroundHosts(),
-                    DesktopFrame(
-                      chat: chat,
-                      panel: external
-                          ? const AgentDetailPanel(key: ValueKey('agent-detail-panel'))
-                          : sessionId == null
-                          ? null
-                          : SessionDetailPage.panel(key: ValueKey(sessionId), sessionId: sessionId),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ),
-      );
-    }
+    ref.listen<void>(hiveAcrossBridgeProvider, (_, _) {});
 
     final width = _drawerWidth(context);
     final prefs = ref.watch(layoutPrefsProvider);

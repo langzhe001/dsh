@@ -4,8 +4,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/clipboard_attachments.dart';
-import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/attachments.dart';
@@ -60,47 +58,6 @@ class RoomComposerState extends ConsumerState<RoomComposer> {
     if (said != null) ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(said)));
   }
 
-  Future<bool> _paste(HiveAttachmentLimits limits) async {
-    final room = widget.room.id, big = appL10n.hiveFilesTooBig(hiveFileSize(limits.maxFileBytes));
-    final picked = await readDesktopClipboardAttachments(
-      ref.read(desktopClipboardProvider),
-      limit: limits.maxFiles - _files.length,
-      heldBytes: totalAttachmentBytes(_files),
-      maxFile: limits.maxFileBytes,
-      maxImage: limits.maxFileBytes,
-      maxTotal: limits.maxMessageBytes,
-      maxCount: limits.maxFiles,
-      countLimitMessage: appL10n.hiveFilesTooMany(limits.maxFiles),
-      imageLimitMessage: big,
-      fileLimitMessage: big,
-      totalLimitMessage: big,
-    );
-    if (picked == null) return false;
-    if (mounted && widget.room.id == room) _add(limits, picked.attachments, problem: picked.problem);
-    return true;
-  }
-
-  /// Files let go of over the page.
-  Future<void> drop(List<String> paths) async {
-    final limits = _limits, room = widget.room.id;
-    if (paths.isEmpty || limits == null) return;
-    final big = appL10n.hiveFilesTooBig(hiveFileSize(limits.maxFileBytes));
-    final picked = await readAttachmentFilePaths(
-      paths,
-      limit: limits.maxFiles - _files.length,
-      heldBytes: totalAttachmentBytes(_files),
-      maxFile: limits.maxFileBytes,
-      maxImage: limits.maxFileBytes,
-      maxTotal: limits.maxMessageBytes,
-      maxCount: limits.maxFiles,
-      countLimitMessage: appL10n.hiveFilesTooMany(limits.maxFiles),
-      imageLimitMessage: big,
-      fileLimitMessage: big,
-      totalLimitMessage: big,
-    );
-    if (mounted && widget.room.id == room) _add(limits, picked.attachments, problem: picked.problem);
-  }
-
   Future<bool> _send(String text) async {
     final files = List.of(_files);
     final sent = await hiveTry(
@@ -121,7 +78,7 @@ class RoomComposerState extends ConsumerState<RoomComposer> {
 
   @override
   Widget build(BuildContext context) {
-    final l10n = context.l10n, limits = _limits, to = widget.to, desk = isDesktop && limits != null;
+    final l10n = context.l10n, limits = _limits, to = widget.to;
     return GlassSurface(
       tier: GlassTier.chrome,
       borderRadius: const BorderRadius.all(Radius.circular(AppShape.xl)),
@@ -158,10 +115,6 @@ class RoomComposerState extends ConsumerState<RoomComposer> {
                     bare: true,
                     focusNode: _line,
                     sendEmpty: _files.isNotEmpty,
-                    onDesktopPaste: desk ? () => _paste(limits) : null,
-                    hasDesktopClipboardAttachment: desk
-                        ? () => ref.read(desktopClipboardProvider).hasAttachment()
-                        : null,
                     hint: hiveSayTo(l10n, to == null ? l10n.hiveEverybody : hiveSeatName(to)),
                     onSend: _send,
                   ),

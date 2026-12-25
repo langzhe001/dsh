@@ -11,7 +11,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agents_state.dart' show headerAgentsProvider;
 import '../../state/header_schedule_state.dart';
@@ -191,8 +190,8 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                     if (t <= 0) return const SizedBox.shrink();
                     // On desktop the chat list starts cleanly below [barHeight], so keep
                     // the top veil solid across the header and feather softly below it.
-                    final feather = isDesktop ? 18.0 : math.min(top + barHeight + 24, 56.0);
-                    final fadeHeight = top + barHeight + (isDesktop ? feather : 24.0);
+                    final feather = math.min(top + barHeight + 24, 56.0);
+                    final fadeHeight = top + barHeight + 24.0;
                     final blurOverlap = math.min(math.max(0.0, fadeHeight - feather), 6.0);
                     final blurHeight = math.min(fadeHeight, feather + blurOverlap);
                     final blurTop = fadeHeight - blurHeight;
@@ -227,15 +226,15 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                     );
                   },
                   child: TopFade(
-                    height: top + barHeight + (isDesktop ? 18.0 : 24.0),
-                    feather: isDesktop ? 18.0 : math.min(top + barHeight + 24, 56.0),
+                    height: top + barHeight + 24.0,
+                    feather: math.min(top + barHeight + 24, 56.0),
                   ),
                 ),
         ),
         // A computer's wide window: keep the keys near the reading column purely in layout
         // so sidebar folding and window resizing never rebuild the header glass pills.
         _DesktopHeaderPadding(
-          desktop: isDesktop,
+          desktop: false,
           top: top,
           child: BackdropGroup(
             child: SizedBox(

@@ -14,8 +14,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_paste.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../common/expand_reveal.dart';
@@ -74,8 +72,6 @@ class Composer extends StatefulWidget {
     this.runningHint,
     this.modeLabel,
     this.onContentInserted,
-    this.onDesktopPaste,
-    this.hasDesktopClipboardAttachment,
     this.maxLines = 6,
     this.hardwareEnterSends = false,
     this.sendWhenEmpty = false,
@@ -155,15 +151,6 @@ class Composer extends StatefulWidget {
   /// Images from the keyboard (screenshots, stickers); null takes none.
   final ValueChanged<KeyboardInsertedContent>? onContentInserted;
 
-  /// Desktop Ctrl/Cmd+V and right-click Paste hook for clipboard images/files.
-  /// Returns `true` if clipboard held an attachment, `false` to fall back to
-  /// normal text paste.
-  final Future<bool> Function()? onDesktopPaste;
-
-  /// Optional fast probe so right-click menu still offers Paste when the
-  /// desktop clipboard holds only an image or files (no plain text).
-  final Future<bool> Function()? hasDesktopClipboardAttachment;
-
   /// Visible editor lines. Multiline text remains scrollable when limited.
   final int maxLines;
 
@@ -225,7 +212,6 @@ const double _fontSize = 15.0;
 
 class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin {
   Duration? _lastEscape;
-  bool _pasting = false;
   // Keep the editor and its input connection when the footer changes the layout.
   final _fieldKey = GlobalKey();
   late final _draftEmpty = ValueNotifier(widget.controller.text.trim().isEmpty);
@@ -397,23 +383,6 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     }
     final keys = HardwareKeyboard.instance;
     final key = event.logicalKey;
-    final onDesktopPaste = widget.onDesktopPaste;
-    final dictating = widget.voice?.active ?? false;
-    if (isDesktop && onDesktopPaste != null && !dictating && isDesktopPasteKeyEvent(event)) {
-      if (!_pasting) {
-        _pasting = true;
-        final editable =
-            (FocusManager.instance.primaryFocus ?? widget.focusNode)?.context?.findAncestorStateOfType<EditableTextState>();
-        unawaited(
-          performDesktopPaste(
-            editable: editable,
-            onPasteAttachment: onDesktopPaste,
-            cause: SelectionChangedCause.keyboard,
-          ).whenComplete(() => _pasting = false),
-        );
-      }
-      return KeyEventResult.handled;
-    }
     // Enter is always for editing here. Esc closes instead of stopping the turn.
     if (widget.fullscreen) {
       if (key != LogicalKeyboardKey.escape) return KeyEventResult.ignored;
@@ -656,18 +625,6 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
                         allowedMimeTypes: const ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
                       ),
                       null => null,
-                    },
-                    contextMenuBuilder: (context, editableTextState) {
-                      final onDesktopPaste = widget.onDesktopPaste;
-                      if (isDesktop && onDesktopPaste != null && !dictating && phase != VoicePhase.starting) {
-                        return buildDesktopPasteContextMenu(
-                          context,
-                          editableTextState,
-                          onPasteAttachment: onDesktopPaste,
-                          hasAttachment: widget.hasDesktopClipboardAttachment,
-                        );
-                      }
-                      return AdaptiveTextSelectionToolbar.editableText(editableTextState: editableTextState);
                     },
                     readOnly: dictating || phase == VoicePhase.starting,
                     expands: fullscreen,
@@ -1240,12 +1197,7 @@ class _SendButtonState extends State<_SendButton> {
         ),
       ),
     );
-    if (!isDesktop) return button;
-    return Tooltip(
-      message: widget.busy && mode == _KeyMode.stopRun ? l10n.commonStopping : label,
-      waitDuration: const Duration(milliseconds: 500),
-      child: button,
-    );
+    return button;
   }
 }
 

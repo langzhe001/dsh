@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:dsh_app/desktop/platform.dart' show debugDesktop;
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/plugins/native/native_model.dart';
 import 'package:dsh_app/plugins/native/native_state.dart';
@@ -62,12 +61,8 @@ class _ReadyWorkspaces extends WorkspacesController {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
-    debugDesktop = false;
   });
 
-  tearDown(() {
-    debugDesktop = null;
-  });
 
   group('settings.items', () {
     testWidgets('renders all 4 kinds with source badge, never danger, and merges phone into plugins on desktop', (
@@ -195,32 +190,6 @@ void main() {
       expect(find.byType(NativePanelPage), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-
-      // Desktop merges `phone` group items into Capabilities/plugins rather than dropping them.
-      debugDesktop = true;
-      await tester.pumpWidget(
-        goldenApp(
-          home: const SettingsScreen(),
-          brightness: Brightness.light,
-          overrides: [
-            ...nativeOverrides(bridge),
-            hostsProvider.overrideWith(FixedHosts.new),
-            localRuntimeProvider.overrideWith(
-              () => FakeRuntime(const LocalRuntimeState(loaded: true, status: runningStatus)),
-            ),
-            settingsProvider.overrideWith(() => FakeSettings(const AppSettings(loaded: true))),
-          ],
-        ),
-      );
-      await tester.pumpAndSettle();
-      final capSection = find.widgetWithText(SettingsSection, appL10n.hubGroupCapabilities);
-      expect(
-        find.descendant(
-          of: capSection,
-          matching: find.byKey(const ValueKey('native-settings-item|alpha-settings|mobile-only')),
-        ),
-        findsOneWidget,
-      );
     });
 
     testWidgets('optimistic toggle updates immediately and rolls back on invoke failure', (tester) async {

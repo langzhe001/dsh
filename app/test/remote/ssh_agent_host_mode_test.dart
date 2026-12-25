@@ -4,8 +4,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:dsh_app/desktop/platform.dart';
-import 'package:dsh_app/desktop/this_computer.dart';
 import 'package:dsh_app/remote/link_status.dart';
 import 'package:dsh_app/remote/secret_store.dart';
 import 'package:dsh_app/remote/ssh/ssh_link.dart';
@@ -34,7 +32,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../chat/support/harness.dart';
-import '../desktop/support.dart' show FakeComputer;
 import 'support/fake_relay.dart';
 import 'support/fake_ssh.dart';
 
@@ -121,11 +118,8 @@ void main() {
   final agentsOnlyConfig = sampleSsh.copyWith(dshMode: SshDshMode.none);
 
   setUp(() {
-    debugDesktop = false;
     SharedPreferences.setMockInitialValues({});
   });
-
-  tearDown(() => debugDesktop = null);
 
   group('SshHostConfig SshDshMode.none & joinHive', () {
     test('round-trips dshMode.none and joinHive in JSON and copyWith (plus legacy agentHost alias)', () {
@@ -265,166 +259,78 @@ void main() {
   });
 
   group('Concurrent multi-SSH Hive sources', () {
-    for (final desktop in [false, true]) {
-      test('includes pinned joinHive SSH hosts concurrently and skips unpinned/disabled (desktop=$desktop)', () async {
-        debugDesktop = desktop;
-        final sshJoinedA = sampleSsh.copyWith(dshMode: SshDshMode.none, joinHive: true);
-        final sshJoinedB = const SshHostConfig(
-          id: 'ssh-joined-b',
-          name: 'GPU Box',
-          host: '10.0.0.22',
-          user: 'dev',
-          dshMode: SshDshMode.managed,
-          joinHive: true,
-          hostKeyType: 'ssh-ed25519',
-          hostKeyFingerprint: 'SHA256:pinned-b',
-        );
-        final sshUnpinned = const SshHostConfig(
-          id: 'ssh-unpinned',
-          name: 'Unverified Box',
-          host: '10.0.0.23',
-          user: 'dev',
-          dshMode: SshDshMode.none,
-          joinHive: true,
-          hostKeyFingerprint: null,
-        );
-        final sshOptOut = const SshHostConfig(
-          id: 'ssh-opt-out',
-          name: 'Private Box',
-          host: '10.0.0.24',
-          user: 'dev',
-          dshMode: SshDshMode.none,
-          joinHive: false,
-          hostKeyType: 'ssh-ed25519',
-          hostKeyFingerprint: 'SHA256:pinned-opt-out',
-        );
-
-        SharedPreferences.setMockInitialValues({
-          HostsController.prefsKey: jsonEncode([
-            sshJoinedA.toJson(),
-            sshJoinedB.toJson(),
-            sshUnpinned.toJson(),
-            sshOptOut.toJson(),
-          ]),
-        });
-
-        final clientOwn = DshClient.withCarrier(_PendingCarrier());
-        final clientA = DshClient.withCarrier(_PendingCarrier());
-        final clientB = DshClient.withCarrier(_PendingCarrier());
-        addTearDown(() async {
-          await clientOwn.close();
-          await clientA.close();
-          await clientB.close();
-        });
-
-        final hostA = HostRef.ssh(sshJoinedA.id);
-        final hostB = HostRef.ssh(sshJoinedB.id);
-        final connections = <HostRef, HostConnection?>{
-          if (desktop)
-            HostRef.thisComputer: HostConnection(
-              client: clientOwn,
-              isLocal: false,
-              kind: HostKind.computer,
-              hostId: 'this',
-              name: 'This PC',
-            ),
-          hostA: HostConnection(
-            client: clientA,
-            isLocal: false,
-            kind: HostKind.ssh,
-            hostId: sshJoinedA.id,
-            name: sshJoinedA.name,
-            hasDsh: false,
-          ),
-          hostB: HostConnection(
-            client: clientB,
-            isLocal: false,
-            kind: HostKind.ssh,
-            hostId: sshJoinedB.id,
-            name: sshJoinedB.name,
-          ),
-        };
-
-        final container = ProviderContainer(
-          overrides: [
-            if (desktop)
-              thisComputerProvider.overrideWith(() => FakeComputer(const ThisComputer(phase: ThisComputerPhase.ready))),
-            relayBackendProvider.overrideWithValue(FakeRelayBackend()),
-            settingsProvider.overrideWith(() => _FixedSettings(const AppSettings(loaded: true, hiveAcross: true))),
-            localConnectionProvider.overrideWith(
-              () => _FixedLocalConnection(HostConnection(client: clientOwn, isLocal: true, name: '本机')),
-            ),
-            remoteConnectionProvider.overrideWith2((arg) => _FixedRemoteConnection(arg, connections)),
-          ],
-        );
-        addTearDown(container.dispose);
-
-        await container.read(hostsProvider.notifier).ready;
-        await container.read(computersProvider.notifier).ready;
-        await container.read(localConnectionProvider.future);
-        if (desktop) await container.read(remoteConnectionProvider(HostRef.thisComputer).future);
-        await container.read(remoteConnectionProvider(hostA).future);
-        await container.read(remoteConnectionProvider(hostB).future);
-
-        final sources = container.read(hiveSourcesProvider);
-        final sshIds = sources.where((s) => s.host.kind == HostKind.ssh).map((s) => s.host.id).toList();
-        expect(sshIds, containsAll([sshJoinedA.id, sshJoinedB.id]));
-        expect(sshIds, isNot(contains(sshUnpinned.id)), reason: 'unpinned SSH host must never auto-connect in Hive');
-        expect(sshIds, isNot(contains(sshOptOut.id)));
-
-        // When hostA is already the active host, it must appear once (not duplicated).
-        container.read(activeHostProvider.notifier).select(hostA);
-        final withActive = container.read(hiveSourcesProvider);
-        expect(withActive.where((s) => s.host == hostA), hasLength(1));
-        expect(withActive.where((s) => s.host == hostB), hasLength(1));
-      });
-    }
-
-    test('desktop excludes joinHive=false SSH host from Hive even when agent_host.on.<id> was true', () async {
-      debugDesktop = true;
-      final sshLeft = const SshHostConfig(
-        id: 'ssh-left-hive',
-        name: 'Left Box',
-        host: '10.0.0.25',
+    test('includes pinned joinHive SSH hosts concurrently and skips unpinned/disabled', () async {
+      final sshJoinedA = sampleSsh.copyWith(dshMode: SshDshMode.none, joinHive: true);
+      final sshJoinedB = const SshHostConfig(
+        id: 'ssh-joined-b',
+        name: 'GPU Box',
+        host: '10.0.0.22',
         user: 'dev',
         dshMode: SshDshMode.managed,
+        joinHive: true,
+        hostKeyType: 'ssh-ed25519',
+        hostKeyFingerprint: 'SHA256:pinned-b',
+      );
+      final sshUnpinned = const SshHostConfig(
+        id: 'ssh-unpinned',
+        name: 'Unverified Box',
+        host: '10.0.0.23',
+        user: 'dev',
+        dshMode: SshDshMode.none,
+        joinHive: true,
+        hostKeyFingerprint: null,
+      );
+      final sshOptOut = const SshHostConfig(
+        id: 'ssh-opt-out',
+        name: 'Private Box',
+        host: '10.0.0.24',
+        user: 'dev',
+        dshMode: SshDshMode.none,
         joinHive: false,
         hostKeyType: 'ssh-ed25519',
-        hostKeyFingerprint: 'SHA256:pinned-left',
+        hostKeyFingerprint: 'SHA256:pinned-opt-out',
       );
+
       SharedPreferences.setMockInitialValues({
-        HostsController.prefsKey: jsonEncode([sshLeft.toJson()]),
-        'agent_host.on.${sshLeft.id}': true,
+        HostsController.prefsKey: jsonEncode([
+          sshJoinedA.toJson(),
+          sshJoinedB.toJson(),
+          sshUnpinned.toJson(),
+          sshOptOut.toJson(),
+        ]),
       });
 
       final clientOwn = DshClient.withCarrier(_PendingCarrier());
-      final clientLeft = DshClient.withCarrier(_PendingCarrier());
+      final clientA = DshClient.withCarrier(_PendingCarrier());
+      final clientB = DshClient.withCarrier(_PendingCarrier());
       addTearDown(() async {
         await clientOwn.close();
-        await clientLeft.close();
+        await clientA.close();
+        await clientB.close();
       });
 
-      final hostLeft = HostRef.ssh(sshLeft.id);
+      final hostA = HostRef.ssh(sshJoinedA.id);
+      final hostB = HostRef.ssh(sshJoinedB.id);
       final connections = <HostRef, HostConnection?>{
-        HostRef.thisComputer: HostConnection(
-          client: clientOwn,
-          isLocal: false,
-          kind: HostKind.computer,
-          hostId: 'this',
-          name: 'This PC',
-        ),
-        hostLeft: HostConnection(
-          client: clientLeft,
+        hostA: HostConnection(
+          client: clientA,
           isLocal: false,
           kind: HostKind.ssh,
-          hostId: sshLeft.id,
-          name: sshLeft.name,
+          hostId: sshJoinedA.id,
+          name: sshJoinedA.name,
+          hasDsh: false,
+        ),
+        hostB: HostConnection(
+          client: clientB,
+          isLocal: false,
+          kind: HostKind.ssh,
+          hostId: sshJoinedB.id,
+          name: sshJoinedB.name,
         ),
       };
 
       final container = ProviderContainer(
         overrides: [
-          thisComputerProvider.overrideWith(() => FakeComputer(const ThisComputer(phase: ThisComputerPhase.ready))),
           relayBackendProvider.overrideWithValue(FakeRelayBackend()),
           settingsProvider.overrideWith(() => _FixedSettings(const AppSettings(loaded: true, hiveAcross: true))),
           localConnectionProvider.overrideWith(
@@ -437,16 +343,25 @@ void main() {
 
       await container.read(hostsProvider.notifier).ready;
       await container.read(computersProvider.notifier).ready;
-      await container.read(remoteConnectionProvider(HostRef.thisComputer).future);
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await container.read(localConnectionProvider.future);
+      await container.read(remoteConnectionProvider(hostA).future);
+      await container.read(remoteConnectionProvider(hostB).future);
 
       final sources = container.read(hiveSourcesProvider);
-      expect(sources.where((s) => s.host == hostLeft), isEmpty);
-      expect(container.read(hiveHasCrossDeviceHostsProvider), isFalse);
+      final sshIds = sources.where((s) => s.host.kind == HostKind.ssh).map((s) => s.host.id).toList();
+      expect(sshIds, containsAll([sshJoinedA.id, sshJoinedB.id]));
+      expect(sshIds, isNot(contains(sshUnpinned.id)), reason: 'unpinned SSH host must never auto-connect in Hive');
+      expect(sshIds, isNot(contains(sshOptOut.id)));
+
+      // When hostA is already the active host, it must appear once (not duplicated).
+      container.read(activeHostProvider.notifier).select(hostA);
+      final withActive = container.read(hiveSourcesProvider);
+      expect(withActive.where((s) => s.host == hostA), hasLength(1));
+      expect(withActive.where((s) => s.host == hostB), hasLength(1));
     });
 
+
     test('hiveAcrossBridgeProvider bridges an active SSH host on mobile when connected', () async {
-      debugDesktop = false;
       final sshConfig = sampleSsh.copyWith(dshMode: SshDshMode.none);
       SharedPreferences.setMockInitialValues({
         HostsController.prefsKey: jsonEncode([sshConfig.toJson()]),

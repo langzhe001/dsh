@@ -6,8 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../../desktop/platform.dart';
-import '../../../desktop/ui/desktop_bits.dart' show desktopHoverFill;
 import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/agent_backend_state.dart';
@@ -412,8 +410,6 @@ class AgentSessionTile extends StatelessWidget {
     final title = agentSessionTitle(row.session, empty: l10n.commonNewChat);
     final detail = agentSessionDetail(row.session, folder: folder);
     final tap = feelTap(onTap);
-    final desktop = isDesktop;
-    final dark = theme.brightness == Brightness.dark;
     return Semantics(
       selected: row.current,
       label: [
@@ -432,9 +428,6 @@ class AgentSessionTile extends StatelessWidget {
           child: InkWell(
             onTap: tap,
             customBorder: shape,
-            mouseCursor: desktop ? SystemMouseCursors.click : null,
-            hoverColor: desktop ? desktopHoverFill(context) : null,
-            highlightColor: desktop ? desktopHoverFill(context, pressed: true) : null,
             // Ink, so the splash draws over the fill; the fill fades in and out.
             child: TweenAnimationBuilder<double>(
               tween: Tween(end: row.current ? 1 : 0),
@@ -442,15 +435,7 @@ class AgentSessionTile extends StatelessWidget {
               curve: AppMotion.std,
               builder: (context, t, child) {
                 final fill = sessionSelectionColor(context);
-                final activeShape = desktop && t > 0
-                    ? RoundedSuperellipseBorder(
-                        borderRadius: AppShape.radiusMd,
-                        side: BorderSide(
-                          color: scheme.primary.withValues(alpha: (dark ? 0.22 : 0.14) * t),
-                          width: 0.5,
-                        ),
-                      )
-                    : shape;
+                final activeShape = shape;
                 return Ink(
                   decoration: ShapeDecoration(
                     color: fill.withValues(alpha: fill.a * t),
