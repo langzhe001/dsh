@@ -43,6 +43,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$ANDROID_HOME/ndk" "$AGENT_TOOLSDIRECTORY/CodeQL"
+          df -h /
+
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
