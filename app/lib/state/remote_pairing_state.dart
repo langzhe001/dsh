@@ -236,9 +236,9 @@ class PairingFlowController extends Notifier<PairingFlowState> {
     await scanned(text);
   }
 
-  /// The person confirmed the computer: claim and show the code.
-  /// [deepseekUserId] is the signed-in DeepSeek account's id (unverified
-  /// metadata; never credentials).
+  /// The person confirmed the computer: claim and show the code. The
+  /// DeepSeek account id is no longer passed along; [deepseekUserId] stays in
+  /// the signature for upstream diffs and is ignored.
   Future<void> confirm({String? deepseekUserId}) async {
     final offer = state.offer;
     if (state.step == PairingStep.confirming && state.link != null) return _pairComputer(state.link!);
@@ -251,7 +251,7 @@ class PairingFlowController extends Notifier<PairingFlowState> {
     ref.read(readListCredentialEpochProvider.notifier).advance();
     final RelayPairingSession session;
     try {
-      session = await backend.claimPairing(offer, deepseekUserId: deepseekUserId);
+      session = await backend.claimPairing(offer);
     } catch (e) {
       return _fail(epoch, e);
     }

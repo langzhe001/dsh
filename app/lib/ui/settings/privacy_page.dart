@@ -71,6 +71,9 @@ class PrivacyPage extends ConsumerWidget {
           ...schemaFormGroups([
             SchemaFormSection(
               title: l10n.engineGeneralData,
+              // Hardcoded Chinese for now (待迁 arb): where the log goes is
+              // stated plainly; it stays off unless turned on here.
+              footer: '会话日志上传去向为 DeepSeek，默认关闭；开启后对话日志将发送至 DeepSeek。',
               fields: [
                 SchemaFieldSpec(logNamespace, const ['enabled'], copy: copyOf(logNamespace, const ['enabled'])),
               ],

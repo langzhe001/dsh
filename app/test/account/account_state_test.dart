@@ -140,7 +140,8 @@ void main() {
       expect(_state(c).phase, AccountPhase.signedIn);
       expect(_state(c).profile?.contact, '138****5678');
       expect(_state(c).failure, isNull);
-      expect(api.calls, containsAll(['initializeDefaultModel', 'getProfile']));
+      expect(api.calls, contains('getProfile'));
+      expect(api.calls, isNot(contains('initializeDefaultModel')));
       expect(browser.opened, hasLength(1));
     });
 

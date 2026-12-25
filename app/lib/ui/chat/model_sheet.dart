@@ -13,8 +13,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/account_state.dart';
 import '../../state/models_state.dart';
-import '../../state/settings_state.dart';
 import '../common/app_sheet.dart';
 import '../common/edge_fade.dart';
 import '../common/empty_view.dart';
@@ -597,7 +597,7 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
       if (groups.isEmpty) {
         body = _EmptyCatalog(
           // A failing provider counts: something is set up, just not working.
-          configured: ref.watch(settingsProvider.select((s) => s.hasModelAccess)) || catalog.failures.isNotEmpty,
+          configured: ref.watch(hasModelAccessProvider) || catalog.failures.isNotEmpty,
           failure: catalog.failures.isEmpty ? null : catalog.failures.first.message,
         );
       } else {

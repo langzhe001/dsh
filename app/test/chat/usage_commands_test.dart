@@ -246,110 +246,28 @@ void main() {
     });
 
     group('controller', () {
-      late DateTime clock;
-      late List<String> requests;
-      late BalanceResult answer;
-
-      setUp(() {
+      // The direct key-balance request and the low-balance banner are
+      // retired: reading or refreshing never asks DeepSeek for the balance.
+      test('never requests the key balance and never shows the banner', () async {
         SharedPreferences.setMockInitialValues({});
-        clock = DateTime(2026, 10, 23, 12);
-        BalanceController.now = () => clock;
-        requests = [];
-        answer = healthyBalance;
-      });
-      tearDown(() => BalanceController.now = DateTime.now);
-
-      ProviderContainer container([String key = testKey]) {
+        final requests = <String>[];
         final c = ProviderContainer(
           overrides: [
-            settingsProvider.overrideWith(() => TestSettings(AppSettings(loaded: true, apiKey: key))),
+            settingsProvider.overrideWith(() => TestSettings(const AppSettings(loaded: true, apiKey: testKey))),
             balanceFetcherProvider.overrideWithValue((k) async {
               requests.add(k);
-              return answer;
+              return healthyBalance;
             }),
             accountWalletBalanceProvider.overrideWithValue(null),
           ],
         );
         addTearDown(c.dispose);
         c.listen(balanceProvider, (_, _) {});
-        return c;
-      }
-
-      Future<void> settle() => Future<void>.delayed(Duration.zero);
-
-      test('asks on first read, then at most once a minute', () async {
-        final c = container();
-        await settle();
-        expect(requests, [testKey]);
-        expect(c.read(balanceProvider).status, BalanceStatus.ok);
-        expect(c.read(balanceProvider).balance?.total, 110);
-
+        await Future<void>.delayed(Duration.zero);
         await c.read(balanceProvider.notifier).refresh();
-        expect(requests, hasLength(1), reason: 'throttled');
-        clock = clock.add(const Duration(seconds: 61));
-        await c.read(balanceProvider.notifier).refresh();
-        expect(requests, hasLength(2));
-      });
-
-      test('a key change asks again right away', () async {
-        final c = container();
-        await settle();
-        await c.read(settingsProvider.notifier).setApiKey('sk-other-key-000000000000');
-        await settle();
-        expect(requests, [testKey, 'sk-other-key-000000000000']);
-      });
-
-      test('no key: nothing is requested', () async {
-        final c = container('');
-        await settle();
         expect(requests, isEmpty);
         expect(c.read(balanceProvider).status, BalanceStatus.noKey);
-        expect(c.read(balanceProvider).isLow, isFalse);
-      });
-
-      test('low balance shows the banner until dismissed; 0 = never', () async {
-        answer = lowBalance;
-        final c = container();
-        await settle();
-        expect(c.read(balanceProvider).isLow, isTrue);
-        expect(c.read(balanceProvider).showBanner, isTrue);
-        c.read(balanceProvider.notifier).dismissBanner();
         expect(c.read(balanceProvider).showBanner, isFalse);
-        await c.read(balanceProvider.notifier).setThreshold(0);
-        expect(c.read(balanceProvider).isLow, isFalse);
-        expect(c.read(balanceProvider).showBanner, isFalse);
-        await c.read(balanceProvider.notifier).setThreshold(10);
-        expect(c.read(balanceProvider).showBanner, isTrue);
-        final prefs = await SharedPreferences.getInstance();
-        expect(prefs.getDouble('low_balance_threshold'), 10);
-      });
-
-      test('「不提醒」 also silences a balance that can no longer pay', () async {
-        answer = const BalanceOk(DeepSeekBalance(currency: 'CNY', total: 0, available: false));
-        final c = container();
-        await settle();
-        expect(c.read(balanceProvider).isLow, isTrue);
-        expect(c.read(balanceProvider).showBanner, isTrue);
-        await c.read(balanceProvider.notifier).setThreshold(0);
-        expect(c.read(balanceProvider).isLow, isTrue);
-        expect(c.read(balanceProvider).showBanner, isFalse);
-      });
-
-      test('invalid key and offline are told apart, quietly', () async {
-        answer = const BalanceInvalidKey();
-        final c = container();
-        await settle();
-        expect(c.read(balanceProvider).status, BalanceStatus.invalidKey);
-
-        answer = healthyBalance;
-        clock = clock.add(const Duration(minutes: 2));
-        await c.read(balanceProvider.notifier).refresh();
-        answer = const BalanceUnavailable();
-        clock = clock.add(const Duration(minutes: 2));
-        await c.read(balanceProvider.notifier).refresh();
-        final state = c.read(balanceProvider);
-        expect(state.status, BalanceStatus.unavailable);
-        expect(state.balance?.total, 110, reason: 'keeps the last good value');
       });
     });
   });

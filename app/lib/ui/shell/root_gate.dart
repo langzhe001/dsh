@@ -17,6 +17,7 @@ import '../../diagnostics/automatic_diagnostics.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../../share_code/guest_fs.dart';
+import '../../state/account_state.dart';
 import '../../state/android_features.dart';
 import '../../state/app_mode_state.dart';
 import '../../state/engine_control.dart';
@@ -53,7 +54,7 @@ import 'usage_upgrade_notice.dart';
 ///   remote host instead, or uninstalled) → home.
 /// - Runtime outdated or missing → setup (asks 本机 or 远程主机 when nothing
 ///   older is installed).
-/// - Runtime ready but nothing to talk to (no DeepSeek key, no custom provider
+/// - Runtime ready but nothing to talk to (no channel configured
 ///   on the local engine), and the user never chose "稍后设置" → key entry.
 /// - Otherwise → home (`null`).
 OnboardingStep? initialOnboardingStep({
@@ -200,9 +201,8 @@ class _RootGateState extends ConsumerState<RootGate> {
     // Boot DSH in the background while the user deals with the key.
     _autoStartDone = true;
     unawaited(EngineControl.ensureStarted(_container));
-    final settings = ref.read(settingsProvider);
     final prefs = ref.read(onboardingPrefsProvider);
-    _goTo(settings.hasModelAccess || prefs.keySkipped ? null : OnboardingStep.apiKey);
+    _goTo(ref.read(hasModelAccessProvider) || prefs.keySkipped ? null : OnboardingStep.apiKey);
   }
 
   void _afterKey() {
@@ -259,7 +259,7 @@ class _RootGateState extends ConsumerState<RootGate> {
   }
 
   void _afterAccess() {
-    final connected = ref.read(settingsProvider).hasModelAccess || ref.read(onboardingPrefsProvider).keySkipped;
+    final connected = ref.read(hasModelAccessProvider) || ref.read(onboardingPrefsProvider).keySkipped;
     if (connected) return _finishBeside();
     unawaited(_prefs.setSetupStep(SetupStep.connect));
     _goTo(OnboardingStep.apiKey);
@@ -281,9 +281,8 @@ class _RootGateState extends ConsumerState<RootGate> {
   void _afterFinishing() {
     _startEngineBeside();
     _leaveBeside();
-    final settings = ref.read(settingsProvider);
     final prefs = ref.read(onboardingPrefsProvider);
-    _goTo(settings.hasModelAccess || prefs.keySkipped ? null : OnboardingStep.apiKey);
+    _goTo(ref.read(hasModelAccessProvider) || prefs.keySkipped ? null : OnboardingStep.apiKey);
   }
 
   void _leaveBeside() {

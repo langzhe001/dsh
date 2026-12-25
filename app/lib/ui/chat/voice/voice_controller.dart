@@ -1,7 +1,6 @@
-// Composer dictation. Automatic mode uses DeepSeek's recognizer when someone
-// can pay for it (the signed-in account or the API key: speech/voice_cloud.dart),
-// then the engine's voice model when it is ready (the on-device SenseVoice
-// model, voice settings); otherwise the system
+// Composer dictation. Automatic mode uses the engine's voice model when it
+// is ready (the on-device SenseVoice model, voice settings); otherwise the
+// system
 // service, retried once with engine transcription after a non-user service
 // failure. Audio is recorded again; the system service's earlier audio is never
 // claimed to be recoverable.
@@ -351,9 +350,9 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       await cancel();
       return;
     }
-    // A cloud recognizer first: DeepSeek's in automatic mode when someone pays for it.
+    // A cloud recognizer only when one is chosen explicitly (never in auto).
     final cloudMode = _runMode == VoiceMode.deepseek || _runMode == VoiceMode.cloud;
-    if ((cloudMode || _runMode == VoiceMode.auto) && _cloud != null && _caps.recorder) {
+    if (cloudMode && _cloud != null && _caps.recorder) {
       VoiceCloud? cloud;
       try {
         cloud = await _cloud(_runMode);

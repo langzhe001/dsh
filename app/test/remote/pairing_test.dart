@@ -100,7 +100,7 @@ void main() {
 
       unawaited(flow().confirm(deepseekUserId: 'ds-user-42'));
       await pumpEventQueue();
-      expect(backend.claims, ['ds-user-42']);
+      expect(backend.claims, [null], reason: 'the DeepSeek account id is no longer transmitted');
       expect(state().step, PairingStep.showingCode);
       expect(state().session!.code, '00123456');
 

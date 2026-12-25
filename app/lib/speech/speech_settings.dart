@@ -1,6 +1,6 @@
 // 设置 › 语音: whose voice reads replies aloud (the same choices as her voice
-// in 伙伴小屋, DeepSeek's first), the cloud recognizer for 语音输入 when it
-// isn't DeepSeek's, and how a 语音通话 behaves.
+// in 伙伴小屋, the system voice by default), the cloud recognizer for 语音输入,
+// and how a 语音通话 behaves.
 
 import 'dart:async';
 import 'dart:convert';
@@ -21,14 +21,15 @@ const speechVoiceKeys = VoiceSettingsKeys(
   presetKeys: 'speech_voice_preset_keys',
 );
 
-/// The 朗读 voice: DeepSeek's until the person picks another. Its `on` is
-/// unused (reading aloud is a button, not a switch).
+/// The 朗读 voice: the system voice until the person picks another (a saved
+/// choice, DeepSeek included, is kept as-is). Its `on` is unused (reading
+/// aloud is a button, not a switch).
 class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
   @override
   VoiceSettingsKeys get keys => speechVoiceKeys;
 
   @override
-  CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
+  CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.system);
 }
 
 final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(

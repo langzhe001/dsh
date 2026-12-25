@@ -350,7 +350,8 @@ class DshRemoteRelayBackend
   Future<RelayPairingSession> claimPairing(RelayPairingOffer offer, {String? deepseekUserId}) => _pairing(() async {
     final token = offer.token;
     if (token is! remote.PairingOffer) throw ArgumentError.value(offer, 'offer');
-    final pairing = await account.claimPairing(token, deepseekUserId: deepseekUserId);
+    // deepseekUserId is no longer transmitted (kept in the signature only).
+    final pairing = await account.claimPairing(token);
     return RelayPairingSession(
       code: pairing.verificationCode,
       codeExpiresAt: pairing.codeExpiresAt,
