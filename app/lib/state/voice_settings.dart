@@ -7,8 +7,9 @@ import 'connection_state.dart';
 import 'hosts_state.dart';
 
 /// How 语音输入 listens. [deepseek]: DeepSeek's recognizer (the signed-in account or
-/// the API key); [cloud]: an OpenAI-compatible service set up in 设置 › 语音; auto
-/// uses DeepSeek's when someone can pay for it, else as before.
+/// the API key), only when chosen; [cloud]: an OpenAI-compatible service set up
+/// in 设置 › 语音; auto (the default) uses the local voice model or the system
+/// recognizer, never DeepSeek.
 enum VoiceMode { auto, deepseek, system, engine, cloud }
 
 /// [mode] as it works on HarmonyOS's own engine, which has no voice model: one

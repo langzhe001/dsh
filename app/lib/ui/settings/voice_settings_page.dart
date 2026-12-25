@@ -183,7 +183,7 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
                       key: ValueKey('voice-mode-${mode.name}'),
                       title: voiceModeLabel(l10n, mode),
                       subtitle: switch (mode) {
-                        VoiceMode.auto => harmonyLocal ? l10n.harmonyVoiceAutoHint : l10n.voiceModeAutoHint,
+                        VoiceMode.auto => harmonyLocal ? l10n.harmonyVoiceAutoHint : '本地语音模型或系统识别（默认，不用 DeepSeek）',
                         VoiceMode.deepseek => l10n.voiceModeDeepseekHint,
                         VoiceMode.system =>
                           !ohos

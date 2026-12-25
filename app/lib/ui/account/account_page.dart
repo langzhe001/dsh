@@ -412,16 +412,14 @@ class _SignedOutView extends StatelessWidget {
   }
 }
 
-/// 「API Key」: the key saved in the app (replace / clear) and, when set, its
-/// balance. The other way to use DeepSeek models besides the account.
+/// 「API Key」: the key saved in the app (replace / clear). The other way to
+/// use DeepSeek models besides the account.
 class ApiKeySection extends ConsumerWidget {
   const ApiKeySection({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final hasKey = ref.watch(settingsProvider.select((s) => s.hasApiKey));
-    return SettingsSection(title: 'API Key', children: [const ApiKeyTile(), if (hasKey) const BalanceSettingsLine()]);
-  }
+  Widget build(BuildContext context, WidgetRef ref) =>
+      const SettingsSection(title: 'API Key', children: [ApiKeyTile()]);
 }
 
 /// The saved DeepSeek API Key, masked; opens "replace / clear", or the key page

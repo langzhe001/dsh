@@ -12,9 +12,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
-import '../state/account_state.dart';
 import '../state/connection_state.dart';
-import '../state/settings_state.dart';
 import '../state/voice_settings.dart';
 import 'deepseek_speech.dart';
 import 'speech_settings.dart';
@@ -121,15 +119,15 @@ class OpenAiVoiceCloud implements VoiceCloud {
   }
 }
 
-/// The cloud recognizer for [mode]: DeepSeek's for deepseek (and for auto,
-/// when someone can pay for it), the person's own service for cloud; null
-/// when there is none (auto then uses the phone's or the engine's).
+/// The cloud recognizer for [mode]: DeepSeek's only when deepseek is chosen
+/// explicitly, the person's own service for cloud; null otherwise (auto uses
+/// the phone's or the engine's recognizer, never DeepSeek by default).
 typedef VoiceCloudResolver = Future<VoiceCloud?> Function(VoiceMode mode);
 
 final voiceCloudProvider = Provider<VoiceCloudResolver>((ref) {
   return (mode) async {
     switch (mode) {
-      case VoiceMode.deepseek || VoiceMode.auto:
+      case VoiceMode.deepseek:
         final resolve = ref.read(deepSeekSpeechProvider);
         final speech = await resolve();
         if (speech == null) return null;
@@ -138,7 +136,7 @@ final voiceCloudProvider = Provider<VoiceCloudResolver>((ref) {
       case VoiceMode.cloud:
         final settings = await ref.read(cloudAsrProvider.notifier).ready();
         return settings.configured ? OpenAiVoiceCloud(settings, ref.read(deepSeekSpeechHttpProvider)) : null;
-      case VoiceMode.system || VoiceMode.engine:
+      case VoiceMode.auto || VoiceMode.system || VoiceMode.engine:
         return null;
     }
   };
@@ -152,10 +150,7 @@ final voiceCloudLikelyProvider = Provider<bool Function()>(
       () => switch (ref.read(voiceSettingsProvider)) {
         VoiceMode.deepseek => true,
         VoiceMode.cloud => ref.read(cloudAsrProvider).configured,
-        VoiceMode.auto =>
-          ref.read(settingsProvider).apiKey.trim().isNotEmpty ||
-              ref.read(accountProvider).phase == AccountPhase.signedIn,
-        VoiceMode.system || VoiceMode.engine => false,
+        VoiceMode.auto || VoiceMode.system || VoiceMode.engine => false,
       },
 );
 
@@ -184,8 +179,8 @@ class EngineVoiceCloud implements VoiceCloud {
 }
 
 /// The recognizer a 语音通话 uses: it needs one that takes a recording (the
-/// phone's own service can't). The chosen mode's first, then DeepSeek's, then
-/// the engine's voice model.
+/// phone's own service can't). The chosen mode's first, then the engine's
+/// voice model; DeepSeek only when it is the chosen mode, never as fallback.
 final callRecognizerProvider = Provider<Future<VoiceCloud?> Function()>((ref) {
   return () async {
     final settings = ref.read(voiceSettingsProvider.notifier);
@@ -206,9 +201,9 @@ final callRecognizerProvider = Provider<Future<VoiceCloud?> Function()>((ref) {
     }
 
     return switch (mode) {
-      VoiceMode.engine => await engine() ?? await cloud(VoiceMode.deepseek),
-      VoiceMode.cloud => await cloud(VoiceMode.cloud) ?? await cloud(VoiceMode.deepseek) ?? await engine(),
-      VoiceMode.auto || VoiceMode.deepseek || VoiceMode.system => await cloud(VoiceMode.deepseek) ?? await engine(),
+      VoiceMode.deepseek => await cloud(VoiceMode.deepseek) ?? await engine(),
+      VoiceMode.cloud => await cloud(VoiceMode.cloud) ?? await engine(),
+      VoiceMode.auto || VoiceMode.engine || VoiceMode.system => await engine(),
     };
   };
 });

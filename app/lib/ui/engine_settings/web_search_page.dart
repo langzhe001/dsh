@@ -11,7 +11,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
+import '../../state/account_state.dart';
 import '../../state/engine_settings_state.dart';
+import '../../state/settings_state.dart';
 import '../theme/theme.dart';
 import 'field_row.dart';
 import 'namespace_copy.dart';
@@ -43,13 +45,18 @@ class WebSearchSettingsPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
+    final hasDeepSeekCredential =
+        ref.watch(settingsProvider.select((s) => s.hasApiKey)) || ref.watch(accountProvider).signedIn;
     return EngineFormScaffold(
-      title: l10n.engineSearchTitle,
+      // Hardcoded Chinese for now (待迁 arb): the search is DeepSeek's, and
+      // the title says so instead of implying any channel can serve it.
+      title: '联网搜索（需 DeepSeek）',
       namespaces: const [messagesNs],
       builder: (context, settings) {
         final switchable = settings.served(webNs) && settings.served(apiNs);
         final api = switchable && settings.valueOf(const FieldRef(webNs, ['searchProvider'])) == 'deepseek-search-api';
         final ns = api ? apiNs : messagesNs;
+        final configured = hasDeepSeekCredential || settings.secretConfigured(FieldRef(ns, const ['apiKey']));
         SchemaFieldSpec field(String key) => SchemaFieldSpec(
           ns,
           [key],
@@ -63,6 +70,9 @@ class WebSearchSettingsPage extends ConsumerWidget {
             ),
           SchemaFormSection(
             title: l10n.engineSearchDeepSeek,
+            footer: configured
+                ? '联网搜索由 DeepSeek 提供，使用 DeepSeek 账号或 API Key。'
+                : '未配置：联网搜索需 DeepSeek 账号或 API Key，配置后可用。',
             fields: [field('apiKey'), field('baseURL'), field(api ? 'count' : 'maxUses')],
           ),
         ], settings: settings);

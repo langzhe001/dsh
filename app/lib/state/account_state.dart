@@ -5,7 +5,7 @@
 /// signIn() ─► engine running? ─► account/startSignIn(callbackOrigin = http://127.0.0.1:<port>, web)
 ///          ─► account/watch: initializing → waiting-browser(authorizeUrl) ─► open Custom Tab
 ///             user approves on platform.deepseek.com ─► 302 to 127.0.0.1:<port>/oauth/callback
-///          ─► exchanging → committing → succeeded + credential-stored ─► profile, default model
+///          ─► exchanging → committing → succeeded + credential-stored ─► profile
 /// ```
 /// Signing in makes the `deepseek-account` model route usable without an API key.
 library;
@@ -29,6 +29,7 @@ import 'account_api.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
 import 'read_list_epoch.dart';
+import 'settings_state.dart';
 
 export 'account_api.dart';
 
@@ -832,13 +833,8 @@ class AccountController extends Notifier<AccountState> {
   }
 
   Future<void> _afterSignIn(AccountApi api, int generation) async {
-    try {
-      // As DSH's own client does: the first account model becomes the default
-      // when no API key is configured (the Host checks that itself).
-      await api.initializeDefaultModel();
-    } catch (_) {
-      // `session/provider-models-unavailable` and the like: the picker still works.
-    }
+    // Signing in no longer makes an account model the default: DeepSeek is
+    // one channel among the others, and the default stays as configured.
     if (_scopeCurrent(api, generation)) ref.read(readListCredentialEpochProvider.notifier).advance();
   }
 
@@ -944,6 +940,13 @@ class _Cancelled implements Exception {
 }
 
 final accountProvider = NotifierProvider<AccountController, AccountState>(AccountController.new);
+
+/// Whether any model channel is usable locally: a DeepSeek API key, a custom
+/// provider (both in [AppSettings.hasModelAccess]), or the signed-in DeepSeek
+/// account. Onboarding and the model sheet ask this, not the settings alone.
+final hasModelAccessProvider = Provider<bool>(
+  (ref) => ref.watch(settingsProvider).hasModelAccess || ref.watch(accountProvider).signedIn,
+);
 
 /// Wallets of the signed-in account; null while signed out or while the engine
 /// is not connected (unknown, not zero). Refetched on sign-in, on reconnect and

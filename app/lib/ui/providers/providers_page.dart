@@ -59,6 +59,76 @@ class ProvidersPage extends ConsumerWidget {
         official?.planEnabled == true &&
         _officialModelsReady(ref.watch(modelCatalogProvider));
     final summary = _summary(ref, conn, snapshot, legacy, hasOfficial: official != null, officialReady: officialReady);
+    // Channels with something configured come first; DeepSeek holds no fixed
+    // first place. Ties keep the original card order (stable by index).
+    final deepSeekConfigured = conn != null && !conn.isThisDevice
+        ? catalogHasDeepSeek(ref.watch(modelCatalogProvider).value)
+        : ref.watch(accountProvider).signedIn || ref.watch(settingsProvider.select((s) => s.hasApiKey));
+    final customConfigured =
+        (snapshot?.providers.any((p) => snapshot.healthOf(p) == ProviderHealth.ready) ?? false) ||
+        (view.value?.rows.any((r) => r.health == ProviderHealth.ready) ?? false);
+    final Widget customCard;
+    if (view.value?.supported == false) {
+      customCard = FeatureMessage(
+          icon: AppIcons.unsupported,
+          title: l10n.engineProvidersUnsupported,
+          body: l10n.engineProvidersUnavailableBody,
+      );
+    } else if (view.value != null) {
+      customCard = _CustomCard(cached: view.value, readOnly: true, onOpen: (_) {}, onAdd: () {});
+    } else if (conn == null) {
+      customCard = FeatureMessage(
+          icon: AppIcons.offline,
+          title: l10n.engineProvidersNotConnected,
+          body: l10n.engineProvidersStartEngine,
+      );
+    } else if (snapshot == null && async.hasError) {
+      customCard = FeatureMessage(
+          icon: AppIcons.error,
+          title: l10n.engineProviderReadFailed,
+          body: describeProviderError(async.error!),
+          action: (l10n.commonRetry, () => ref.invalidate(customProvidersProvider)),
+      );
+    } else if (snapshot == null) {
+      customCard = const QuietSpinner(padding: EdgeInsets.symmetric(vertical: 40));
+    } else if (!snapshot.supported) {
+      customCard = FeatureMessage(
+          icon: AppIcons.unsupported,
+          title: l10n.engineProvidersUnsupported,
+          body: l10n.engineProvidersUnavailableBody,
+          action: (l10n.commonRetry, () => ref.invalidate(customProvidersProvider)),
+      );
+    } else {
+      customCard = _CustomCard(
+          snapshot: snapshot,
+          readOnly: view.readOnly,
+          onOpen: (id) {
+            if (!ref.read(providerListViewProvider).readOnly &&
+                identical(ref.read(customProvidersProvider).value, snapshot)) {
+              _push(context, ProviderDetailPage(providerId: id));
+            }
+          },
+          onAdd: () {
+            if (!ref.read(providerListViewProvider).readOnly &&
+                identical(ref.read(customProvidersProvider).value, snapshot)) {
+              _push(context, const ProviderFormPage());
+            }
+          },
+        );
+    }
+    final cards = <(bool, Widget)>[
+      (deepSeekConfigured || (official?.signedIn ?? false), _OfficialAccounts(openAi: official, openAiReady: officialReady)),
+      if (legacy.isNotEmpty) (legacy.any((status) => status.signedIn), _SubscriptionAccounts(statuses: legacy)),
+      (customConfigured, customCard),
+    ];
+    final orderedCards = [
+      for (final entry in cards.indexed.toList()
+        ..sort((a, b) {
+          final byConfigured = (b.$2.$1 ? 1 : 0).compareTo(a.$2.$1 ? 1 : 0);
+          return byConfigured != 0 ? byConfigured : a.$1.compareTo(b.$1);
+        }))
+        entry.$2.$2,
+    ];
     return AppPage.list(
       title: l10n.engineProvidersTitle,
       subtitle: view.readOnly && (view.value != null || snapshot != null)
@@ -66,58 +136,7 @@ class ProvidersPage extends ConsumerWidget {
           : summary == null
           ? null
           : Text(summary),
-      children: [
-        const NewChatDefaultsCard(),
-        _OfficialAccounts(openAi: official, openAiReady: officialReady),
-        if (legacy.isNotEmpty) _SubscriptionAccounts(statuses: legacy),
-        if (view.value?.supported == false)
-          FeatureMessage(
-            icon: AppIcons.unsupported,
-            title: l10n.engineProvidersUnsupported,
-            body: l10n.engineProvidersUnavailableBody,
-          )
-        else if (view.value != null)
-          _CustomCard(cached: view.value, readOnly: true, onOpen: (_) {}, onAdd: () {})
-        else if (conn == null)
-          FeatureMessage(
-            icon: AppIcons.offline,
-            title: l10n.engineProvidersNotConnected,
-            body: l10n.engineProvidersStartEngine,
-          )
-        else if (snapshot == null && async.hasError)
-          FeatureMessage(
-            icon: AppIcons.error,
-            title: l10n.engineProviderReadFailed,
-            body: describeProviderError(async.error!),
-            action: (l10n.commonRetry, () => ref.invalidate(customProvidersProvider)),
-          )
-        else if (snapshot == null)
-          const QuietSpinner(padding: EdgeInsets.symmetric(vertical: 40))
-        else if (!snapshot.supported)
-          FeatureMessage(
-            icon: AppIcons.unsupported,
-            title: l10n.engineProvidersUnsupported,
-            body: l10n.engineProvidersUnavailableBody,
-            action: (l10n.commonRetry, () => ref.invalidate(customProvidersProvider)),
-          )
-        else
-          _CustomCard(
-            snapshot: snapshot,
-            readOnly: view.readOnly,
-            onOpen: (id) {
-              if (!ref.read(providerListViewProvider).readOnly &&
-                  identical(ref.read(customProvidersProvider).value, snapshot)) {
-                _push(context, ProviderDetailPage(providerId: id));
-              }
-            },
-            onAdd: () {
-              if (!ref.read(providerListViewProvider).readOnly &&
-                  identical(ref.read(customProvidersProvider).value, snapshot)) {
-                _push(context, const ProviderFormPage());
-              }
-            },
-          ),
-      ],
+      children: [const NewChatDefaultsCard(), ...orderedCards],
     );
   }
 }
@@ -174,8 +193,10 @@ class _OfficialAccounts extends ConsumerWidget {
     final l10n = context.l10n;
     final conn = ref.watch(activeConnectionProvider).value;
     final Widget row;
+    final bool deepSeekConfigured;
     if (conn != null && !conn.isThisDevice) {
       final ready = catalogHasDeepSeek(ref.watch(modelCatalogProvider).value);
+      deepSeekConfigured = ready;
       row = ListPageRow(
         leading: const Monogram('DeepSeek'),
         title: 'DeepSeek',
@@ -194,6 +215,7 @@ class _OfficialAccounts extends ConsumerWidget {
         _ when settings.hasApiKey => ('API Key · ${maskApiKey(settings.apiKey)}', StatusTone.ok),
         _ => (l10n.engineProvidersSignInOrKey, StatusTone.idle),
       };
+      deepSeekConfigured = account.signedIn || settings.hasApiKey;
       row = ListPageRow(
         leading: const Monogram('DeepSeek'),
         title: 'DeepSeek',
@@ -207,7 +229,14 @@ class _OfficialAccounts extends ConsumerWidget {
       padding: const EdgeInsets.only(bottom: 24),
       child: ListPageCard(
         title: l10n.engineProvidersOfficial,
-        children: [row, if (openAi case final status?) _SubscriptionRow(status: status, ready: openAiReady)],
+        // Configured first: an unconfigured DeepSeek does not hold first place.
+        children: [
+          if (openAi case final status? when status.signedIn && !deepSeekConfigured)
+            _SubscriptionRow(status: status, ready: openAiReady),
+          row,
+          if (openAi case final status? when !(status.signedIn && !deepSeekConfigured))
+            _SubscriptionRow(status: status, ready: openAiReady),
+        ],
       ),
     );
   }
@@ -226,7 +255,14 @@ class _SubscriptionAccounts extends StatelessWidget {
     padding: const EdgeInsets.only(bottom: 24),
     child: ListPageCard(
       title: context.l10n.engineProvidersSubscription,
-      children: [for (final status in statuses) _SubscriptionRow(status: status)],
+      children: [
+          for (final entry in statuses.indexed.toList()
+            ..sort((a, b) {
+              final bySignedIn = (b.$2.signedIn ? 1 : 0).compareTo(a.$2.signedIn ? 1 : 0);
+              return bySignedIn != 0 ? bySignedIn : a.$1.compareTo(b.$1);
+            }))
+            _SubscriptionRow(status: entry.$2),
+        ],
     ),
   );
 }
@@ -366,7 +402,16 @@ class _CustomCard extends StatelessWidget {
         ListPageCard(
           title: l10n.engineProvidersCustom,
           children: [
-            for (final (i, p) in providers.indexed)
+            for (final (i, p)
+                in (providers.indexed.toList()
+                      ..sort((a, b) {
+                        final byReady = (b.$2.health == ProviderHealth.ready ? 1 : 0).compareTo(
+                          a.$2.health == ProviderHealth.ready ? 1 : 0,
+                        );
+                        return byReady != 0 ? byReady : a.$1.compareTo(b.$1);
+                      }))
+                    .indexed
+                    .map((e) => (e.$1, e.$2.$2)))
               FadeSlideIn(
                 key: ValueKey(p.id),
                 index: i,

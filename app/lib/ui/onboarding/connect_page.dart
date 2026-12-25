@@ -8,18 +8,21 @@ import '../../l10n/l10n.dart';
 import '../../runtime/runtime_state.dart';
 import '../../state/account_state.dart';
 import '../../state/onboarding_state.dart';
+import '../../state/subscriptions_state.dart';
 import '../account/account_widgets.dart';
 import '../common/progress_halo.dart';
 import '../providers/provider_form_page.dart';
+import '../providers/providers_page.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'api_key_page.dart';
 import 'onboarding_scaffold.dart';
 import 'setup_progress.dart';
 
-/// First-run "connect DeepSeek" step: DeepSeek account sign-in first (no API
-/// key needed), the API key as the alternative, another provider (own Base URL
-/// and key), or skip for now.
+/// First-run "connect a model service" step: four equal ways in — DeepSeek
+/// account, DeepSeek API key, an OpenAI / Claude subscription, or a custom
+/// provider (own Base URL and key) — or skip for now. DeepSeek is one channel
+/// among the others, not the default.
 ///
 /// The engine is started as soon as this page shows: the browser callback is
 /// served by the local engine, and both paths need it anyway.
@@ -169,6 +172,25 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
     widget.onDone();
   }
 
+  /// OpenAI / Claude subscription sign-in lives on the channels page; coming
+  /// back with a subscription (or any channel) signed in counts as connected.
+  Future<void> _subscription() async {
+    ref.read(accountProvider.notifier).dismissFailure();
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ProvidersPage()));
+    if (!mounted) return;
+    SubscriptionsSnapshot? subs;
+    try {
+      subs = await ref.read(subscriptionsProvider.future);
+    } catch (_) {
+      subs = null;
+    }
+    if (!mounted) return;
+    if ((subs?.statuses.any((status) => status.signedIn) ?? false) || ref.read(hasModelAccessProvider)) {
+      await ref.read(onboardingPrefsProvider.notifier).setKeySkipped(true);
+      widget.onDone();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     ref.listen(accountProvider.select((s) => s.signedIn), (prev, signedIn) {
@@ -197,6 +219,7 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
           setState(() => _keyEntry = true);
         },
         onOther: _otherProvider,
+        onSubscription: _subscription,
         onSkip: _skip,
       );
     }
@@ -229,6 +252,7 @@ class _Choose extends StatelessWidget {
     required this.onSignIn,
     required this.onApiKey,
     required this.onOther,
+    required this.onSubscription,
     required this.onSkip,
   });
 
@@ -236,6 +260,7 @@ class _Choose extends StatelessWidget {
   final VoidCallback onSignIn;
   final VoidCallback onApiKey;
   final VoidCallback onOther;
+  final VoidCallback onSubscription;
   final VoidCallback onSkip;
 
   @override
@@ -245,16 +270,16 @@ class _Choose extends StatelessWidget {
     final scheme = theme.colorScheme;
     final colors = DshColors.of(context);
     final unsupported = state.phase == AccountPhase.unsupported;
+    // Four equal entries; none is the promoted default. New copy is
+    // hardcoded Chinese for now (待迁 arb).
     return OnboardingScaffold(
       children: [
         const Spacer(),
-        OnboardingHeader(
+        const OnboardingHeader(
           icon: AppIcons.account,
-          title: l10n.shellConnectDeepSeek,
-          message: l10n.shellConnectDeepSeekMessage,
+          title: '连接模型服务',
+          message: '选择一种方式接入模型，之后可在「模型渠道」里随时增减',
         ),
-        const SizedBox(height: 28),
-        const AccountFacts(),
         if (state.failure case final failure?) ...[const SizedBox(height: 16), SignInFailureCard(failure: failure)],
         const Spacer(flex: 2),
         const SizedBox(height: 24),
@@ -268,23 +293,19 @@ class _Choose extends StatelessWidget {
             ),
           )
         else ...[
-          FilledButton(onPressed: onSignIn, child: Text(l10n.shellSignInDeepSeek)),
+          OutlinedButton(onPressed: onSignIn, child: const Text('DeepSeek 账号登录')),
           const SizedBox(height: 10),
         ],
-        OutlinedButton(onPressed: onApiKey, child: Text(l10n.shellUseApiKey)),
+        OutlinedButton(onPressed: onApiKey, child: const Text('DeepSeek API Key')),
+        const SizedBox(height: 10),
+        OutlinedButton(onPressed: onSubscription, child: const Text('OpenAI / Claude 订阅登录')),
+        const SizedBox(height: 10),
+        OutlinedButton(onPressed: onOther, child: const Text('自定义渠道')),
         const SizedBox(height: 6),
-        // Two equal halves: the quieter ways on.
-        Row(
-          children: [
-            for (final (label, onTap) in [(l10n.shellOtherProviders, onOther), (l10n.shellSetUpLater, onSkip)])
-              Expanded(
-                child: TextButton(
-                  onPressed: onTap,
-                  style: TextButton.styleFrom(foregroundColor: scheme.onSurfaceVariant),
-                  child: Text(label),
-                ),
-              ),
-          ],
+        TextButton(
+          onPressed: onSkip,
+          style: TextButton.styleFrom(foregroundColor: scheme.onSurfaceVariant),
+          child: Text(l10n.shellSetUpLater),
         ),
       ],
     );

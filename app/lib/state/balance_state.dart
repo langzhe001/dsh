@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -110,27 +109,11 @@ typedef BalanceFetcher = Future<BalanceResult> Function(String apiKey);
 const deepSeekBalanceUrl = 'https://api.deepseek.com/user/balance';
 const deepSeekTopUpUrl = 'https://platform.deepseek.com/top_up';
 
-/// Real request with `dart:io`. The key only ever goes into the
-/// Authorization header; nothing here logs or rethrows (an exception string
-/// could end up in a log).
-Future<BalanceResult> fetchDeepSeekBalance(String apiKey) async {
-  final client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 8)
-    ..idleTimeout = const Duration(seconds: 2);
-  try {
-    final request = await client.getUrl(Uri.parse(deepSeekBalanceUrl));
-    request.headers
-      ..set(HttpHeaders.authorizationHeader, 'Bearer $apiKey')
-      ..set(HttpHeaders.acceptHeader, 'application/json');
-    final response = await request.close().timeout(const Duration(seconds: 12));
-    final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 12));
-    return balanceResultOf(response.statusCode, body);
-  } catch (_) {
-    return const BalanceUnavailable();
-  } finally {
-    client.close(force: true);
-  }
-}
+/// The key balance is no longer fetched directly from DeepSeek: the balance
+/// surfaces and the low-balance banner are retired, and DeepSeek is one
+/// channel among the others. Kept as a no-op with the same signature so the
+/// call chain and tests keep their shape for upstream diffs.
+Future<BalanceResult> fetchDeepSeekBalance(String apiKey) async => const BalanceUnavailable();
 
 /// Swappable for tests.
 final balanceFetcherProvider = Provider<BalanceFetcher>((ref) => fetchDeepSeekBalance);
@@ -208,9 +191,9 @@ const lowBalanceThresholds = [0.0, 1.0, 5.0, 10.0, 20.0, 50.0];
 
 /// Balance of the key saved in the app.
 ///
-/// [refresh] is called when the chat or settings opens, when the usage sheet
-/// opens and after each turn; it asks the API at most once a minute (a key
-/// change resets that). Offline and server errors are silent.
+/// The direct key-balance request and the low-balance banner are retired;
+/// [refresh] only re-reads the signed-in account's wallets, at most once a
+/// minute. The types stay so upstream diffs remain readable.
 class BalanceController extends Notifier<BalanceState> {
   static const _thresholdKey = 'low_balance_threshold';
   static const minInterval = Duration(minutes: 1);
@@ -235,17 +218,14 @@ class BalanceController extends Notifier<BalanceState> {
     }
     if (_threshold == null) unawaited(_loadThreshold());
     final threshold = _threshold ?? defaultLowBalanceThreshold;
-    if (key.isEmpty) {
-      // Signed in with a DeepSeek account instead of a key: use the account's wallets.
-      final account = ref.watch(accountWalletBalanceProvider);
-      final fromAccount = account == null ? null : balanceFromAccount(account);
-      if (fromAccount != null) {
-        return BalanceState(status: BalanceStatus.ok, balance: fromAccount, checkedAt: now(), threshold: threshold);
-      }
-      return BalanceState(status: BalanceStatus.noKey, threshold: threshold);
+    // No direct key-balance request any more (see fetchDeepSeekBalance):
+    // only the signed-in account's wallets, when there are any.
+    final account = ref.watch(accountWalletBalanceProvider);
+    final fromAccount = account == null ? null : balanceFromAccount(account);
+    if (fromAccount != null) {
+      return BalanceState(status: BalanceStatus.ok, balance: fromAccount, checkedAt: now(), threshold: threshold);
     }
-    Future.microtask(refresh);
-    return BalanceState(threshold: threshold, loading: true);
+    return BalanceState(status: BalanceStatus.noKey, threshold: threshold);
   }
 
   Future<void> _loadThreshold() async {
@@ -261,50 +241,16 @@ class BalanceController extends Notifier<BalanceState> {
     }
   }
 
-  /// Asks the API unless it was asked less than a minute ago.
+  /// Refreshes the signed-in account's wallets at most once a minute. The
+  /// API key's balance is never asked for directly any more.
   Future<void> refresh() {
     if (!ref.mounted) return Future.value();
-    final key = _key;
-    if (key.isEmpty) {
-      final last = _lastAttempt;
-      if (ref.read(accountProvider).signedIn && (last == null || now().difference(last) >= minInterval)) {
-        _lastAttempt = now();
-        ref.invalidate(accountBalanceProvider);
-      }
-      return Future.value();
-    }
-    if (_inflight case final pending?) return pending;
     final last = _lastAttempt;
-    if (last != null && now().difference(last) < minInterval) {
-      return Future.value();
+    if (ref.read(accountProvider).signedIn && (last == null || now().difference(last) >= minInterval)) {
+      _lastAttempt = now();
+      ref.invalidate(accountBalanceProvider);
     }
-    _lastAttempt = now();
-    final generation = _generation;
-    final fetch = ref.read(balanceFetcherProvider);
-    if (!state.loading) state = state.copyWith(loading: true);
-    return _inflight = () async {
-      try {
-        final result = await fetch(key);
-        if (!ref.mounted || generation != _generation) return;
-        state = switch (result) {
-          BalanceOk(:final balance) => state.copyWith(
-            status: BalanceStatus.ok,
-            balance: balance,
-            checkedAt: now(),
-            loading: false,
-          ),
-          BalanceInvalidKey() => state.copyWith(
-            status: BalanceStatus.invalidKey,
-            clearBalance: true,
-            checkedAt: now(),
-            loading: false,
-          ),
-          BalanceUnavailable() => state.copyWith(status: BalanceStatus.unavailable, loading: false),
-        };
-      } finally {
-        if (generation == _generation) _inflight = null;
-      }
-    }();
+    return Future.value();
   }
 
   Future<void> setThreshold(double value) async {

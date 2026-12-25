@@ -32,7 +32,6 @@ import '../remote/agents_page.dart' show AgentsPage;
 import '../speech/voice_call_page.dart';
 import '../../state/agents_state.dart' show subagentParentProvider;
 import '../../state/attachments.dart';
-import '../../state/balance_state.dart';
 import '../../state/chat_error_text.dart';
 import '../../state/chat_state.dart';
 import '../../state/commands_state.dart';
@@ -105,7 +104,6 @@ import '../theme/theme.dart';
 import '../wallpaper/wallpaper_backdrop.dart';
 import '../workspace/workspace_switcher.dart' show showWorkspaceSheet;
 import '../workspace/workspaces_page.dart';
-import 'balance_widgets.dart';
 import 'chat_chrome.dart';
 import 'chat_header.dart';
 import 'chat_list.dart';
@@ -489,9 +487,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         setState(() => _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]));
       }
     });
-    // Opening the chat counts as "open" for the balance (throttled to 1/min).
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) ref.read(balanceProvider.notifier).refresh();
       if (mounted) {
         if (ref.read(currentSessionProvider) case final sid?) {
           emitNativeSessionOpened(ref, sessionId: sid, backend: 'dsh');
@@ -2034,7 +2030,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
           // long enough to have looked away from, else barely; a stop was the person's own, felt
           // and heard at the stop key (composer.dart).
           if (ModalRoute.isCurrentOf(context) ?? true) feelTurnEnd(end, last?.duration);
-          ref.read(balanceProvider.notifier).refresh();
         }
       });
       // Something waits on the person in the conversation they are looking at (a call's too):
@@ -2864,16 +2859,12 @@ class _ChatComposerHost implements NativeAttachmentComposerHost, NativeBackendCo
   BuildContext? get context => _state.mounted ? _state.context : null;
 }
 
-/// 低余额横幅的位置:没有要说的时候是零高。
+/// 低余额横幅的位置:横幅已下线,恒为零高(保留位置与类名方便上游对照)。
 class _BalanceBannerSlot extends ConsumerWidget {
   const _BalanceBannerSlot();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final show = ref.watch(balanceProvider.select((b) => b.showBanner));
-    if (!show) return const SizedBox(width: double.infinity);
-    return const Padding(padding: EdgeInsets.only(bottom: 8), child: LowBalanceBanner());
-  }
+  Widget build(BuildContext context, WidgetRef ref) => const SizedBox(width: double.infinity);
 }
 
 /// Strips outer padding and keyboard viewInsets for [PluginOverlayLayer] inside

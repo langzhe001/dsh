@@ -12,10 +12,10 @@ import '../../l10n/l10n.dart';
 import '../../runtime/local_footprint.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
+import '../../state/account_state.dart';
 import '../../state/engine_control.dart';
 import '../../state/hosts_state.dart';
 import '../../state/onboarding_state.dart';
-import '../../state/settings_state.dart';
 import '../remote/remote_screen.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
@@ -66,7 +66,7 @@ class _LocalInstallPageState extends ConsumerState<LocalInstallPage> {
     final navigator = Navigator.of(context);
     unawaited(EngineControl.ensureStarted(container));
     if (widget.useWhenDone) container.read(activeHostProvider.notifier).select(HostRef.local);
-    if (container.read(settingsProvider).hasModelAccess || container.read(onboardingPrefsProvider).keySkipped) {
+    if (container.read(hasModelAccessProvider) || container.read(onboardingPrefsProvider).keySkipped) {
       navigator.pop();
       return;
     }
@@ -74,7 +74,7 @@ class _LocalInstallPageState extends ConsumerState<LocalInstallPage> {
       MaterialPageRoute(builder: (context) => ConnectPage(onDone: () => Navigator.of(context).pop())),
     );
     // Left without a key or a sign-in: don't bring the step back at launch.
-    if (!container.read(settingsProvider).hasModelAccess) {
+    if (!container.read(hasModelAccessProvider)) {
       await container.read(onboardingPrefsProvider.notifier).setKeySkipped(true);
     }
   }
