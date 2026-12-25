@@ -55,6 +55,8 @@ jobs:
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
 
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -108,12 +110,14 @@ jobs:
           EOF
           umask 022
 
-      - name: Prepare Flutter and Gradle wrapper
-        run: |
-          set -euo pipefail
-          (cd app && flutter pub get --enforce-lockfile)
-          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > app/android/local.properties
-          (cd app/android && gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type all)
+      - name: Flutter pub get
+        run: cd app && flutter pub get --enforce-lockfile
+
+      - name: Write local properties
+        run: printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > app/android/local.properties
+
+      - name: Generate Gradle wrapper
+        run: cd app/android && gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type all
 
       - name: Install pinned NDK
         run: |
