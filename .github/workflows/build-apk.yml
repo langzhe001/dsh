@@ -3,6 +3,8 @@
 name: Build APK
 
 on:
+  push:
+    tags: ['build-*']
   workflow_dispatch:
     inputs:
       version_name:
@@ -20,7 +22,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-apk-${{ inputs.release_tag }}
+  group: build-apk-${{ inputs.release_tag || 'baseline-2.3.3' }}
   cancel-in-progress: false
 
 env:
@@ -115,13 +117,13 @@ jobs:
 
       - name: Build signed arm64 APK
         env:
-          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_NAME: ${{ inputs.version_name || '2.3.3' }}
         run: tooling/build-apk.sh --no-companion --no-star --build-name "$VERSION_NAME"
 
       - name: Rename and checksum
         id: assets
         env:
-          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_NAME: ${{ inputs.version_name || '2.3.3' }}
         run: |
           set -euo pipefail
           out=app/build/app/outputs/flutter-apk
@@ -138,7 +140,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-apk-${{ inputs.version_name }}
+          name: dsh-apk-${{ inputs.version_name || '2.3.3' }}
           path: |
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS
@@ -147,8 +149,8 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-          VERSION_NAME: ${{ inputs.version_name }}
+          TAG: ${{ inputs.release_tag || 'baseline-2.3.3' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.3.3' }}
           OUT: ${{ steps.assets.outputs.out }}
           APK: ${{ steps.assets.outputs.apk }}
         run: |
