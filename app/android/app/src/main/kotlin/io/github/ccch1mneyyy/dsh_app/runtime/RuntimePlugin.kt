@@ -12,10 +12,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
-import io.github.ccch1mneyyy.dsh_app.phone.DiagnosticsTool
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import android.provider.Settings
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -48,14 +44,11 @@ class RuntimePlugin :
     private val protection get() = AndroidBackgroundProtection.get(appContext)
     private var managedSkillOwner: ManagedSkillOwner? = null
     @Volatile private var engineAttached = false
-    @Volatile private var diagnosticsAttached = false
-    private val diagnosticsRefresh: () -> Boolean = { refreshDiagnostics() }
 
     private fun bindController(ctrl: RuntimeController): RuntimeController {
         boundController?.let { return it }
         boundController = ctrl
         managedSkillOwner = ctrl.attachManagedSkillOwner()
-        ctrl.attachDiagnosticsRefresh(diagnosticsRefresh)
         return ctrl
     }
 
@@ -67,7 +60,6 @@ class RuntimePlugin :
         engineAttached = true
         methods = MethodChannel(binding.binaryMessenger, "dsh/runtime").also { it.setMethodCallHandler(this) }
         events = EventChannel(binding.binaryMessenger, "dsh/runtime/events").also { it.setStreamHandler(this) }
-        diagnosticsAttached = true
         RuntimeController.withReady(appContext) { ctrl ->
             main.post { if (engineAttached) bindController(ctrl) }
         }
@@ -75,12 +67,10 @@ class RuntimePlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         engineAttached = false
-        diagnosticsAttached = false
         listenGen++
         val ctrl = boundController
         boundController = null
         if (ctrl != null) {
-            ctrl.detachDiagnosticsRefresh(diagnosticsRefresh)
             managedSkillOwner?.let { ctrl.detachManagedSkillOwner(it) }
             sink?.let { ctrl.removeSink(it) }
         }
@@ -92,28 +82,6 @@ class RuntimePlugin :
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
         sink = null
-    }
-
-    /** Called only by a bridge worker; Flutter remains free to collect and publish on main. */
-    private fun refreshDiagnostics(): Boolean {
-        if (!diagnosticsAttached || Looper.myLooper() == Looper.getMainLooper()) return false
-        val done = CountDownLatch(1)
-        val success = AtomicBoolean(false)
-        Handler(Looper.getMainLooper()).post {
-            if (!diagnosticsAttached) done.countDown()
-            else try {
-                methods.invokeMethod("refreshDiagnostics", null, object : MethodChannel.Result {
-                    override fun success(result: Any?) {
-                        success.set(diagnosticsAttached && result == true)
-                        done.countDown()
-                    }
-                    override fun error(code: String, message: String?, details: Any?) { done.countDown() }
-                    override fun notImplemented() { done.countDown() }
-                })
-            } catch (_: RuntimeException) { done.countDown() }
-        }
-        if (!done.await(15, TimeUnit.SECONDS)) throw DiagnosticsTool.Failure("diagnostics_timeout")
-        return success.get()
     }
 
     // ActivityAware

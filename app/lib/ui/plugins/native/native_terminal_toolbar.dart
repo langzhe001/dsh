@@ -12,7 +12,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../l10n/l10n.dart';
 import '../../../plugins/native/native_model.dart';
 import '../../../plugins/native/native_state.dart';
-import '../../../root/root_terminal_backend.dart' show rootTerminalOwner;
 import '../../../state/agent_backend_state.dart';
 import '../../common/app_dialog.dart';
 import '../../common/pressable.dart';
@@ -74,7 +73,7 @@ class _NativeTerminalToolbarState extends ConsumerState<NativeTerminalToolbar> {
   bool _confirming = false;
 
   String? get _scopeSessionId =>
-      widget.sessionId == hostTerminalOwner || widget.sessionId == rootTerminalOwner ? null : widget.sessionId;
+      widget.sessionId == hostTerminalOwner ? null : widget.sessionId;
 
   Future<void> _confirmAndSend(String package, String rawCommand, Object owner) async {
     if (!mounted || _confirming || !widget.canType || !identical(widget.tabOwner, owner)) return;
@@ -143,7 +142,7 @@ class _NativeTerminalToolbarState extends ConsumerState<NativeTerminalToolbar> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.canType || widget.sessionId == rootTerminalOwner) return const SizedBox.shrink();
+    if (!widget.canType) return const SizedBox.shrink();
     final backend = ref.watch(activeAgentBackendProvider) ?? 'dsh';
     final items = ref.watch(nativeTerminalToolbarProvider(backend));
     if (items.isEmpty) return const SizedBox.shrink();

@@ -7,7 +7,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
-import '../../state/root_state.dart' show localRootUnlockedProvider;
 import '../../state/star_prompt.dart' show starPromptGateProvider, starPromptProvider;
 import '../../state/update_state.dart';
 import '../../update/release.dart' show releaseNotesFor;
@@ -19,7 +18,6 @@ import '../common/app_sheet.dart';
 import '../common/risk_notice.dart';
 import '../common/sheet_title_bar.dart';
 import '../settings/settings_widgets.dart' show SettingsSection;
-import '../phone/android_shell_page.dart';
 import '../shell/brand_mark.dart';
 import '../star/star_prompt_dialog.dart' show openStarProject;
 import '../theme/app_icons.dart';
@@ -117,12 +115,10 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
   int? get _port => int.tryParse(_adbPort.text);
   bool get _validPort => _adbPort.text.isEmpty || (_port != null && _port! >= 1 && _port! <= 65535);
 
-  /// The route on screen: a Root route left behind by a removed Root plugin
-  /// reads as the normal installer (the controller drops it too once idle).
+  /// The route on screen: the Root route never unlocks in this build (the
+  /// host-root channel is excluded), so it reads as the normal installer.
   UpdateInstallRoute _route(AppUpdateState update) =>
-      update.installRoute == UpdateInstallRoute.root && !ref.read(localRootUnlockedProvider)
-      ? UpdateInstallRoute.system
-      : update.installRoute;
+      update.installRoute == UpdateInstallRoute.root ? UpdateInstallRoute.system : update.installRoute;
 
   Future<void> _submitInstall({bool retry = false}) async {
     if (!mounted) return;
@@ -356,8 +352,6 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
     final l10n = context.l10n;
     final controller = ref.read(appUpdateProvider.notifier);
     final status = update.privilegedStatus;
-    // Root is offered only while a Root plugin is enabled on this phone.
-    final rootUnlocked = ref.watch(localRootUnlockedProvider);
     final route = _route(update);
     final small = Theme.of(context).textTheme.bodySmall;
     final uid = status.shizukuUid;
@@ -373,7 +367,6 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
             DropdownMenuItem(value: UpdateInstallRoute.system, child: Text(l10n.selfUpdateSystem)),
             DropdownMenuItem(value: UpdateInstallRoute.shizuku, child: Text(l10n.selfUpdateShizuku)),
             DropdownMenuItem(value: UpdateInstallRoute.adb, child: Text(l10n.selfUpdateAdb)),
-            if (rootUnlocked) DropdownMenuItem(value: UpdateInstallRoute.root, child: Text(l10n.selfUpdateRoot)),
           ],
           onChanged: update.loadingInstallStatus ? null : (value) {
             if (value == null) return;
@@ -382,7 +375,7 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
           },
         ),
         const SizedBox(height: 8),
-        Text(rootUnlocked ? l10n.selfUpdateSecurityNoteRoot : l10n.selfUpdateSecurityNote, style: small),
+        Text(l10n.selfUpdateSecurityNote, style: small),
         if (route != UpdateInstallRoute.system) ...[
           const SizedBox(height: 8),
           Text(route == UpdateInstallRoute.root ? l10n.selfUpdateRootHint : l10n.selfUpdateNativeConfirm, style: small),
@@ -415,14 +408,6 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
                 helperMaxLines: 4,
                 errorText: _validPort ? null : l10n.androidShellErrorInvalidArguments,
               ),
-            ),
-            TextButton(
-              key: const ValueKey('update-adb-pairing'),
-              onPressed: update.loadingInstallStatus ? null : () async {
-                await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => const AndroidShellPage()));
-                if (mounted) unawaited(controller.refreshInstallStatus());
-              },
-              child: Text(l10n.selfUpdatePairing),
             ),
           ],
           if (update.privilegedErrorCode case final code?)

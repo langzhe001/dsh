@@ -22,7 +22,6 @@ import 'android_features.dart' show operatingSystemProvider;
 import 'app_info.dart';
 import 'community_services_state.dart';
 import 'artifacts.dart';
-import 'root_state.dart' show localRootUnlockedProvider;
 
 /// In-app updates: daily check of our release copy and GitHub Releases (with
 /// mirror fallback), a delta patch or the whole APK with resume, SHA-256
@@ -374,13 +373,9 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   @override
   AppUpdateState build() {
     ref.onDispose(() => _cancel?.cancel());
-    // The Root plugin went away: back to the normal installer, unless an
-    // install is under way or still being verified (its result is kept).
-    ref.listen(localRootUnlockedProvider, (_, unlocked) {
-      if (!unlocked && !state.busy && state.installRoute == UpdateInstallRoute.root) {
-        state = state.copyWith(installRoute: UpdateInstallRoute.system, privilegedErrorCode: () => null);
-      }
-    });
+    // The host-root channel is excluded from this build, so the Root install
+    // route can never unlock; a route left at Root reads as the normal
+    // installer (see the guards below).
     _loading = _load();
     if (_noticeOnly) {
       return AppUpdateState(
@@ -462,7 +457,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   void selectInstallRoute(UpdateInstallRoute route) {
     if (_noticeOnly) return;
     if (state.busy || state.loadingInstallStatus) return;
-    if (route == UpdateInstallRoute.root && !ref.read(localRootUnlockedProvider)) return;
+    if (route == UpdateInstallRoute.root) return; // Root route never unlocks in this build.
     state = state.copyWith(installRoute: route, privilegedErrorCode: () => null);
     if (route != UpdateInstallRoute.system) unawaited(refreshInstallStatus());
   }
@@ -512,9 +507,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
         _reconcileRead++;
         state = state.copyWith(
           selfUpdate: pending,
-          installRoute: state.installRoute == UpdateInstallRoute.root && !ref.read(localRootUnlockedProvider)
-              ? UpdateInstallRoute.system
-              : null,
+          installRoute: state.installRoute == UpdateInstallRoute.root ? UpdateInstallRoute.system : null,
           task: _apk?.isFor(state) == true ? UpdateTaskPhase.ready : UpdateTaskPhase.idle,
           problem: () => null, privilegedErrorCode: () => null,
         );
@@ -571,11 +564,8 @@ class AppUpdateController extends Notifier<AppUpdateState> {
       );
     }
     if (!ref.mounted || read != _reconcileRead || run != _run) return;
-    final reconciledRoute = pending.backend == UpdateInstallRoute.root &&
-            !pending.unresolved &&
-            !ref.read(localRootUnlockedProvider)
-        ? UpdateInstallRoute.system
-        : pending.backend;
+    final reconciledRoute =
+        pending.backend == UpdateInstallRoute.root && !pending.unresolved ? UpdateInstallRoute.system : pending.backend;
     state = state.copyWith(
       selfUpdate: pending,
       installRoute: reconciledRoute,
@@ -1059,8 +1049,8 @@ class AppUpdateController extends Notifier<AppUpdateState> {
 
   Future<void> install({UpdateInstallRoute route = UpdateInstallRoute.system, int? port}) async {
     if (_noticeOnly) return;
-    // Not only hidden in the sheet: refused here while Root is locked.
-    if (route == UpdateInstallRoute.root && !ref.read(localRootUnlockedProvider)) {
+    // Not only hidden in the sheet: the Root route never unlocks in this build.
+    if (route == UpdateInstallRoute.root) {
       state = state.copyWith(privilegedErrorCode: () => 'rootPluginRequired');
       return;
     }

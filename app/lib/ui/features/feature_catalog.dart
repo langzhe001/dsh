@@ -15,7 +15,6 @@ import '../../plugins/native/native_model.dart' show NativeCanvas;
 import '../../plugins/native/native_state.dart';
 import '../../plugins/seams/seams.dart';
 import '../../state/agent_backend_state.dart' show activeAgentBackendProvider;
-import '../../state/android_features.dart';
 import '../../state/connection_state.dart' show activeConnectionProvider;
 import '../../state/hosts_state.dart' show activeHostProvider;
 import '../../state/plugins_state.dart';
@@ -26,8 +25,6 @@ import '../hive/hive_page.dart';
 import '../bots/bots_page.dart';
 import '../cordis/cordis_page.dart';
 import '../files/files_page.dart';
-import '../phone/phone_control_screen.dart';
-import '../phone/system_actions_page.dart';
 import '../plugins/native/native_taps.dart' show openNativeCanvas;
 import '../plugins/plugin_detail_sheet.dart';
 import '../plugins/plugins_screen.dart';
@@ -420,14 +417,6 @@ final featureSections = <FeatureSection>[
       native: (id) => PermissionPage(sessionId: id),
     ),
     FeatureItem.localized(
-      id: 'phone',
-      title: (l10n) => l10n.catalogPhoneControl,
-      summary: (l10n) => l10n.catalogPhoneControlSummary,
-      icon: AppIcons.phoneControl,
-      tile: FeatureKind.phone,
-      native: (_) => const PhoneControlScreen(),
-    ),
-    FeatureItem.localized(
       id: 'remote',
       title: (l10n) => l10n.commonRemoteHost,
       summary: (l10n) => l10n.catalogRemoteSummary,
@@ -435,33 +424,6 @@ final featureSections = <FeatureSection>[
       native: (_) => const RemoteScreen(),
     ),
   ], id: settingsFeatureSection),
-];
-
-/// [featureSections] with HarmonyOS's own page where 手机操控 isn't there
-/// (androidSystemFeaturesProvider).
-final _sectionsWithoutAndroid = <FeatureSection>[
-  for (final section in featureSections)
-    section.items.any((item) => item.id == 'phone')
-        ? FeatureSection.localized(
-            section.titleIn,
-            [
-              for (final item in section.items)
-                if (item.id != 'phone')
-                  item
-                else
-                  FeatureItem.localized(
-                    id: 'system-actions',
-                    title: (l10n) => l10n.catalogSystemActions,
-                    summary: (l10n) => l10n.catalogSystemActionsSummary,
-                    icon: AppIcons.phoneControl,
-                    tile: FeatureKind.phone,
-                    native: (_) => const SystemActionsPage(),
-                  ),
-            ],
-            note: section.note,
-            id: section.id,
-          )
-        : section,
 ];
 
 /// The section the host's plugin panels join.
@@ -501,7 +463,7 @@ List<FeatureSection> _withoutDsh(List<FeatureSection> sections) => [
 /// at the end of 插件, and without 社区 when 精简模式 put it away. Exactly
 /// [featureSections] without either (on Android).
 final featureSectionsProvider = Provider.autoDispose<List<FeatureSection>>((ref) {
-  final base = ref.watch(androidSystemFeaturesProvider) ? featureSections : _sectionsWithoutAndroid;
+  final base = featureSections;
   final sections = base;
   if (!ref.watch(dshFeaturesAvailableProvider)) return _withoutDsh(sections);
   final plan = ref.watch(seatPlanProvider(const SeatRequest(slot: Slots.main, placement: SeatPlacement.page)));

@@ -30,9 +30,6 @@ enum SpotCondition {
   /// Only with this phone's engine in use.
   localHost,
 
-  /// Only while 手机操控 is on.
-  phoneControlOn,
-
   /// Not in 网页模式 (the native chat takes the question).
   nativeUi,
 
@@ -50,7 +47,6 @@ enum SpotCondition {
 
   String label(L10n l10n) => switch (this) {
     localHost => l10n.searchNeedsLocal,
-    phoneControlOn => l10n.searchNeedsPhoneControl,
     nativeUi => l10n.searchNeedsNativeUi,
     engineField => l10n.searchNeedsEngineField,
     openChat => l10n.searchNeedsChat,
@@ -68,14 +64,6 @@ enum SettingsPageId {
   personalization,
   replyPrefs,
   agentPresets,
-  phone,
-  phoneAppRules,
-  phoneAlwaysAllow,
-  phoneAndroidShell,
-  phoneDnd,
-  phoneSkills,
-  phoneUnlocks,
-  systemActions,
   linuxEnvironment,
   webSearch,
   media,
@@ -87,7 +75,6 @@ enum SettingsPageId {
   voiceReading,
   performance,
   background,
-  systemAccess,
   privacy,
   sharedLinks,
   engine,
@@ -203,7 +190,7 @@ class SettingSpot {
     this.iosLacks = false,
   });
 
-  /// Stable, unique: `phone-confirm`, `page:phone`.
+  /// Stable, unique: `dark-mode`, `page:appearance`.
   final String id;
 
   /// The page it is on.
@@ -308,16 +295,9 @@ abstract final class SettingsIndex {
   /// Whether the `dshgo://open/<id>` link [id] leads to what only HarmonyOS has.
   static bool ohosOnlyLink(String id) => pageForLink(id)?.ohosOnly ?? false;
 
-  /// The link to follow on HarmonyOS for [id]: 系统操作 stands in for 手机操控
-  /// and its 解除限制, whose hard rules it hasn't got, and the permission page
-  /// for 确认方式, which follows it there. Anything else is itself.
-  static String ohosLink(String id) => _ohosLinks[id] ?? id;
-
-  static const _ohosLinks = {
-    'phone': 'system-actions',
-    'phone-unlocks': 'system-actions',
-    'phone-confirm': 'permission',
-  };
+  /// The link to follow on HarmonyOS for [id]: itself (no page has a
+  /// HarmonyOS stand-in any more).
+  static String ohosLink(String id) => id;
 
   /// Pages from the hub down to [id], both included.
   static List<SettingsPageId> chain(SettingsPageId id) {
@@ -330,8 +310,8 @@ abstract final class SettingsIndex {
     return out;
   }
 
-  /// The way there by name, as the guide writes it: 设置 › 手机操控 ›
-  /// 确认方式. A page's own trail ends with its title.
+  /// The way there by name, as the guide writes it. A page's own trail ends
+  /// with its title.
   static List<String> trail(SettingSpot spot, L10n l10n) => [
     for (final p in chain(spot.isEntry ? spot.opens! : spot.page)) page(p).title(l10n),
     if (!spot.isEntry) spot.title(l10n),
@@ -429,25 +409,6 @@ final _pages = <SettingsPageMeta>[
   ),
   // 能力
   SettingsPageMeta(
-    SettingsPageId.phone,
-    title: (l) => l.phoneControlTitle,
-    group: _abilities,
-    keywords: (l) => l.searchKwPhone,
-    freq: Freq.medium,
-    links: const ['phone'],
-    androidOnly: true,
-    iosToo: true,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.systemActions,
-    title: (l) => l.systemActionsTitle,
-    group: _abilities,
-    keywords: (l) => l.searchKwSystemActions,
-    freq: Freq.medium,
-    links: const ['system-actions'],
-    ohosOnly: true,
-  ),
-  SettingsPageMeta(
     SettingsPageId.linuxEnvironment,
     title: (l) => l.linuxTitle,
     group: _abilities,
@@ -455,46 +416,6 @@ final _pages = <SettingsPageMeta>[
     freq: Freq.low,
     links: const ['linux'],
     ohosOnly: true,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.phoneAppRules,
-    title: (l) => l.phoneAppRulesTitle,
-    parent: SettingsPageId.phone,
-    keywords: (l) => l.searchKwAppRules,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.phoneAlwaysAllow,
-    title: (l) => l.phoneAlwaysAllowTitle,
-    parent: SettingsPageId.phone,
-    keywords: (l) => l.phoneAlwaysAllowSwitchHint,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.phoneAndroidShell,
-    title: (l) => l.androidShellTitle,
-    parent: SettingsPageId.phone,
-    keywords: (l) => l.androidShellEntryHint,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.phoneDnd,
-    title: (l) => l.phoneDndTitle,
-    parent: SettingsPageId.phone,
-    keywords: (l) => l.searchKwDnd,
-    condition: SpotCondition.phoneControlOn,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.phoneSkills,
-    title: (l) => l.phoneSkillsTitle,
-    parent: SettingsPageId.phone,
-    keywords: (l) => l.searchKwPhoneSkills,
-    condition: SpotCondition.phoneControlOn,
-  ),
-  SettingsPageMeta(
-    SettingsPageId.phoneUnlocks,
-    title: (l) => l.phoneUnlockTitle,
-    parent: SettingsPageId.phone,
-    keywords: (l) => l.searchKwPhoneUnlock,
-    // The overlay's 「已解除限制」 tag opens it through this link.
-    links: const ['phone-unlocks'],
   ),
   SettingsPageMeta(
     SettingsPageId.webSearch,
@@ -575,15 +496,6 @@ final _pages = <SettingsPageMeta>[
     ohosKeywords: (l) => l.harmonyKwBackground,
     freq: Freq.medium,
     links: const ['background'],
-  ),
-  SettingsPageMeta(
-    SettingsPageId.systemAccess,
-    title: (l) => l.accessPageTitle,
-    group: _general,
-    keywords: (l) => l.searchKwSystemAccess,
-    ohosKeywords: (l) => l.harmonyKwSystemAccess,
-    freq: Freq.medium,
-    links: const ['system-permissions'],
   ),
   SettingsPageMeta(
     SettingsPageId.privacy,
@@ -763,13 +675,6 @@ abstract final class Spots {
     condition: SpotCondition.localHost,
     androidOnly: true,
   );
-  static final permissionPhoneConfirm = SettingSpot(
-    'permission-phone-confirm',
-    page: SettingsPageId.permission,
-    title: (l) => l.hubPermissionPhoneConfirm,
-    keywords: (l) => l.searchKwPhoneConfirmEntry,
-    androidOnly: true,
-  );
 
   // 个性化.
   static final visualReplies = SettingSpot(
@@ -780,58 +685,6 @@ abstract final class Spots {
     condition: SpotCondition.localHost,
   );
 
-  // 手机操控.
-  static final phoneA11yRestore = SettingSpot(
-    'phone-a11y-restore',
-    page: SettingsPageId.phone,
-    title: (l) => l.a11yRestoreTitle,
-    keywords: (l) => l.searchKwA11yRestore,
-    condition: SpotCondition.phoneControlOn,
-  );
-  static final phoneConfirm = SettingSpot(
-    'phone-confirm',
-    page: SettingsPageId.phone,
-    title: (l) => l.phoneConfirmTitle,
-    keywords: (l) => l.searchKwPhoneConfirm,
-    freq: Freq.medium,
-    link: 'phone-confirm',
-  );
-  static final phoneAutoCollapse = SettingSpot(
-    'phone-auto-collapse',
-    page: SettingsPageId.phone,
-    title: (l) => l.phoneAutoCollapse,
-    keywords: (l) => l.searchKwPhoneAutoCollapse,
-    condition: SpotCondition.phoneControlOn,
-  );
-  static final phoneEdgeGlow = SettingSpot(
-    'phone-edge-glow',
-    page: SettingsPageId.phone,
-    title: (l) => l.phoneEdgeGlow,
-    keywords: (l) => l.searchKwPhoneEdgeGlow,
-    condition: SpotCondition.phoneControlOn,
-  );
-  static final phoneSystemIsland = SettingSpot(
-    'phone-system-island',
-    page: SettingsPageId.phone,
-    title: (l) => l.phoneSystemIsland,
-    keywords: (l) => l.searchKwPhoneSystemIsland,
-    condition: SpotCondition.phoneControlOn,
-  );
-  static final phoneReturn = SettingSpot(
-    'phone-return',
-    page: SettingsPageId.phone,
-    title: (l) => l.phoneReturnAfterDone,
-    keywords: (l) => l.searchKwPhoneReturn,
-    condition: SpotCondition.phoneControlOn,
-    iosToo: true,
-  );
-  static final phoneBackgroundGuide = SettingSpot(
-    'phone-background-guide',
-    page: SettingsPageId.phone,
-    title: (l) => l.phoneBackgroundGuideTitle,
-    keywords: (l) => l.searchKwPhoneBackgroundGuide,
-    condition: SpotCondition.phoneControlOn,
-  );
 
   // 插件 (its 插件市场 tab; the page opens on its first tab).
   static final pluginsMarket = SettingSpot(
@@ -1305,15 +1158,7 @@ final _rows = <SettingSpot>[
   Spots.permissionCurrent,
   Spots.permissionDefault,
   Spots.phoneFiles,
-  Spots.permissionPhoneConfirm,
   Spots.visualReplies,
-  Spots.phoneA11yRestore,
-  Spots.phoneConfirm,
-  Spots.phoneAutoCollapse,
-  Spots.phoneEdgeGlow,
-  Spots.phoneSystemIsland,
-  Spots.phoneReturn,
-  Spots.phoneBackgroundGuide,
   Spots.pluginsMarket,
   Spots.webSearchKey,
   Spots.darkMode,

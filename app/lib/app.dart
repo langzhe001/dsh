@@ -7,7 +7,6 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'desktop/ui/mac_window_insets.dart';
-import 'state/phone_operator_state.dart' show phoneOperatorBridgeProvider;
 import 'l10n/l10n.dart';
 import 'performance/performance_state.dart';
 import 'performance/refresh_rate.dart';
@@ -19,7 +18,6 @@ import 'state/appearance_state.dart';
 import 'state/live_activity_state.dart' show liveActivityBridgeProvider, liveActivityProvider;
 import 'state/locale_state.dart';
 import 'state/notify_state.dart' show notifyChannelProvider;
-import 'state/root_state.dart' show localRootSyncProvider;
 import 'state/star_prompt.dart' show starPromptGateProvider, starPromptProvider;
 import 'state/talk_days_state.dart' show talkDaysProvider;
 import 'state/tile_style_state.dart';
@@ -248,8 +246,6 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
       ref.watch(liveActivityBridgeProvider);
     }
     if (Platform.isAndroid) {
-      ref.watch(phoneOperatorBridgeProvider);
-      ref.watch(localRootSyncProvider);
     }
     if (Platform.isAndroid || Platform.operatingSystem == 'ohos') {
       ref.listen(execHostBridgeStatusProvider, (_, _) {});

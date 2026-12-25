@@ -19,9 +19,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart' show Terminal;
 
 import '../l10n/l10n.dart';
-import '../root/root_terminal_backend.dart';
 import 'connection_state.dart';
-import 'root_state.dart';
 
 // ── Backend seam ─────────────────────────────────────────────────────────────
 
@@ -103,12 +101,8 @@ final hostTerminalsProvider = FutureProvider.autoDispose<bool>((ref) async {
   return client != null && await client.hostTerminalsAvailable();
 });
 
-/// Null while there is no connection to the active host. The phone's own Root
-/// terminals ([rootTerminalOwner]) need no Host, only an unlocked Root.
+/// Null while there is no connection to the active host.
 final terminalBackendProvider = Provider.autoDispose.family<TerminalBackend?, String>((ref, sessionId) {
-  if (sessionId == rootTerminalOwner) {
-    return NativeRootTerminalBackend(ref.watch(rootChannelProvider), supported: ref.watch(localRootUnlockedProvider));
-  }
   final client = ref.watch(activeConnectionProvider.select((c) => c.value?.client));
   return client == null ? null : ClientTerminalBackend(client, sessionId);
 });
@@ -247,8 +241,6 @@ abstract final class TerminalCopy {
   static String get limit => appL10n.stateTerminalLimit;
   static String get startFailed => appL10n.stateTerminalStartFailed;
   static String get disabledOnHost => appL10n.stateTerminalDisabledOnHost;
-  static String get rootDenied => appL10n.rootTerminalDenied;
-  static String get rootRevoked => appL10n.rootTerminalRevokedTitle;
 
   /// A Remote Host whose owner switched the terminal off in its local Remote
   /// settings (ds-harness-remote `TERMINAL_DISABLED`); only they can turn it on.
@@ -314,7 +306,7 @@ class TerminalWorkspace extends Notifier<TerminalWorkspaceState> {
 
   /// The Root terminals' shells are the phone's own (`/system/bin/sh`): a
   /// Host's remembered shell never applies to them, nor theirs to a Host.
-  String get _shellKey => sessionId == rootTerminalOwner ? 'terminal.root.shell' : 'terminal.shell';
+  String get _shellKey => 'terminal.shell';
 
   TerminalBackend? _backend;
   final Map<String, _Link> _links = {};
@@ -643,8 +635,6 @@ class TerminalWorkspace extends Notifier<TerminalWorkspaceState> {
       final message = switch (error.code) {
         'terminal/limit-reached' => TerminalCopy.limit,
         'TERMINAL_DISABLED' => TerminalCopy.disabledOnHost,
-        'root/denied' => TerminalCopy.rootDenied,
-        'root/rootPluginRequired' || 'root/safeMode' || 'root/runtimeMaintenance' => TerminalCopy.rootRevoked,
         _ => TerminalCopy.startFailed,
       };
       _update(id, (t) => t.copyWith(phase: TerminalPhase.failed, message: message));
