@@ -540,7 +540,15 @@ class EngineSettingsController extends AsyncNotifier<EngineSettings?> {
   /// Chat-log upload to DeepSeek (设置 › 隐私与分享): forced off the first
   /// time this build sees the namespace, then left to the person.
   static const _sessionLogNamespace = 'session-log-deepseek';
-  static const _sessionLogDefaultedOffKey = 'lz_session_log_defaulted_off';
+  static const _sessionLogDefaultedOffKeyPrefix = 'lz_session_log_defaulted_off_';
+
+  /// Per-engine marker key: each host gets its own one-time default-off,
+  /// so a second engine is not skipped because the first was handled.
+  String get _sessionLogDefaultedOffKey {
+    final conn = ref.read(activeConnectionProvider).value;
+    final id = conn?.hostId ?? (conn?.isLocal ?? true ? 'local' : '${conn!.kind.name}:${conn.name ?? conn.label}');
+    return '$_sessionLogDefaultedOffKeyPrefix$id';
+  }
   bool _sessionLogDefaulting = false;
 
   DshClient? _client;

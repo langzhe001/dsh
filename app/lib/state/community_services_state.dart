@@ -134,6 +134,7 @@ class CommunityServicesController extends Notifier<CommunityServices> {
         updateMirror: prefs.getBool(_keyFor(CommunityService.updateMirror)) ?? false,
         loaded: true,
       );
+      CommunityServicesGate.remember(state);
     } catch (_) {
       // No preferences backend: the defaults (all off), for this run.
       if (ref.mounted) state = state.copyWith(loaded: true);
@@ -146,6 +147,7 @@ class CommunityServicesController extends Notifier<CommunityServices> {
     await _loaded;
     if (!ref.mounted) return;
     state = next();
+    CommunityServicesGate.remember(state);
     try {
       await (await SharedPreferences.getInstance()).setBool(key, value);
     } catch (_) {
@@ -168,6 +170,12 @@ final communityServicesProvider = NotifierProvider<CommunityServicesController, 
 const communityGateMessage = '社区与作者服务未开启,请到设置「社区与作者服务」打开对应开关';
 
 abstract final class CommunityServicesGate {
+  /// Latest state the controller published; preferred over re-reading
+  /// preferences so a just-flipped switch is seen immediately.
+  static CommunityServices? _memory;
+
+  static void remember(CommunityServices state) => _memory = state;
+
   /// 作者域名(子域也算)。
   static bool isAuthorHost(String host) =>
       host == 'chimneys.ai' || host.endsWith('.chimneys.ai') || host == 'dshtui.com' || host.endsWith('.dshtui.com') || host == 'r2049.cn' || host.endsWith('.r2049.cn');
@@ -177,6 +185,8 @@ abstract final class CommunityServicesGate {
       isAuthorHost(url.host) && !await allows(service);
 
   static Future<bool> allows(CommunityService service) async {
+    final memory = _memory;
+    if (memory != null && memory.loaded) return memory.allows(service);
     try {
       final prefs = await SharedPreferences.getInstance();
       return (prefs.getBool(_masterKey) ?? false) && (prefs.getBool(_keyFor(service)) ?? false);

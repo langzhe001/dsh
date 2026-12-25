@@ -1,8 +1,7 @@
-// Usage statistics against a real HTTP server on loopback (no binding in
-// this file: real sockets). What arrives is one JSON POST per past day, with
-// no cookie (not even one the server set) and exactly the contract's fields;
-// a 2xx is the end of that day, a 500 is tried again later; a server that
-// never answers is given up on.
+// Usage statistics are truly off in this build: counting must never send
+// anything. A real HTTP server on loopback (no binding in this file: real
+// sockets) proves nothing arrives; the raw HTTP helper still gives up on a
+// server that never answers.
 
 import 'dart:async';
 import 'dart:convert';
@@ -79,7 +78,6 @@ void main() {
     final container = ProviderContainer(
       overrides: [
         usageClockProvider.overrideWithValue(() => now),
-        usageEndpointProvider.overrideWithValue(Uri.parse('http://127.0.0.1:${server.port}/api/usage/v1')),
         usageDeviceProvider.overrideWithValue(
           () async => const UsageDevice(app: '0.9.9', build: 10301000, sdk: 34, abi: 'arm64-v8a', maker: 'vivo'),
         ),
@@ -105,63 +103,22 @@ void main() {
     return container;
   }
 
-  test('one POST per past day, plain JSON, no cookie, nothing extra; a 500 is tried again', () async {
+  test('telemetry is truly off: counting sends nothing, ever', () async {
     final c = await start({UsageStatsController.noticedKey: true});
     final usage = c.read(usageStatsProvider.notifier);
+    expect(c.read(usageStatsProvider).enabled, isFalse);
+    expect(c.read(usageStatsProvider).collecting, isFalse);
     usage
-      ..count(UsageCount.turns)
       ..count(UsageCount.turns)
       ..count(UsageCount.phone)
       ..plugins(1);
-    now = DateTime(2026, 10, 29, 9);
-    usage.count(UsageCount.share);
-
-    // The 28th: the server fails once.
-    replies.add(500);
-    now = DateTime(2026, 10, 30, 9);
-    resume!();
-    await settle();
-    expect(received, hasLength(1));
-    expect(received.single.body['day'], '2026-10-28');
-
-    // Later that day: the 28th again, then the 29th.
-    now = now.add(const Duration(hours: 1));
-    resume!();
-    await settle();
-    expect([for (final r in received) r.body['day']], ['2026-10-28', '2026-10-28', '2026-10-29']);
-    resume!();
-    await settle();
-    expect(received, hasLength(3), reason: 'both days are done');
-
-    for (final r in received) {
-      expect(r.method, 'POST');
-      expect(r.path, '/api/usage/v1');
-      expect(r.headers.value(HttpHeaders.contentTypeHeader), 'application/json');
-      expect(r.headers.value(HttpHeaders.cookieHeader), isNull);
-      expect(r.headers.value(HttpHeaders.authorizationHeader), isNull);
-      expect(r.body.keys.toSet(), usagePayloadKeys);
-      expect((r.body['counts']! as Map).keys.toSet(), usageCountKeys);
+    for (var d = 29; d <= 31; d++) {
+      now = DateTime(2026, 10, d, 9);
+      usage.count(UsageCount.share);
+      resume?.call();
+      await settle();
     }
-    expect(received[1].body, {
-      'v': 1,
-      'iid': received[0].body['iid'],
-      'day': '2026-10-28',
-      'app': '0.9.9',
-      'build': 10301000,
-      'sdk': 34,
-      'abi': 'arm64-v8a',
-      'maker': 'vivo',
-      'lang': 'en',
-      'engine': 'proot',
-      'counts': {'turns': 2, 'voice': 0, 'phone': 1, 'share': 0, 'gen': 0, 'plugins': 1},
-    });
-    expect(received[2].body['counts'], {'turns': 0, 'voice': 0, 'phone': 0, 'share': 1, 'gen': 0, 'plugins': 1});
-    // One install id for all of it, 128 bits without padding.
-    expect({for (final r in received) r.body['iid']}, hasLength(1));
-    expect(received.first.body['iid'], matches(RegExp(r'^[A-Za-z0-9_-]{21}[AQgw]$')));
-    for (final r in received) {
-      expect(usageProblem(r.body, now), isNull, reason: 'the share host takes it');
-    }
+    expect(received, isEmpty, reason: 'no usage report leaves the device');
   });
 
   test('a server that never answers is given up on in time, quietly', () async {
@@ -195,7 +152,7 @@ void main() {
     for (var d = 29; d <= 31; d++) {
       now = DateTime(2026, 10, d, 9);
       usage.count(UsageCount.turns);
-      resume!();
+      resume?.call();
       await settle();
     }
     expect(received, isEmpty);
