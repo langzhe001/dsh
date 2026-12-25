@@ -16,7 +16,7 @@ WorkshopInstallSample _readInstall(_LocalSample harness, WorkshopEntry entry) =>
 
 Future<WorkshopInstalled> _sampleCommit(_LocalSample harness, StateInstallCall call) async {
   final saved = await harness.repository.commit(call);
-  if (saved.receipt.kind != 'pet') return saved;
+  if (saved.receipt.kind != 'theme') return saved;
   // Keep the existing seam's call recording, but use PetLibrary's real prefix
   // instead of StatePackages' arbitrary local label in page-facing samples.
   final local = WorkshopInstalled(localId: 'user-${saved.receipt.id}', receipt: saved.receipt);
@@ -132,7 +132,7 @@ Future<WorkshopInstallSample> installCancelledButCommitted() => _installFinished
 /// fresh catalog no longer contains that entry. _current rejects before any
 /// downloader/filesystem work, rather than a fake inventing the rejection.
 Future<WorkshopInstallSample> _installOldSelection({required bool companionDisabled}) async {
-  final entry = workshopSampleEntry(kind: companionDisabled ? 'companion' : 'pet');
+  final entry = workshopSampleEntry(kind: companionDisabled ? 'companion' : 'theme');
   final old = workshopSampleInstalled(kind: entry.metadata.kind);
   final client = StateClient()..network = _sampleCatalog(entries: [],
     companion: !companionDisabled, withdrawn: companionDisabled ? [] : [old]);

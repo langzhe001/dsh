@@ -1,8 +1,6 @@
-import 'package:dsh_app/companion/companion_appearance.dart';
 import 'package:dsh_app/ui/common/edge_fade.dart';
 import 'package:dsh_app/ui/common/scroll_edge_fade.dart';
 import 'package:dsh_app/ui/common/status_chip.dart';
-import 'package:dsh_app/ui/companion/companion_backdrop.dart';
 import 'package:dsh_app/ui/theme/backdrop_frame.dart';
 import 'package:dsh_app/ui/theme/theme.dart';
 import 'package:dsh_app/wallpaper/clip_texture.dart';
@@ -188,58 +186,4 @@ void main() {
     });
   });
 
-  group('CompanionRoomBackdrop custom photo blur', () {
-    testWidgets('applies photo ImageFiltered even when glass blur is disabled and highContrast is on', (tester) async {
-      final baseTheme = buildLightTheme();
-      final noGlassSurfaces = baseTheme.extension<DshSurfaces>()!.copyWith(blurEnabled: false);
-      final noGlassTheme = baseTheme.copyWith(
-        extensions: [
-          for (final ext in baseTheme.extensions.values) ext is DshSurfaces ? noGlassSurfaces : ext,
-        ],
-      );
-
-      Future<Widget> buildPhotoFrame(double blur, {int? frame = 0}) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: noGlassTheme,
-            home: MediaQuery(
-              data: const MediaQueryData(size: Size(360, 640), highContrast: true),
-              child: CompanionRoomBackdrop(
-                appearance: CompanionAppearance(
-                  backdrop: CompanionBackdropKind.image,
-                  imagePath: '/virtual/room-photo.png',
-                  imageBlur: blur,
-                ),
-              ),
-            ),
-          ),
-        );
-        final imageWidget = tester.widget<Image>(
-          find.descendant(of: find.byType(CompanionRoomBackdrop), matching: find.byType(Image)),
-        );
-        final ctx = tester.element(find.descendant(of: find.byType(CompanionRoomBackdrop), matching: find.byType(Image)));
-        return imageWidget.frameBuilder!(ctx, const SizedBox.shrink(), frame, false);
-      }
-
-      // First-frame guard: frame == null returns fallback without rendering scrim/blur over empty image.
-      final pending = await buildPhotoFrame(18, frame: null);
-      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: pending));
-      expect(find.byType(ImageFiltered), findsNothing);
-
-      // Blur == 0 -> no ImageFiltered.
-      final sharp = await buildPhotoFrame(0);
-      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: sharp));
-      expect(find.byType(ImageFiltered), findsNothing);
-
-      // Blur == 18 -> applies ImageFiltered even though glass blur is off and highContrast is on.
-      final blurred = await buildPhotoFrame(18);
-      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: blurred));
-      expect(
-        find.byType(ImageFiltered),
-        findsOneWidget,
-        reason: 'independent photo blur slider must keep working when glass blur is off or highContrast is on',
-      );
-      expect(tester.takeException(), isNull);
-    });
-  });
 }

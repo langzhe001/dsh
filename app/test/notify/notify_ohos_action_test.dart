@@ -1,7 +1,5 @@
 import 'dart:async';
 
-import 'package:dsh_app/pets/pet_mood.dart';
-import 'package:dsh_app/pets/pet_signals.dart';
 import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/bots_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
@@ -171,8 +169,6 @@ void main() {
     late FakeNotifyChannel channel;
     late ProviderContainer container;
     late StreamSubscription<HostEvent> hostEvents;
-    late StreamSubscription<PetEvent> petEvents;
-    late List<PetEvent> events;
     var filtered = false, disposed = false;
 
     setUp(() async {
@@ -210,13 +206,10 @@ void main() {
       );
       container.listen(chatAlertsProvider, (_, _) {});
       container.read(appForegroundProvider.notifier).set(false);
-      events = [];
-      petEvents = container.read(petEventBusProvider).events.listen(events.add);
       await settle();
     });
     tearDown(() async {
       if (!disposed) container.dispose();
-      await petEvents.cancel();
       await hostEvents.cancel();
       await channel.actionController.close();
       await channel.tapController.close();
@@ -250,7 +243,6 @@ void main() {
       expect(post.sessionId, 'root');
       expect(post.canApprove, isTrue);
       expect(post.requestToken, isPositive);
-      expect(petApprovalText(_request, source.approvalCalls['c1']), isNull);
       final generation = client.mux.generation!;
       expect(await answer(_action(post)), NotifyActionResult.handled);
       expect(calls(), [
@@ -271,11 +263,9 @@ void main() {
 
     test('HostReady refreshes only the system notification with a new token', () async {
       final post = await announce();
-      final petCount = events.length;
       await reconnect();
       expect(channel.shown, hasLength(2));
       expect(channel.shown.last.requestToken, isNot(post.requestToken));
-      expect(events, hasLength(petCount));
       expect(container.read(chatAlertsProvider), isNull);
       expect(await answer(_action(post)), NotifyActionResult.gone);
       expect(calls(), isEmpty);
@@ -285,7 +275,6 @@ void main() {
 
     test('reannouncement preserves DS Bot filter and never creates foreground banners or pet repeats', () async {
       await announce();
-      final petCount = events.length;
       filtered = true;
       source.emit(const HostReadyEvent('filtered', '/root'));
       await announce();
@@ -295,7 +284,6 @@ void main() {
       source.emit(const HostReadyEvent('foreground', '/root'));
       await announce();
       expect(channel.shown, hasLength(1));
-      expect(events, hasLength(petCount));
       expect(container.read(chatAlertsProvider), isNull);
     });
 

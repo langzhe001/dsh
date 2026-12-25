@@ -37,7 +37,7 @@ Future<WorkshopCatalogState> browseCachedLocalUnknown() async {
 List<WorkshopEntry> _textEntries() => [
   workshopSampleEntry(),
   workshopSampleEntry(id: 'bookshop-cat', text: WorkshopSampleText.longChinese),
-  workshopSampleEntry(kind: 'companion', id: 'cloud-traveller', text: WorkshopSampleText.emoji),
+  workshopSampleEntry(id: 'cloud-traveller', text: WorkshopSampleText.emoji),
   workshopSampleEntry(id: 'evening-fox', text: WorkshopSampleText.english),
 ];
 
@@ -56,7 +56,7 @@ Future<WorkshopCatalogState> _browseLoaded({List<WorkshopEntry>? entries,
 
 Future<WorkshopCatalogState> browseLoaded() => _browseLoaded();
 Future<WorkshopCatalogState> browseEmpty() => _browseLoaded(entries: []);
-Future<WorkshopCatalogState> browseFilteredByKind() => _browseLoaded(kind: WorkshopKindFilter.companion);
+Future<WorkshopCatalogState> browseFilteredByKind() => _browseLoaded(kind: WorkshopKindFilter.theme);
 Future<WorkshopCatalogState> browseFilteredByName() => _browseLoaded(query: ' EVENING ');
 Future<WorkshopCatalogState> browseFilteredByAuthor() => _browseLoaded(query: '阿澄');
 Future<WorkshopCatalogState> browseNoSearchResults() => _browseLoaded(query: '不存在的角色名');
@@ -64,8 +64,8 @@ Future<WorkshopCatalogState> browseNoSearchResults() => _browseLoaded(query: '�
 /// Fresh disabled projections omit companion entries, rather than showing an
 /// imaginary disabled companion entry that the current Worker never publishes.
 Future<WorkshopCatalogState> browseCompanionDisabled() => _browseLoaded(
-  entries: _textEntries().where((entry) => entry.metadata.kind == 'pet').toList(),
-  companion: false, kind: WorkshopKindFilter.companion);
+  entries: [workshopSampleEntry(kind: 'companion', id: 'cloud-traveller')],
+  companion: false, kind: WorkshopKindFilter.theme);
 
 Future<WorkshopCatalogState> browseRefreshErrorKeepsContent() async {
   final client = StateClient()..network = _sampleCatalog();
@@ -166,7 +166,7 @@ Future<WorkshopDetailSample> detailNotInstalled() => _detail();
 Future<WorkshopDetailSample> detailLatestInstalled() => _detail(installed: [workshopSampleInstalled()]);
 Future<WorkshopDetailSample> detailUpdateAvailable() => _detail(installed: [workshopSampleInstalled(version: '1.0.0')]);
 Future<WorkshopDetailSample> detailLocalIssueStillInstalled() => _detail(
-  installed: [workshopSampleInstalled(issue: 'workshop_pet_not_a_pack')]);
+  installed: [workshopSampleInstalled(issue: 'workshop_theme_not_a_pack')]);
 Future<WorkshopDetailSample> detailRequiresNewerApp() => _detail(entry: workshopSampleEntry(minApp: '9.0.0'));
 Future<WorkshopDetailSample> detailUnknownAppVersion() => _detail(appVersion: 'development');
 Future<WorkshopDetailSample> detailVersionRewritten() => _detail(

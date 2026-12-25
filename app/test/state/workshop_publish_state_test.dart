@@ -22,14 +22,14 @@ class _PreflightPublishClient extends PublishClient {
   _PreflightPublishClient(super.events) {
     transport = FakeWorkshopHttp((method, url, headers, body) {
       if (method == 'GET' && url.path == '/api/workshop/v1/capabilities') {
-        return workshopJsonResponse(workshopCaps(companion: companionEnabled));
+        return workshopJsonResponse(workshopCaps(uploads: companionEnabled));
       }
       if (method == 'POST' && url.path == '/api/workshop/v1/submissions') {
         if (postFailure != null) {
           throw postFailure!;
         }
         if (rejectAfterPost) {
-          return workshopJsonResponse({'error': 'workshop_companion_disabled'}, status: 409);
+          return workshopJsonResponse({'error': 'workshop_upload_disabled'}, status: 409);
         }
         final metadata = WorkshopMetadata.fromJson(jsonDecode(utf8.decode(body!)));
         return workshopJsonResponse({'submission': workshopSubmissionJson(
@@ -58,7 +58,7 @@ class _PreflightPublishClient extends PublishClient {
 Future<void> _prepareCompanion(PublishHarness h) async {
   await h.start();
   expect(h.controller.selectSource(const WorkshopPublishSource(
-    kind: 'companion', localId: 'companion', name: '小猫伙伴')), isTrue);
+    kind: 'theme', localId: 'companion', name: '小猫伙伴')), isTrue);
   expect(h.controller.setInput(publishInput()), isTrue);
   await h.controller.prepare();
   expect(h.state.phase, WorkshopPublishPhase.ready);
@@ -74,7 +74,7 @@ void main() {
       final input = h.state.input;
       await h.controller.submit();
       final pending = h.preferences.pending.values.single;
-      expect(h.state.error?.code, 'workshop_companion_disabled');
+      expect(h.state.error?.code, 'workshop_upload_disabled');
       expect(h.state.error?.mutationNotSent, isTrue);
       expect(h.state.error?.resultUnknown, isFalse);
       expect(client.posts, 0);
@@ -90,8 +90,8 @@ void main() {
       expect(h.state.pendingKnownUnsent, isFalse);
       expect(h.state.canDiscardUnsentSubmission, isFalse);
       expect(h.state.canEditMetadata, isTrue);
-      expect(h.state.source?.kind, 'companion');
-      expect(h.state.input.declaration('companion'), input.declaration('companion'));
+      expect(h.state.source?.kind, 'theme');
+      expect(h.state.input.declaration('theme'), input.declaration('theme'));
       expect(h.state.input.rightsConfirmed, isFalse);
       expect(h.state.preparedMetadata, isNull);
       expect(h.preferences.pending, isEmpty);
@@ -104,7 +104,7 @@ void main() {
       await h.controller.prepare();
       await h.controller.submit();
       expect(client.posts, 1);
-      expect(client.creates.last.metadata.kind, 'pet');
+      expect(client.creates.last.metadata.kind, 'theme');
       expect(client.creates.last.requestId, isNot(pending.requestId));
       expect(h.state.result?.status, WorkshopSubmissionStatus.pending);
       expect(h.state.hasPending, isFalse);
@@ -122,7 +122,7 @@ void main() {
       await h.controller.submit();
       final pending = h.preferences.pending.values.single;
       expect(client.posts, 1);
-      expect(h.state.error?.code, 'workshop_companion_disabled');
+      expect(h.state.error?.code, 'workshop_upload_disabled');
       expect(h.state.error?.mutationNotSent, isFalse);
       expect(h.state.error?.resultUnknown, isFalse);
       expect(h.state.pendingKnownUnsent, isFalse);
@@ -157,7 +157,7 @@ void main() {
       client.companionEnabled = false;
       client.postFailure = null;
       await h.controller.retrySubmission();
-      expect(h.state.error?.code, 'workshop_companion_disabled');
+      expect(h.state.error?.code, 'workshop_upload_disabled');
       expect(h.state.error?.mutationNotSent, isTrue);
       expect(h.state.pendingKnownUnsent, isFalse);
       expect(h.state.canDiscardUnsentSubmission, isFalse);

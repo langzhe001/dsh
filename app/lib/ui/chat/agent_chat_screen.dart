@@ -46,7 +46,6 @@ import '../common/smooth_size.dart';
 import '../common/status_dot.dart';
 import '../hive/second_look_sheet.dart';
 import '../pets/pet_perch.dart';
-import '../pets/pet_stage.dart';
 import '../plugins/native/composer_capsules.dart';
 import '../plugins/native/composer_strip.dart';
 import '../plugins/native/native_before_send_guard.dart';
@@ -1104,9 +1103,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
       body: NativeComposerScope(
         host: _nativeHost,
         ref: ref,
-        child: PetStage(
-          aside: typing,
-          child: ChatChrome(
+        child: ChatChrome(
             edges: _edges,
             veiled: !empty,
             aside: typing,
@@ -1388,7 +1385,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
               ),
             ],
           ),
-        ),
       ),
     );
 

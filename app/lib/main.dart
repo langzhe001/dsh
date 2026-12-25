@@ -15,7 +15,6 @@ import 'dev/frame_probe.dart';
 import 'diagnostics/app_error_log.dart';
 import 'feel/feel.dart';
 import 'launch/launch_state.dart';
-import 'links/page_links.dart' show registerPageLink, tavernPageLink;
 import 'runtime/local_paths.dart';
 import 'state/agent_backend_state.dart' show AgentBackendChoiceController;
 import 'state/hosts_state.dart' show HostRef;
@@ -24,7 +23,6 @@ import 'ui/common/third_party_licenses.dart';
 import 'ui/fx/metal/metal_shader.dart';
 import 'ui/fx/waves/distortion_wave.dart';
 import 'ui/settings/font_licenses.dart';
-import 'ui/tavern/tavern_home_page.dart';
 import 'ui/theme/theme.dart';
 
 Future<void> main([List<String> args = const []]) => runWithFrameProbe(() => _startApp(args));
@@ -49,8 +47,6 @@ Future<void> _startApp([List<String> args = const []]) async {
   unawaited(Feel.load(deferRest: true));
   registerThirdPartyLicenses();
   registerFontLicenses();
-  // dshgo://open/tavern: the page lives in ui/, which links/ does not import.
-  registerPageLink(tavernPageLink, () => const TavernHomePage());
   // Edge-to-edge with transparent system bars; pages refine the icon brightness
   // through AnnotatedRegion(dshSystemOverlay(...)).
   if (isDesktop) {

@@ -70,18 +70,6 @@ class CommunityServicesSection extends ConsumerWidget {
           subtitle: 'go.chimneys.ai · 上传分享内容',
         ),
         serviceTile(
-          service: CommunityService.forum,
-          icon: AppIcons.forum,
-          title: '论坛',
-          subtitle: 'forum.chimneys.ai · 账号与帖子',
-        ),
-        serviceTile(
-          service: CommunityService.social,
-          icon: AppIcons.whaleIsland,
-          title: '伙伴社交/鲸鱼岛',
-          subtitle: 'go.chimneys.ai · 社交与活动数据',
-        ),
-        serviceTile(
           service: CommunityService.remoteServer,
           icon: AppIcons.remoteHosts,
           title: '默认远程服务器',

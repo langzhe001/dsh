@@ -220,7 +220,6 @@ class DefaultWorkshopRunner implements ImportWorkshopRunner {
     'workshop_not_found' => appL10n.pluginsWorkshopNotFound,
     'workshop_version_withdrawn' || 'workshop_version_rewritten' => appL10n.workshopErrorWithdrawn,
     'workshop_min_app' || 'workshop_app_version_unknown' || 'workshop_app_too_old' => appL10n.workshopErrorMinApp,
-    'workshop_companion_disabled' => appL10n.workshopErrorCompanionOff,
     'workshop_no_space' => appL10n.workshopErrorNoSpace,
     'workshop_runtime_missing' => appL10n.workshopErrorRuntimeMissing,
     'workshop_readers_busy' => appL10n.workshopErrorReadersBusy,

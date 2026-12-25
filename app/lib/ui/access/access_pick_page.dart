@@ -11,7 +11,6 @@ import '../../l10n/l10n.dart';
 import '../../state/access_state.dart';
 import '../../state/android_features.dart';
 import '../../state/phone_state.dart';
-import '../../state/slim_mode_state.dart';
 import '../../state/system_actions_state.dart';
 import '../common/risk_notice.dart';
 import '../onboarding/onboarding_scaffold.dart';
@@ -117,8 +116,6 @@ class _AccessPickPageState extends ConsumerState<AccessPickPage> {
     final colors = DshColors.of(context);
     final metered = ref.watch(accessReadingsProvider.select((r) => r.value?.metered == true));
     final os = ref.watch(operatingSystemProvider);
-    // The pet put away by 精简模式 a step before: nothing to ask for it.
-    final pets = ref.watch(slimModeProvider.select((s) => s.shows(SlimFeature.pets)));
     return OnboardingScaffold(
       children: [
         const Spacer(),
@@ -129,8 +126,7 @@ class _AccessPickPageState extends ConsumerState<AccessPickPage> {
           margin: EdgeInsets.zero,
           children: [
             for (final feature in accessFeaturesFor(os))
-              if (pets || feature != AccessFeature.pet)
-                AccessFeatureRow(
+              AccessFeatureRow(
                   feature: feature,
                   selected: _picked.contains(feature),
                   onTap: () => unawaited(_toggle(feature)),

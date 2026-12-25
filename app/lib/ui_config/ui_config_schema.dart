@@ -25,7 +25,6 @@ abstract final class UiSchema {
     'density',
     'hide',
     'theme',
-    'pet',
     'shortcuts',
     'plugins',
   ];
@@ -79,7 +78,6 @@ abstract final class UiSchema {
 
   /// `AppAccent.presets` ids (lib/ui/theme/accent.dart).
   static const accentPresets = ['mist', 'daiqing', 'dusk', 'turquoise', 'amber', 'graphite'];
-  static const petPositions = ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
 
   // ── shortcuts ──────────────────────────────────────────────────────────
 
@@ -149,8 +147,6 @@ abstract final class UiSchema {
     'agent-team',
     'cot-translation',
     'voice-input',
-    'forum',
-    'community',
     'ds-bot',
     'share-profile',
     'search',

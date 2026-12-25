@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:dsh_app/companion/companion_pack.dart';
-import 'package:dsh_app/pets/pet_library.dart' show PetImportException, PetImportProblem;
 import 'package:dsh_app/state/market_stats.dart' show marketClientTelemetryHeader;
 import 'package:dsh_app/update/update_http.dart';
 import 'package:dsh_app/workshop/workshop_client.dart';
@@ -305,23 +303,6 @@ void main() {
     expect(packages.calls, isEmpty);
   });
 
-  test('the real disabled companion projection reports shutdown before missing entry', () async {
-    final companion = WorkshopEntry.fromJson(workshopEntryJson(metadata: workshopMeta(kind: 'companion', bytes: bytes)));
-    packages.items.add(WorkshopInstalled(localId: 'companion', receipt: WorkshopReceipt(kind: 'companion', id: 'cat',
-      version: '1.0.0', sha256: companion.metadata.sha256, origin: workshopTestOrigin)));
-    final catalogJson = workshopCatalogJson(entries: [], companion: false, withdrawn: [
-      {'kind': 'companion', 'id': 'cat', 'version': '1.0.0', 'reason': 'withdrawn', 'at': workshopTestDate},
-    ]);
-    http.route = (_, _, _, _) => workshopJsonResponse(catalogJson);
-    await expectLater(repository.install(companion), workshopError('workshop_companion_disabled'));
-    expect(http.requests.where((r) => r.url.path.endsWith('.zip')), isEmpty);
-    expect(packages.calls, isEmpty);
-    final state = (await repository.installedStates(WorkshopCatalog.fromJson(catalogJson))).single;
-    expect(state.unavailable, 'workshop_companion_disabled');
-    expect(state.installedWithdrawn, isTrue);
-    await repository.uninstall(state.installed);
-    expect(packages.calls, ['remove']);
-  });
 
   test('withdrawal during download prevents installation of the cached bytes', () async {
     var catalogs = 0;
@@ -329,7 +310,7 @@ void main() {
       if (!url.path.endsWith('.json')) return fileRoute(bytes)(url, headers);
       catalogs++;
       return workshopJsonResponse(workshopCatalogJson(entries: catalogs == 1 ? [entry.toJson()] : [], withdrawn: catalogs == 1 ? [] : [
-        {'kind': 'pet', 'id': 'cat', 'version': '1.0.0', 'reason': 'withdrawn', 'at': workshopTestDate},
+        {'kind': 'theme', 'id': 'cat', 'version': '1.0.0', 'reason': 'withdrawn', 'at': workshopTestDate},
       ]));
     };
     await expectLater(repository.install(entry), workshopError('workshop_version_withdrawn'));
@@ -365,10 +346,10 @@ void main() {
     try {
       await entered.future.timeout(const Duration(seconds: 10));
       catalog = workshopCatalogJson(entries: [], at: '2026-11-11T00:00:01.000Z', withdrawn: [
-        {'kind': 'pet', 'id': 'cat', 'version': '1.0.0', 'reason': 'author withdrew', 'at': '2026-11-11T00:00:01.000Z'},
+        {'kind': 'theme', 'id': 'cat', 'version': '1.0.0', 'reason': 'author withdrew', 'at': '2026-11-11T00:00:01.000Z'},
       ]);
       final accepted = await other.catalog(requireFresh: true);
-      expect(accepted.catalog.blocked('pet', 'cat', '1.0.0'), isTrue);
+      expect(accepted.catalog.blocked('theme', 'cat', '1.0.0'), isTrue);
       expect(packages.calls, isEmpty);
       // Both clients now receive C2. This isolates the space-query gap from
       // a stale-response/rollback failure in the subsequent fresh request.
@@ -392,7 +373,7 @@ void main() {
       if (!url.path.endsWith('.json')) return fileRoute(bytes)(url, headers);
       return workshopJsonResponse(++catalogs == 1 ? workshopCatalogJson(entries: [entry.toJson()]) :
         workshopCatalogJson(entries: [], at: '2026-11-11T00:00:01.000Z', withdrawn: [
-          {'kind': 'pet', 'id': 'cat', 'version': '1.0.0', 'reason': 'author withdrew', 'at': '2026-11-11T00:00:01.000Z'},
+          {'kind': 'theme', 'id': 'cat', 'version': '1.0.0', 'reason': 'author withdrew', 'at': '2026-11-11T00:00:01.000Z'},
         ]));
     };
     repository = WorkshopRepository(client: client, packages: packages, downloadDirectory: repository.downloadDirectory,
@@ -420,9 +401,9 @@ void main() {
     try {
       await entered.future.timeout(const Duration(seconds: 10));
       catalog = workshopCatalogJson(entries: [], at: '2026-11-11T00:00:01.000Z', withdrawn: [
-        {'kind': 'pet', 'id': 'cat', 'version': '1.0.0', 'reason': 'author withdrew', 'at': '2026-11-11T00:00:01.000Z'},
+        {'kind': 'theme', 'id': 'cat', 'version': '1.0.0', 'reason': 'author withdrew', 'at': '2026-11-11T00:00:01.000Z'},
       ]);
-      expect((await other.catalog(requireFresh: true)).catalog.blocked('pet', 'cat', '1.0.0'), isTrue);
+      expect((await other.catalog(requireFresh: true)).catalog.blocked('theme', 'cat', '1.0.0'), isTrue);
       expect(packages.calls, ['install']);
       release.complete();
       final installed = await pending.timeout(const Duration(seconds: 10));
@@ -446,7 +427,7 @@ void main() {
   });
 
   test('installed withdrawn status and a newer available update coexist', () async {
-    final old = WorkshopReceipt(kind: 'pet', id: 'cat', version: '1.0.0', sha256: entry.metadata.sha256, origin: workshopTestOrigin);
+    final old = WorkshopReceipt(kind: 'theme', id: 'cat', version: '1.0.0', sha256: entry.metadata.sha256, origin: workshopTestOrigin);
     packages.items.add(WorkshopInstalled(localId: 'user-cat', receipt: old));
     final next = workshopEntryJson(metadata: workshopMeta(version: '1.1.0', bytes: bytes), blocked: ['1.0.0']);
     final catalog = WorkshopCatalog.fromJson(workshopCatalogJson(entries: [next]));
@@ -458,7 +439,7 @@ void main() {
   });
 
   test('uninstall is offline and targets the observed installation receipt', () async {
-    final installed = WorkshopInstalled(localId: 'user-cat', receipt: WorkshopReceipt(kind: 'pet', id: 'cat', version: '1.0.0', sha256: entry.metadata.sha256, origin: workshopTestOrigin));
+    final installed = WorkshopInstalled(localId: 'user-cat', receipt: WorkshopReceipt(kind: 'theme', id: 'cat', version: '1.0.0', sha256: entry.metadata.sha256, origin: workshopTestOrigin));
     packages.items.add(installed);
     await repository.uninstall(installed);
     expect(packages.items, isEmpty);
@@ -467,11 +448,11 @@ void main() {
   });
 
   test('installed withdrawn resources remain listed after their public entry is gone', () async {
-    final item = WorkshopInstalled(localId: 'user-cat', receipt: WorkshopReceipt(kind: 'pet', id: 'cat',
+    final item = WorkshopInstalled(localId: 'user-cat', receipt: WorkshopReceipt(kind: 'theme', id: 'cat',
       version: '1.0.0', sha256: entry.metadata.sha256, origin: workshopTestOrigin));
     packages.items.add(item);
     final catalog = WorkshopCatalog.fromJson(workshopCatalogJson(entries: [], withdrawn: [
-      {'kind': 'pet', 'id': 'cat', 'version': '1.0.0', 'reason': 'withdrawn', 'at': workshopTestDate},
+      {'kind': 'theme', 'id': 'cat', 'version': '1.0.0', 'reason': 'withdrawn', 'at': workshopTestDate},
     ]));
     expect(await repository.states(catalog), isEmpty);
     final state = (await repository.installedStates(catalog)).single;
@@ -490,34 +471,6 @@ void main() {
     await expectLater(repository.install(entry), workshopError('workshop_no_space'));
   });
 
-  test('package validation membership follows the real local mapper and its detail priority', () {
-    for (final problem in PetImportProblem.values) {
-      final code = workshopLocalError(PetImportException(problem)).code;
-      expect(workshopPackageValidationCodes.contains(code), problem != PetImportProblem.storage,
-        reason: 'PetImportProblem.${problem.name}: $code');
-    }
-    for (final problem in CompanionPackProblem.values) {
-      final code = workshopLocalError(CompanionPackException(problem)).code;
-      expect(workshopPackageValidationCodes.contains(code),
-        problem != CompanionPackProblem.storage && problem != CompanionPackProblem.noRuntime,
-        reason: 'CompanionPackProblem.${problem.name}: $code');
-    }
-    for (final (error, expected, recognized) in const [
-      (CompanionPackException(CompanionPackProblem.storage, 'companion_bad_json'),
-        'workshop_companion_bad_json', true),
-      (CompanionPackException(CompanionPackProblem.noRuntime, 'companion_bad_json'),
-        'workshop_runtime_missing', false),
-      (CompanionPackException(CompanionPackProblem.notAPack, 'companion_readers_busy'),
-        'workshop_readers_busy', false),
-      (CompanionPackException(CompanionPackProblem.notAPack, 'companion_future'),
-        'workshop_companion_future', false),
-      (PetImportException(PetImportProblem.storage, null, 28), 'workshop_no_space', false),
-    ]) {
-      final code = workshopLocalError(error).code;
-      expect(code, expected);
-      expect(workshopPackageValidationCodes.contains(code), recognized);
-    }
-  });
 
   test('non-validation and unknown codes do not become package failures by prefix', () {
     for (final code in [
@@ -535,24 +488,6 @@ void main() {
     }
   });
 
-  test('companion prepare applies the same full PNG gate as the Worker', () async {
-    final store = CompanionPackStore(Directory('${temp.path}/companion'), expectedRuntime: workshopRuntimeDigest());
-    final publication = WorkshopPublication(workshopMeta(kind: 'companion'));
-    // Past the longest side a texture may have (#1328), and not a PNG at all.
-    for (final texture in [workshopPng(companionTextureSide + 1, 1), <int>[1, 2, 3]]) {
-      await store.install(workshopZip(temp, {...workshopRuntime(), ...workshopCharacter(), 'character/texture.png': texture}).path);
-      expect(await store.installed(), isTrue, reason: 'the general local import acceptance is unchanged');
-      final output = File('${temp.path}/bad-texture.zip');
-      await expectLater(repository.prepareCompanion(store, output, publication), workshopError('workshop_companion_bad_png'));
-      expect(workshopPackageValidationCodes.contains('workshop_companion_bad_png'), isTrue);
-      expect(output.existsSync(), isFalse);
-    }
-    await store.install(workshopZip(temp, {...workshopRuntime(), ...workshopCharacter()}).path);
-    final prepared = await repository.prepareCompanion(store, File('${temp.path}/valid-texture.zip'), publication);
-    expect(prepared.files, contains('character/texture.png'));
-    expect(prepared.metadata.sha256, isNotEmpty);
-    expect(http.requests, isEmpty);
-  });
 
   test('public archive downloads send X-Market-Client-Telemetry: 1 to prevent passive double-counting', () async {
     await repository.install(entry);

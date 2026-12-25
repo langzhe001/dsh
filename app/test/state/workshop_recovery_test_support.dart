@@ -131,7 +131,7 @@ Object? _canonical(Object? value) {
 }
 
 WorkshopPendingSubmission recoveryPending({String? scope, String? requestId, WorkshopMetadata? metadata}) {
-  final value = metadata ?? publishInput().publication('pet').withArchive('a' * 64, 4);
+  final value = metadata ?? publishInput().publication('theme').withArchive('a' * 64, 4);
   final fingerprint = sha256.convert(utf8.encode(jsonEncode(_canonical([
     scope ?? recoveryScope(), value.toJson(),
   ])))).toString();

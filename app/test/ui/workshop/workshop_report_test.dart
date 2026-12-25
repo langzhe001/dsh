@@ -136,7 +136,7 @@ void main() {
     await _send(tester, '抄了别人的图');
     expect(find.text(zh.workshopReportDone), findsOneWidget);
     await settle(tester);
-    expect(world.client.reports, [(kind: 'pet', id: 'cat', version: '1.0.0', reason: '抄了别人的图')]);
+    expect(world.client.reports, [(kind: 'theme', id: 'cat', version: '1.0.0', reason: '抄了别人的图')]);
     expect(find.byType(WorkshopReportSheet), findsNothing);
     expectNoCodes(tester);
   });

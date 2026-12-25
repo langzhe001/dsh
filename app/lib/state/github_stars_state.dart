@@ -14,7 +14,6 @@ import 'package:http/http.dart' as http;
 
 import 'public_count_cache.dart';
 import '../update/update_config.dart' show updateRepo;
-import '../whale_island/whale_island_client.dart' show whaleIslandOriginProvider;
 
 /// Null until a count has come.
 final githubStarsProvider = NotifierProvider<GithubStars, int?>(GithubStars.new);
@@ -32,10 +31,12 @@ class GithubStars extends Notifier<int?> {
     final asked = _asked;
     if (asked != null && !now.isBefore(asked) && now.difference(asked) < const Duration(minutes: 10)) return;
     _asked = now;
-    final endpoint = ref.read(whaleIslandOriginProvider).resolve('/api/github/stars');
-    final stars = await publicCount(endpoint, const Duration(hours: 6), () async =>
-        await _count(endpoint, 'stars') ??
-        await _count(Uri.https('api.github.com', '/repos/$updateRepo'), 'stargazers_count'));
+    final endpoint = Uri.https('api.github.com', '/repos/$updateRepo');
+    final stars = await publicCount(
+      endpoint,
+      const Duration(hours: 6),
+      () => _count(endpoint, 'stargazers_count'),
+    );
     if (stars != null && ref.mounted) state = stars;
   }
 

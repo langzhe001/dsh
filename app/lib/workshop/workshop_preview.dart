@@ -6,7 +6,6 @@ import 'dart:ui' as ui;
 import 'package:archive/archive.dart';
 
 import '../pets/pet_name_alias.dart';
-import '../pets/pet_pack.dart';
 import '../pets/pet_pack_validator.dart';
 import 'workshop_models.dart';
 
@@ -56,12 +55,6 @@ Future<Uint8List> workshopReadCover(Stream<List<int>> chunks, {int? length}) asy
 /// Explicit local input, with no path or credential in page state. The PNG
 /// snapshot is private; later changes to the caller's byte array cannot alter it.
 final class WorkshopPreviewInput {
-  const WorkshopPreviewInput.petIdle()
-      : source = 'pet-idle', _png = null, width = null, height = null;
-
-  WorkshopPreviewInput._companion(this._png, this.width, this.height)
-      : source = 'companion-preview';
-
   WorkshopPreviewInput._theme(this._png, this.width, this.height)
       : source = 'theme-preview';
 
@@ -86,11 +79,6 @@ final class WorkshopPreviewInput {
     return (snapshot, width, height);
   }
 
-  factory WorkshopPreviewInput.companionPng(Uint8List bytes) {
-    final (snapshot, width, height) = _validateCoverPng(bytes);
-    return WorkshopPreviewInput._companion(snapshot, width, height);
-  }
-
   factory WorkshopPreviewInput.themePng(Uint8List bytes) {
     final (snapshot, width, height) = _validateCoverPng(bytes);
     return WorkshopPreviewInput._theme(snapshot, width, height);
@@ -100,58 +88,6 @@ final class WorkshopPreviewInput {
   final int? width, height;
   final Uint8List? _png;
   int? get size => _png?.length;
-}
-
-/// Older Workers also require the primary idle cell to fit the public image
-/// envelope. New Workers fit it after the full pet gate, without changing ZIP.
-void workshopCheckPetPreview(Archive archive, {bool petIdleDownscale = false}) {
-  if (petIdleDownscale) return;
-  final member = archive.files.where((file) => file.isFile && file.name == 'pack.json').single;
-  if (member.size > petJsonCap) {
-    workshopInvalid('workshop_body_too_large');
-  }
-  final output = OutputMemoryStream();
-  member.writeContent(output);
-  final json = decodePetJson(output.getBytes());
-  if (json is! Map<String, Object?>) {
-    workshopInvalid('workshop_bad_metadata');
-  }
-  final pack = PetPack.parse(json);
-  final idle = pack.animations[pack.states['idle']!.first]!;
-  if (idle.frameWidth > workshopPreviewSide || idle.frameHeight > workshopPreviewSide ||
-      idle.frameWidth * idle.frameHeight > workshopPreviewPixels) {
-    workshopInvalid('workshop_preview_dimensions');
-  }
-}
-
-/// Works only on the freshly exported model snapshot. It never reads a live
-/// character directory or overwrites a model texture at the reserved path.
-Uint8List workshopCompanionPreviewZip((Uint8List, WorkshopPreviewInput) input) {
-  final (bytes, preview) = input;
-  if (preview.source != 'companion-preview') {
-    workshopInvalid('workshop_bad_metadata');
-  }
-  final png = preview._png!;
-  final archive = ZipDecoder().decodeBytes(bytes);
-  const name = 'character/preview.png';
-  final alias = petNameAlias(name);
-  var expanded = png.length;
-  for (final member in archive.files) {
-    final existing = petNameAlias(member.name);
-    if (existing == alias || existing.startsWith('$alias/')) {
-      workshopInvalid('workshop_preview_conflict');
-    }
-    expanded += member.size;
-  }
-  if (archive.files.length >= 1000 || expanded > workshopExpandedBytes) {
-    workshopInvalid('workshop_body_too_large');
-  }
-  archive.add(ArchiveFile.bytes(name, png));
-  final encoded = ZipEncoder().encode(archive);
-  if (encoded.length > workshopArchiveBytes) {
-    workshopInvalid('workshop_body_too_large');
-  }
-  return Uint8List.fromList(encoded);
 }
 
 Uint8List workshopThemePreviewZip((Uint8List, WorkshopPreviewInput) input) {

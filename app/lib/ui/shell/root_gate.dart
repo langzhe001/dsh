@@ -19,7 +19,6 @@ import '../../runtime/runtime_state.dart';
 import '../../share_code/guest_fs.dart';
 import '../../state/account_state.dart';
 import '../../state/android_features.dart';
-import '../../state/app_mode_state.dart';
 import '../../state/engine_control.dart';
 import '../../state/hosts_state.dart';
 import '../../state/notify_state.dart';
@@ -84,7 +83,6 @@ OnboardingStep? initialOnboardingStep({
       when !prefs.localDeclined && (installedCurrent || status.installedVersion == null)) {
     final connected = hasApiKey || hasCustomProvider || prefs.keySkipped;
     return switch (resume) {
-      SetupStep.slim => OnboardingStep.slim,
       SetupStep.appearance => OnboardingStep.appearance,
       SetupStep.access => OnboardingStep.access,
       SetupStep.connect when !connected => OnboardingStep.apiKey,
@@ -239,18 +237,10 @@ class _RootGateState extends ConsumerState<RootGate> {
   void _chooseLocal() {
     _observeSetup(UsageOperation.onboardingLocal);
     _beside = true;
-    unawaited(_prefs.setSetupStep(SetupStep.slim));
-    _startUnpack();
-    _goTo(OnboardingStep.slim);
-    unawaited(showUsagePrivacyNotice(context, platform: ref.read(operatingSystemProvider)));
-  }
-
-  /// Past 要精简一点吗: on with the setup beside the unpack, or home from a
-  /// remote host.
-  void _afterSlim() {
-    if (!_beside) return _goTo(null);
     unawaited(_prefs.setSetupStep(SetupStep.appearance));
+    _startUnpack();
     _goTo(OnboardingStep.appearance);
+    unawaited(showUsagePrivacyNotice(context, platform: ref.read(operatingSystemProvider)));
   }
 
   void _afterAppearance() {
@@ -295,8 +285,6 @@ class _RootGateState extends ConsumerState<RootGate> {
   /// without one returns to the choice.
   Future<void> _useRemote() async {
     if (_pickingRemote) return;
-    // Picked on first run's choice: 要精简一点吗 follows, as it does for 本机.
-    final fromChoice = _chooseRuntime && !_beside && _step == OnboardingStep.runtime;
     _pickingRemote = true;
     _observeSetup(UsageOperation.onboardingRemote);
     try {
@@ -313,22 +301,6 @@ class _RootGateState extends ConsumerState<RootGate> {
     await ref.read(onboardingPrefsProvider.notifier).setLocalDeclined(true);
     // What installing does on the other path: Android 13 asks about
     // notifications once the channels exist, before the first reply lands.
-    unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
-    _autoStartDone = true;
-    _goTo(fromChoice ? OnboardingStep.slim : null);
-  }
-
-  /// 「和角色聊天」: 酒馆 talks to the model itself, so it needs neither the
-  /// runtime nor a key before the first message (it asks then). The app runs
-  /// without the runtime, as on a remote host, until 工作 installs it; every
-  /// launch opens in 酒馆 until the person picks another mode.
-  void _chooseTavern() {
-    _observeSetup(UsageOperation.onboardingTavern);
-    if (_beside) _leaveBeside();
-    unawaited(ref.read(appModeProvider.notifier).setStartup(AppMode.tavern));
-    unawaited(_prefs.setLocalDeclined(true));
-    // Parity with local & remote paths: create channels early so Android 13+
-    // asks about notifications before the first reply arrives.
     unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
     _autoStartDone = true;
     _goTo(null);
@@ -363,7 +335,6 @@ class _RootGateState extends ConsumerState<RootGate> {
   void _resumeBeside(SetupStep? saved, RuntimeStatus status) {
     if (saved == null) return;
     _beside = switch (_step) {
-      OnboardingStep.slim ||
       OnboardingStep.appearance ||
       OnboardingStep.access ||
       OnboardingStep.apiKey ||
@@ -486,8 +457,6 @@ class _RootGateState extends ConsumerState<RootGate> {
           chooseRuntime: _chooseRuntime,
           beside: _beside,
           onLocal: _chooseRuntime ? _chooseLocal : null,
-          onTavern: _chooseRuntime ? _chooseTavern : null,
-          onSlimDone: _afterSlim,
           onAppearanceDone: _afterAppearance,
           onAccessDone: _afterAccess,
           onFinished: _afterFinishing,

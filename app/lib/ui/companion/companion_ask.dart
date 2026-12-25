@@ -17,7 +17,6 @@ import '../chat/widgets/approval_card.dart';
 import '../chat/widgets/question_card.dart';
 import '../theme/motion.dart';
 import '../theme/surfaces.dart';
-import 'companion_backdrop.dart' show companionCardGlass;
 
 /// The room captures the original pending approval, never its successor card.
 typedef CompanionApprovalTarget = ({String eventId, String? callId, bool Function() isCurrent});
@@ -204,7 +203,7 @@ class CompanionDeepCards extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final surfaces = DshSurfaces.of(context);
-    final deep = companionCardGlass(context);
+    final deep = surfaces.glass(GlassTier.sheet);
     return Theme(
       data: theme.copyWith(
         extensions: [

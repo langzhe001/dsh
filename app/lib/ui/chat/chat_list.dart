@@ -15,7 +15,6 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
-import '../../pets/pet_signals.dart' show petHeadroomProvider;
 import '../../plugins/native/native_state.dart' show nativeMessageFencesProvider;
 import '../../plugins/native/native_surface.dart' show nativeTurnNoteProvider;
 import '../../state/agents_state.dart' show hostSessionsProvider, selectConversation;
@@ -26,8 +25,6 @@ import '../../state/chat_reveal.dart';
 import '../../state/chat_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/fork_prompt_receipt.dart' show firstOwnForkPrompt;
-import '../../companion/companion_reply.dart' show companionHasMarks, companionWithoutMarks;
-import '../../companion/companion_state.dart' show companionSessionFilterProvider;
 import '../../state/hosts_state.dart' show HostKind, HostRef, activeHostProvider;
 import '../../state/models_state.dart' show accountRouteFor, deepSeekAccountRoute, modelCatalogProvider;
 import '../../state/regenerate.dart';
@@ -945,13 +942,11 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
       _forgetBuiltRows();
     }
     if (versionFlags?.needsPrompt == true && s.controlReady && !s.loading) _restoreVersionBinding(host);
-    // Her conversation reads as talk: marks out, what she used folded away.
-    _hers = ref.watch(companionSessionFilterProvider)(host, widget.sessionId);
     _deriveRows(
       s,
-      foldTurns: _hers || ref.watch(settingsProvider.select((s) => s.foldCompletedTurns)),
+      foldTurns: ref.watch(settingsProvider.select((s) => s.foldCompletedTurns)),
       artifacts: ref.watch(sessionArtifactsProvider(widget.sessionId)),
-      compactTools: _hers,
+      compactTools: false,
     );
     if (_openingVersion case final reveal?) {
       ref.listen(activeHostProvider, (_, next) {
@@ -994,10 +989,6 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
     }
 
     // Images in replies read this conversation's workspace.
-    final headroom = ref.watch(petHeadroomProvider);
-    ref.listen(petHeadroomProvider, (_, _) {
-      if (_pinned) _follow();
-    });
     // Back in the app to read a result (a finished phone task): the newest line.
     // A turn picked in this conversation's trajectory: found (loading older
     // pages if it must) on the next build, then landed on.
@@ -1019,7 +1010,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
           }
           // The chat page's pet stands over the composer: the last line
           // stops clear of it (0 without a pet).
-          final bottomPad = widget.bottomInset + AppSpace.sm + headroom;
+          final bottomPad = widget.bottomInset + AppSpace.sm;
           final anchor = viewport <= 0 ? 1.0 : ((viewport - bottomPad) / viewport).clamp(0.0, 1.0);
           final anchorPixels = viewport * anchor;
           if (_lastViewport != null && !_pinned && _scroll.hasClients) {
@@ -1287,14 +1278,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
   // ---------------------------------------------------------------------------
   // 显式分叉打开新对话；重答和编辑保留为同一对话的版本。
 
-  /// This is the companion's conversation (伙伴小屋).
-  bool _hers = false;
-
   Widget _reply(AssistantChatItem item, bool showActions, TurnTrace? footnote) {
-    // Her expression and action marks move her in the room; here they are not words.
-    if (_hers && companionHasMarks(item.text, streaming: item.streaming)) {
-      item = replyWithText(item, companionWithoutMarks(item.text, streaming: item.streaming));
-    }
     // A picture a media card shows is not drawn again in the reply.
     if (item.text.contains('![')) {
       if (withoutShownImages(item.text, ref.read(sessionMediaPathsProvider(widget.sessionId))) case final text?) {
@@ -1317,7 +1301,7 @@ class _ChatListState extends ConsumerState<ChatList> with TickerProviderStateMix
       onRegenerate: prompt == null ? null : () => _regenerate(item, prompt),
       regenerating: _regeneratingId == item.id,
       onQuote: widget.onQuote == null ? null : _quote,
-      onSecondLook: prompt == null || _hers || ref.read(secondLookProvider('dsh')).isEmpty
+      onSecondLook: prompt == null || ref.read(secondLookProvider('dsh')).isEmpty
           ? null
           : () => _secondLook(chat),
       footnote: footnote == null ? null : _footnote(footnote),

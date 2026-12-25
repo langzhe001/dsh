@@ -36,21 +36,6 @@ final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsControll
   SpeechVoiceSettingsController.new,
 );
 
-/// Her voice as it is used: her own settings, or 朗读's when she follows them
-/// (still only when she is switched on, and never cloned). On HarmonyOS the
-/// room's speaker plays only the phone's own voice: an external one would be
-/// fetched (and paid for) and then have no player.
-final companionEffectiveVoiceProvider = Provider<CompanionVoiceSettings?>((ref) {
-  final own = ref.watch(companionVoiceSettingsProvider);
-  if (own != null && ref.watch(operatingSystemProvider) == 'ohos') {
-    return own.copyWith(source: CompanionVoiceSource.system, follow: false, cloneOn: false);
-  }
-  if (own == null || !own.follow) return own;
-  final shared = ref.watch(speechVoiceSettingsProvider);
-  if (shared == null) return null;
-  return shared.copyWith(on: own.on, follow: true, cloneOn: false);
-});
-
 // ── Cloud recognizer ───────────────────────────────────────────────────────
 
 /// An OpenAI-compatible `/audio/transcriptions` service (OpenAI's Whisper,
@@ -128,7 +113,7 @@ final cloudAsrProvider = NotifierProvider<CloudAsrController, CloudAsrSettings>(
 
 /// What a call shows behind its light: deep water, the person's own picture,
 /// or her (伙伴小屋's character, speaking with the call's voice).
-enum CallBackdrop { sea, image, companion }
+enum CallBackdrop { sea, image }
 
 /// The light in the middle of a call: the glass orb (the default), or
 /// Libraries.dev's voice ring (a glassy ribbon in the theme's colours) or its single grey line.

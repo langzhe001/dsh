@@ -2,7 +2,6 @@
 // the end of a row, and the quiet line that says something went wrong without
 // taking the page over.
 
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -13,7 +12,6 @@ import '../../state/market_stats.dart';
 import '../../state/workshop_catalog_state.dart';
 import '../../state/workshop_dependencies.dart';
 import '../../state/workshop_install_state.dart';
-import '../../whale_island/whale_island_dna.dart' show formatWhaleIslandSerial;
 import '../../workshop/workshop_models.dart';
 import '../../workshop/workshop_repository.dart';
 import '../plugins/engagement_widgets.dart';
@@ -86,7 +84,7 @@ class WorkshopPreviewImage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final bytes = ref.watch(_previewBytes(preview)).value;
     if (bytes == null) return fallback;
-    final pixel = kind == 'pet';
+    final pixel = false;
     return Image.memory(
       bytes,
       fit: fit,
@@ -127,7 +125,7 @@ class WorkshopEntryAvatar extends ConsumerWidget {
             preview: preview,
             kind: entry.metadata.kind,
             fallback: letter,
-            fit: entry.metadata.kind == 'pet' ? BoxFit.contain : BoxFit.cover,
+            fit: BoxFit.cover,
             cacheExtent: (size * MediaQuery.devicePixelRatioOf(context)).ceil(),
           ),
         ),
@@ -305,69 +303,6 @@ class WorkshopNote extends StatelessWidget {
   }
 }
 
-/// Restrained monochrome Whale Island owner mark shown next to a creator's name
-/// when they have claimed a numbered Whale Island (`✦ NO. 00042`).
-class WorkshopWhaleIslandMark extends StatelessWidget {
-  const WorkshopWhaleIslandMark(this.serialNo, {super.key});
-
-  final int serialNo;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = DshColors.of(context);
-    final ink = colors.textTertiary;
-    final serial = formatWhaleIslandSerial(serialNo);
-    return Semantics(
-      label: '✦ $serial',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          border: Border.all(color: ink.withValues(alpha: 0.45), width: 0.75),
-          borderRadius: BorderRadius.circular(5),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(5, 2, 6, 2),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              CustomPaint(size: const Size.square(8.5), painter: _WhaleStarPainter(ink)),
-              const SizedBox(width: 4),
-              Text(
-                serial,
-                maxLines: 1,
-                softWrap: false,
-                style: AppType.mono(size: 10.5, color: ink, height: 1.05),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _WhaleStarPainter extends CustomPainter {
-  const _WhaleStarPainter(this.color);
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final r = size.width / 2;
-    final c = Offset(r, size.height / 2);
-    const waist = 0.22;
-    final star = Path()..moveTo(c.dx, c.dy - r);
-    for (var i = 1; i < 8; i++) {
-      final angle = -math.pi / 2 + i * math.pi / 4;
-      final d = i.isOdd ? r * waist : r;
-      star.lineTo(c.dx + d * math.cos(angle), c.dy + d * math.sin(angle));
-    }
-    canvas.drawPath(star..close(), Paint()..color = color);
-  }
-
-  @override
-  bool shouldRepaint(_WhaleStarPainter old) => old.color != color;
-}
-
 /// Visual card for the 2-column Workshop browse grid.
 /// Keeps container nesting restrained (<= 3 layers): large upper preview,
 /// top-right status/category pill, title, author/category, and quiet bottom
@@ -408,16 +343,6 @@ class WorkshopGridCard extends ConsumerWidget {
     Widget previewChild;
     if (preview == null) {
       previewChild = fallback;
-    } else if (meta.kind == 'pet') {
-      previewChild = Padding(
-        padding: const EdgeInsets.all(14),
-        child: WorkshopPreviewImage(
-          preview: preview,
-          kind: meta.kind,
-          fit: BoxFit.contain,
-          fallback: fallback,
-        ),
-      );
     } else {
       previewChild = WorkshopPreviewImage(
         preview: preview,

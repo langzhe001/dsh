@@ -5,7 +5,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dsh_app/pets/pet_signals.dart';
 import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
@@ -214,15 +213,13 @@ class _Client extends DshClient {
 }
 
 class _Harness {
-  _Harness({bool pets = false}) {
+  _Harness() {
     container = ProviderContainer(
       overrides: [
         activeConnectionProvider.overrideWith((ref) => ref.watch(_selection)),
-        if (pets) localConnectionProvider.overrideWith(_Local.new),
       ],
     );
     container.listen(chatProvider('S'), (_, _) {});
-    if (pets) container.listen(petRunsProvider, (_, _) {});
   }
   late final ProviderContainer container;
   final clients = <_Client>[];
@@ -282,23 +279,6 @@ Map<String, Object?> summary(String id, bool running, {String? parent}) => {
   if (parent != null) ...{'origin': 'subagent', 'parentSessionId': parent},
 };
 RpcOk sessions(List<Map<String, Object?>> items) => RpcOk({'items': items});
-Future<(_Harness, _Client)> _petHarness() async {
-  final h = _Harness(pets: true), a = _Client('pet-A');
-  h.clients.add(a);
-  await h.use(a);
-  await until(() => a.hosts.hasListener);
-  a.hosts.add(const HostReadyEvent('ready-1', '/test'));
-  await until(() => a.wire.at('session/list').length == 1);
-  return (h, a);
-}
-
-void _petTrace(String scenario, _Harness h, _Client a) => debugPrint(
-  'P12_REVIEW ${jsonEncode({
-    'scenario': scenario,
-    'listCalls': a.wire.at('session/list').length,
-    'runs': h.container.read(petRunsProvider).map((r) => {'id': r.sessionId, 'root': r.root, 'subagent': r.subagent}).toList(),
-  })}',
-);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -551,83 +531,9 @@ void main() {
     }, _RealHttp());
   });
 
-  test('P1 PetRuns: already-false status during list must defeat old true', () async {
-    final (h, a) = await _petHarness();
-    addTearDown(h.close);
-    a.hosts.add(const SessionStatusEvent('S', false));
-    a.hosts.add(const SessionStatusEvent('S', false));
-    await settle();
-    a.wire.answer('session/list', 0, sessions([summary('S', true)]));
-    await settle();
-    _petTrace('P1-idempotent-false', h, a);
-    expect(h.container.read(petRunsProvider), isEmpty);
-    expect(a.wire.at('session/list'), hasLength(1));
-  });
 
-  test('P2 PetRuns: removal during list must leave a tombstone', () async {
-    final (h, a) = await _petHarness();
-    addTearDown(h.close);
-    a.hosts.add(const SessionRemovedEvent('S'));
-    await settle();
-    a.wire.answer('session/list', 0, sessions([summary('S', true)]));
-    await settle();
-    _petTrace('P2-removed', h, a);
-    expect(h.container.read(petRunsProvider), isEmpty);
-  });
 
-  test('P3 PetRuns: newer added lineage survives the older list', () async {
-    final (h, a) = await _petHarness();
-    addTearDown(h.close);
-    a.hosts.add(SessionAddedEvent(SessionSummary.fromJson(summary('child', true, parent: 'new-parent'))));
-    await settle();
-    a.wire.answer('session/list', 0, sessions([summary('child', true, parent: 'old-parent')]));
-    await settle();
-    _petTrace('P3-new-info', h, a);
-    final run = h.container.read(petRunsProvider).single;
-    expect(run.root, 'new-parent');
-    expect(run.subagent, isTrue);
-  });
 
-  test('P4 PetRuns: remove then add false cannot resurrect the previous incarnation', () async {
-    final (h, a) = await _petHarness();
-    addTearDown(h.close);
-    a.hosts.add(const SessionRemovedEvent('S'));
-    a.hosts.add(SessionAddedEvent(SessionSummary.fromJson(summary('S', false))));
-    a.hosts.add(const SessionStatusEvent('S', false));
-    await settle();
-    a.wire.answer('session/list', 0, sessions([summary('S', true)]));
-    await settle();
-    _petTrace('P4-remove-add', h, a);
-    expect(h.container.read(petRunsProvider), isEmpty);
-  });
 
-  test('P5 PetRuns: ready burst discards old result and requests exactly one fresh list', () async {
-    final (h, a) = await _petHarness();
-    addTearDown(h.close);
-    a.hosts.add(const HostReadyEvent('ready-2', '/test'));
-    a.hosts.add(const HostReadyEvent('ready-3', '/test'));
-    await settle();
-    a.wire.answer('session/list', 0, sessions([summary('old', true)]));
-    await until(() => a.wire.at('session/list').length == 2);
-    expect(h.container.read(petRunsProvider), isEmpty);
-    a.wire.answer('session/list', 1, sessions([summary('new', true)]));
-    await settle();
-    _petTrace('P5-ready-burst', h, a);
-    expect(h.container.read(petRunsProvider).map((r) => r.sessionId), ['new']);
-    expect(a.wire.at('session/list'), hasLength(2));
-  });
 
-  test('P6 PetRuns: ready queued behind a failed list still refreshes exactly once', () async {
-    final (h, a) = await _petHarness();
-    addTearDown(h.close);
-    a.hosts.add(const HostReadyEvent('ready-2', '/test'));
-    await settle();
-    a.wire.answer('session/list', 0, oldFailure());
-    await until(() => a.wire.at('session/list').length == 2);
-    a.wire.answer('session/list', 1, sessions([summary('current', true)]));
-    await settle();
-    _petTrace('P6-retry-after-list-failure', h, a);
-    expect(h.container.read(petRunsProvider).map((r) => r.sessionId), ['current']);
-    expect(a.wire.at('session/list'), hasLength(2));
-  });
 }

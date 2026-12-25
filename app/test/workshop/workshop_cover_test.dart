@@ -14,7 +14,7 @@ void main() {
     final jpeg = image.encodeJpg(source);
     final png = await workshopReadCover(Stream.value(jpeg));
 
-    final preview = WorkshopPreviewInput.companionPng(png);
+    final preview = WorkshopPreviewInput.themePng(png);
     expect((preview.width, preview.height), (32, 24));
     expect(image.decodePng(png)!.getPixel(12, 8).r, greaterThan(200));
   });

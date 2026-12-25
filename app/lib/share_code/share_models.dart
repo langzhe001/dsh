@@ -292,7 +292,7 @@ class SharedSkill {
 }
 
 /// Workshop kinds allowed in a setup/profile share.
-const shareWorkshopKinds = {'pet', 'companion', 'theme'};
+const shareWorkshopKinds = {'theme'};
 
 /// One Workshop creation referenced by public `(kind, id)` identity only.
 ///

@@ -131,8 +131,6 @@ String _pluginSubtitle(SharedPlugin p) => switch (p.source) {
 };
 
 String workshopShareKindLabel(String kind) => switch (kind) {
-  'pet' => appL10n.pluginsWorkshopKindPet,
-  'companion' => appL10n.pluginsWorkshopKindCompanion,
   'theme' => appL10n.pluginsWorkshopKindTheme,
   _ => kind,
 };

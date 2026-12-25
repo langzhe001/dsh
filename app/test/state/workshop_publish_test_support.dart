@@ -14,7 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'workshop_auth_test_support.dart';
 
-const publishSource = WorkshopPublishSource(kind: 'pet', localId: 'user-cat', name: 'Cat');
+const publishSource = WorkshopPublishSource(kind: 'theme', localId: 'user-cat', name: 'Cat');
 WorkshopPublicationInput publishInput({bool rights = true}) => WorkshopPublicationInput(
   id: 'cat', titleZh: '小猫', titleEn: 'Cat', author: 'Author', license: 'CC0-1.0',
   source: 'https://source.example/cat', description: 'A small cat', tags: ['pet'], rightsConfirmed: rights,

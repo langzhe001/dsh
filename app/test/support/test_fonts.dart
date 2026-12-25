@@ -45,9 +45,7 @@ Future<void> loadTestFonts() async {
     await face('assets/fonts/JetBrainsMono-$style.ttf', const ['JetBrainsMono']);
   }
   for (final weight in ['Regular', 'SemiBold']) {
-    await face('assets/fonts/WhaleIslandSerif-$weight.ttf', const ['WhaleIslandSerif']);
   }
-  await face('assets/fonts/WhaleIslandItalic.ttf', const ['WhaleIslandItalic']);
   final fontDir = Platform.environment['DSH_TEST_FONT_DIR'] ?? '/usr/share/fonts/noto-cjk';
   // Display sizes are w300: the light face, as on ROMs whose system sans has one.
   // `AppType.mono` falls back through `monospace` and `Noto Sans Mono CJK SC`, which the

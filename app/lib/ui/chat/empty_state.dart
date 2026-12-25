@@ -7,8 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
-import '../../pets/pet_signals.dart' show petTakesWhaleProvider;
-import '../../state/slim_mode_state.dart' show SlimFeature;
 import '../../ui_config/ui_config.dart' show UiHideItem, uiHiddenProvider;
 import '../common/expand_reveal.dart';
 import '../common/fade_in.dart';
@@ -94,7 +92,7 @@ const defaultSuggestions = <ChatSuggestion>[
 /// a gesture or entry the app really has (see the handlers it describes):
 /// none about what 精简模式 put away ([hidden]), and on desktop none about
 /// mobile-only gestures (long-press, swipe, launcher icon, floating pets).
-List<String> defaultTips({Set<SlimFeature> hidden = const {}}) {
+List<String> defaultTips() {
   if (isDesktop) {
     return [
       appL10n.desktopTipSteer,
@@ -138,7 +136,6 @@ List<String> defaultTips({Set<SlimFeature> hidden = const {}}) {
     appL10n.viewTipSwitchHost,
     appL10n.viewTipPasteImage,
     appL10n.viewTipLauncher,
-    if (!hidden.contains(SlimFeature.pets)) ...[appL10n.viewTipPetBubble, appL10n.viewTipPetPlay],
     appL10n.viewTipActivityStrip,
     appL10n.viewTipImageZoom,
     appL10n.viewTipQueuedRecall,
@@ -147,7 +144,6 @@ List<String> defaultTips({Set<SlimFeature> hidden = const {}}) {
     appL10n.viewTipShareSelect,
     appL10n.viewTipChartDrag,
     appL10n.viewTipCopyPath,
-    if (!hidden.contains(SlimFeature.companion)) appL10n.viewTipCompanion,
     appL10n.viewTipAnswerInline,
     appL10n.viewTipWallpaper,
   ];
@@ -394,7 +390,7 @@ class ChatEmptyState extends StatelessWidget {
                         return const SizedBox.shrink();
                       }
                       return AnimatedOpacity(
-                        opacity: ref.watch(petTakesWhaleProvider) ? 0 : 1,
+                        opacity: 1,
                         duration: AppMotion.of(context, AppMotion.standard),
                         curve: AppMotion.std,
                         child: Padding(

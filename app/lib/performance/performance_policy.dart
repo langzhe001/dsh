@@ -143,7 +143,6 @@ class PerformanceDefaults {
     this.textShimmer = false,
     this.textScramble = false,
     this.dynamicToolbar = false,
-    required this.petEnabled,
     required this.autoStartLocal,
     required this.recommendRemote,
   });
@@ -167,7 +166,6 @@ class PerformanceDefaults {
       textShimmer: !reduceMotion && (prefs.textShimmer ?? !light),
       textScramble: !reduceMotion && (prefs.textScramble ?? false),
       dynamicToolbar: !reduceMotion && (prefs.dynamicToolbar ?? !light),
-      petEnabled: !light,
       autoStartLocal: !light,
       recommendRemote: light || snapshot.tier == DeviceTier.low,
     );
@@ -191,7 +189,6 @@ class PerformanceDefaults {
 
   /// 弹出与展开工具栏弹簧过渡。
   final bool dynamicToolbar;
-  final bool petEnabled;
   final bool autoStartLocal;
   final bool recommendRemote;
 
@@ -207,7 +204,6 @@ class PerformanceDefaults {
     'textShimmer': textShimmer,
     'textScramble': textScramble,
     'dynamicToolbar': dynamicToolbar,
-    'petEnabledDefault': petEnabled,
     'autoStartLocalDefault': autoStartLocal,
     'recommendRemote': recommendRemote,
     'keepEngineInBackgroundDefault': keepEngineInBackground,

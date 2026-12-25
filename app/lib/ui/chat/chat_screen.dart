@@ -59,7 +59,6 @@ import '../../state/safe_mode_state.dart';
 import '../../state/session_modes.dart';
 import '../../state/sessions_state.dart';
 import '../../state/settings_state.dart';
-import '../../state/slim_mode_state.dart';
 import '../../state/usage_state.dart';
 import '../../state/voice_state.dart';
 import '../../state/workspaces_state.dart' show selectedWorkspaceProvider, workspaceTitle;
@@ -74,7 +73,6 @@ import '../features/all_features_page.dart';
 import '../features/session_export_page.dart';
 import '../onboarding/local_install.dart';
 import '../pets/pet_perch.dart';
-import '../pets/pet_stage.dart';
 import '../plugins/native/composer_strip.dart' show ComposerStripSlot;
 import '../../plugins/native/native_state.dart'
     show
@@ -2211,10 +2209,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
           body: NativeComposerScope(
             host: _nativeHost,
             ref: ref,
-            child: PetStage(
-              sessionId: sessionId,
-              aside: typing,
-              child: ChatChrome(
+            child: ChatChrome(
                 edges: _edges,
                 veiled: sessionId != null && !idleBlank,
                 aside: typing,
@@ -2241,7 +2236,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                           sessionId: sessionId,
                                         )
                                       : const [],
-                                  tips: defaultTips(hidden: ref.watch(slimModeProvider.select((s) => s.hidden))),
+                                  tips: defaultTips(),
                                   connecting: connAsync.isLoading,
                                   starting: starting,
                                   tidying: tidying,
@@ -2698,7 +2693,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
             ),
           ),
         ),
-      ),
     );
     final droppable = DesktopDropOverlay(
       enabled: connected && !readOnly,

@@ -1,6 +1,4 @@
 import 'package:dsh_app/l10n/l10n.dart';
-import 'package:dsh_app/pets/pet_signals.dart';
-import 'package:dsh_app/pets/pet_state.dart';
 import 'package:dsh_app/state/android_features.dart';
 import 'package:dsh_app/state/appearance_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
@@ -10,15 +8,14 @@ import 'package:dsh_app/ui/theme/accent.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-const _target = PetTarget(HostRef.local, 'root');
+const _target = LiveTarget('local', 'root');
 
-LiveActivity _activity(LiveKind kind, {PetTarget target = _target}) => LiveActivity(
+LiveActivity _activity(LiveKind kind, {LiveTarget target = _target}) => LiveActivity(
   kind: kind,
   title: 'Private conversation',
   text: '正在思考',
   chip: '思考中',
   publicText: 'DSH 正在干活',
-  mood: PetStateName.thinking,
   target: target,
 );
 
@@ -43,13 +40,12 @@ class _Channel extends NotifyChannel {
 
 final _accent = AppAccent.preset(null);
 
-ProviderContainer _container(_Channel channel, {PetState pet = const PetState()}) => ProviderContainer(
+ProviderContainer _container(_Channel channel) => ProviderContainer(
   overrides: [
     operatingSystemProvider.overrideWithValue('ios'),
     notifyChannelProvider.overrideWithValue(channel),
     livePushProvider.overrideWith((ref) => ref.watch(_pushProvider)),
     accentProvider.overrideWithValue(_accent),
-    petStateProvider.overrideWithValue(pet),
   ],
 );
 
@@ -97,22 +93,4 @@ void main() {
     expect(channel.sent.last['enabled'], isFalse);
   });
 
-  test('停止 only where the floating pet could stop, on the card about its conversation', () {
-    bool canStop(PetState pet, {PetTarget target = _target}) {
-      final container = _container(_Channel(), pet: pet);
-      addTearDown(container.dispose);
-      container
-          .read(_pushProvider.notifier)
-          .set(LivePush(enabled: true, activity: _activity(LiveKind.running, target: target)));
-      return container.read(iosLiveProvider).canStop;
-    }
-
-    expect(canStop(const PetState(target: _target, canStop: true)), isTrue);
-    expect(canStop(const PetState(target: _target)), isFalse);
-    expect(
-      canStop(const PetState(target: _target, canStop: true), target: const PetTarget(HostRef.local, 'other')),
-      isFalse,
-    );
-    expect(canStop(const PetState(canStop: true)), isFalse);
-  });
 }

@@ -67,9 +67,9 @@ Future<WorkshopAccessState> accessDisclosureSaved() => _confirmAccess();
 Future<WorkshopAccessState> accessDisclosureSaveFailed() => _confirmAccess(fail: true);
 Future<WorkshopAccessState> accessStaleDisclosure() => _confirmAccess(stale: true);
 
-const _samplePetSource = WorkshopPublishSource(kind: 'pet', localId: 'user-moon-cat',
+const _samplePetSource = WorkshopPublishSource(kind: 'theme', localId: 'user-moon-cat',
   name: '月白', author: '阿禾', license: 'CC-BY-4.0', source: 'https://samples.example/characters/moon-cat');
-const _sampleCompanionSource = WorkshopPublishSource(kind: 'companion', localId: 'companion',
+const _sampleCompanionSource = WorkshopPublishSource(kind: 'theme', localId: 'companion',
   author: '阿澄 🎨', license: 'CC-BY-4.0', source: 'https://samples.example/characters/cloud-traveller');
 
 Future<WorkshopPublishSources> _sourcesReady(ProviderContainer container) {
@@ -92,10 +92,10 @@ Future<WorkshopPublishSources> _sources({bool initial = false, bool empty = fals
       if (reads > 1 && refreshing) await gate.wait();
       if (reads > 1 && refreshFailure) throw const WorkshopException('workshop_storage');
       return WorkshopPublishSources(values: empty ? [] : [
-        if (issueKind != 'pet') _samplePetSource,
-        if (issueKind != 'companion') _sampleCompanionSource,
+        if (issueKind != 'theme') _samplePetSource,
+        if (issueKind != 'other') _sampleCompanionSource,
       ], issues: issueKind == null ? {} : {
-        issueKind: WorkshopException(issueKind == 'companion' ? 'workshop_companion_unavailable' : 'workshop_storage'),
+        issueKind: const WorkshopException('workshop_storage'),
       });
     }),
   ]);
@@ -120,8 +120,8 @@ Future<WorkshopPublishSources> _sources({bool initial = false, bool empty = fals
 
 Future<WorkshopPublishSources> publishSourcesLoading() => _sources(initial: true);
 Future<WorkshopPublishSources> publishSourcesChoices() => _sources();
-Future<WorkshopPublishSources> publishSourcesEmpty() => _sources(empty: true, issueKind: 'companion');
-Future<WorkshopPublishSources> publishSourcesPetFailed() => _sources(issueKind: 'pet');
-Future<WorkshopPublishSources> publishSourcesCompanionMissing() => _sources(issueKind: 'companion');
+Future<WorkshopPublishSources> publishSourcesEmpty() => _sources(empty: true, issueKind: 'theme');
+Future<WorkshopPublishSources> publishSourcesPetFailed() => _sources(issueKind: 'theme');
+Future<WorkshopPublishSources> publishSourcesCompanionMissing() => _sources(issueKind: 'other');
 Future<WorkshopPublishSources> publishSourcesRefreshing() => _sources(refreshing: true);
 Future<WorkshopPublishSources> publishSourcesRefreshFailedKeepsChoices() => _sources(refreshFailure: true);

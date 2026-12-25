@@ -101,13 +101,11 @@ String? workshopPublishBlock(WorkshopAccessState access, String kind) {
   if (access.canSubmit(kind)) return null;
   if (!access.uploadsEnabled) return 'workshop_upload_disabled';
   if (!(access.capabilities?.kinds.contains(kind) ?? false)) return 'workshop_unsupported_kind';
-  if (kind == 'companion' && !access.companionEnabled) return 'workshop_companion_disabled';
   return 'workshop_account_auth_required';
 }
 
 /// The name a source goes by on this page.
 String workshopSourceName(L10n l10n, WorkshopPublishSource source) {
-  if (source.kind == 'companion' && !source.fromFile) return l10n.workshopPublishCompanionCurrent;
   final name = source.name?.trim() ?? '';
   return name.isEmpty ? (source.fromFile ? l10n.workshopPublishFromFile : source.localId) : name;
 }
@@ -131,15 +129,8 @@ class WorkshopPublishSourceList extends ConsumerWidget {
     final notes = [
       if (issues.containsKey('all'))
         WorkshopNote(l10n.workshopPublishSourcesIssue, actionLabel: l10n.commonRetry, onAction: reload),
-      if (issues.containsKey('pet'))
-        WorkshopNote(l10n.workshopPublishPetsIssue, actionLabel: l10n.commonRetry, onAction: reload),
       if (issues.containsKey('theme'))
         WorkshopNote(l10n.workshopPublishThemesIssue, actionLabel: l10n.commonRetry, onAction: reload),
-      if (issues['companion'] case final issue?)
-        if (issue.code != 'workshop_companion_unavailable')
-          WorkshopNote(l10n.workshopPublishCompanionIssue, actionLabel: l10n.commonRetry, onAction: reload)
-        else if (!empty)
-          WorkshopNote(l10n.workshopPublishNoCompanion),
     ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

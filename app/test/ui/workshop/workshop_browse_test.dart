@@ -16,6 +16,7 @@ import 'package:dsh_app/state/workshop_catalog_state.dart';
 import 'package:dsh_app/state/workshop_dependencies.dart';
 import 'package:dsh_app/state/workshop_install_state.dart';
 import 'package:dsh_app/state/workshop_preferences.dart';
+import 'package:dsh_app/ui/common/capsule_chip.dart';
 import 'package:dsh_app/ui/common/empty_view.dart';
 import 'package:dsh_app/ui/common/side_insets.dart';
 import 'package:dsh_app/ui/plugins/engagement_widgets.dart';
@@ -139,7 +140,7 @@ class FakeRequest implements WorkshopReplacementRequest {
 }
 
 WorkshopEntry entry({
-  String kind = 'pet',
+  String kind = 'theme',
   String id = 'cat',
   String version = '1.0.0',
   String zh = '小猫',
@@ -252,12 +253,12 @@ void main() {
   testWidgets('2-column grid cards show title, author, category/install pills, and engagement counts', (tester) async {
     final cat = entry(category: 'animal');
     final fox = entry(id: 'fox', zh: '小狐狸', en: 'Fox', version: '2.0.0', category: 'animal');
-    final whale = entry(kind: 'companion', id: 'whale', zh: '鲸娘', en: 'Whale girl', category: 'dsh');
+    final whale = entry(id: 'whale', zh: '鲸娘', en: 'Whale girl', category: 'dsh');
     final stats = MarketStatsSnapshot(
       generatedAt: DateTime.utc(2026, 12, 10),
       workshop: const {
-        'pet/cat': ItemEngagementStats(downloads: 42, likes: 12),
-        'pet/fox': ItemEngagementStats(downloads: 1200, likes: 88),
+        'theme/cat': ItemEngagementStats(downloads: 42, likes: 12),
+        'theme/fox': ItemEngagementStats(downloads: 1200, likes: 88),
       },
     );
     await pump(
@@ -285,12 +286,12 @@ void main() {
       tester,
       catalog([
         WorkshopItemState(entry: entry()),
-        WorkshopItemState(entry: entry(kind: 'companion', id: 'whale', zh: '鲸娘', en: 'Whale girl')),
+        WorkshopItemState(entry: entry(id: 'whale', zh: '鲸娘', en: 'Whale girl')),
       ]),
     );
-    await tester.tap(find.widgetWithText(ChoiceChip, '伙伴'));
+    await tester.tap(find.widgetWithText(CapsuleChoiceChip, '主题包'));
     await tester.pumpAndSettle();
-    expect(find.text('小猫'), findsNothing);
+    expect(find.text('小猫'), findsOneWidget);
     expect(find.text('鲸娘'), findsOneWidget);
 
     await tester.enterText(find.byType(TextField), '不存在的名字');
@@ -372,7 +373,7 @@ void main() {
     expect(find.text('一只会打哈欠的猫。'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '获取').last);
     await tester.pumpAndSettle();
-    expect(install.installs.single.metadata.identity, 'pet/cat');
+    expect(install.installs.single.metadata.identity, 'theme/cat');
     expect(find.textContaining('上一个安装或卸载还没结束'), findsOneWidget);
   });
 
@@ -473,14 +474,14 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('detail sheet shows Whale Island mark, like/reactions, and clickable tag closes sheet and filters', (tester) async {
+  testWidgets('detail sheet shows like/reactions, and clickable tag closes sheet and filters', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final cat = entry(id: 'cat', zh: '小猫', category: 'animal', tags: ['治愈', '像素'], updatedAt: '2026-12-08T00:00:00.000Z');
     final fox = entry(id: 'fox', zh: '小狐狸', category: 'animal', tags: ['像素']);
     final stats = MarketStatsSnapshot(
       generatedAt: DateTime.utc(2026, 12, 10),
       workshop: const {
-        'pet/cat': ItemEngagementStats(
+        'theme/cat': ItemEngagementStats(
           downloads: 230,
           likes: 18,
           reactions: {'cute': 9, 'polished': 4},
@@ -497,9 +498,9 @@ void main() {
         marketApiHttpClientProvider.overrideWithValue(
           MockClient((req) async {
             if (req.url.path == '/api/market/v1/like') {
-              return http.Response(jsonEncode({'target': 'workshop:pet/cat', 'liked': true, 'downloads': 230, 'likes': 19}), 200);
+              return http.Response(jsonEncode({'target': 'workshop:theme/cat', 'liked': true, 'downloads': 230, 'likes': 19}), 200);
             }
-            return http.Response(jsonEncode({'target': 'workshop:pet/cat', 'tags': ['cute'], 'reactions': {'cute': 10, 'polished': 4}}), 200);
+            return http.Response(jsonEncode({'target': 'workshop:theme/cat', 'tags': ['cute'], 'reactions': {'cute': 10, 'polished': 4}}), 200);
           }),
         ),
       ],
@@ -508,8 +509,6 @@ void main() {
     await tester.tap(find.text('小猫'));
     await tester.pumpAndSettle();
 
-    expect(find.byType(WorkshopWhaleIslandMark), findsOneWidget);
-    expect(find.descendant(of: find.byType(WorkshopWhaleIslandMark), matching: find.text('NO. 00042')), findsOneWidget);
     expect(find.byType(EngagementLikeButton), findsOneWidget);
     expect(find.byType(EngagementReactionsSection), findsOneWidget);
     expect(find.text('大家怎么看'), findsOneWidget);
