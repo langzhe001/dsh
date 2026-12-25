@@ -8,7 +8,6 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../desktop/dsh_presence.dart';
 import '../l10n/l10n.dart';
 import '../share_code/image_shrink.dart';
 import 'agent_backends_scan_state.dart';
@@ -261,7 +260,7 @@ final activeHostHasNativeDshProvider = Provider<bool>((ref) {
       final connHasDsh = ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh));
       if (connHasDsh == true) return true;
     }
-    return hostHasNativeDsh(connectionHasDsh: ref.watch(dshPresenceProvider).value?.installed);
+    return hostHasNativeDsh(connectionHasDsh: null);
   }
   return hostHasNativeDsh(
     connectionHasDsh: ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh)),

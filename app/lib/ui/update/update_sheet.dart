@@ -262,32 +262,11 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
                               children: [
                                 Flexible(
                                   child: Text(
-                                    update.desktopInstaller ? 'DSH Go ${latest.version.name}' : 'DSH ${latest.version.name}',
+                                    'DSH ${latest.version.name}',
                                     style: theme.textTheme.titleLarge,
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
-                                if (update.desktopInstaller) ...[
-                                  const SizedBox(width: 8),
-                                  DecoratedBox(
-                                    decoration: ShapeDecoration(
-                                      color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                                      shape: AppShape.pill,
-                                    ),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                      child: Text(
-                                        '${update.current.name} → ${latest.version.name}',
-                                        style: AppType.tabular(
-                                          theme.textTheme.labelSmall!.copyWith(
-                                            color: theme.colorScheme.primary,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
                               ],
                             ),
                             const SizedBox(height: 2),
@@ -299,7 +278,7 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
                   ),
                   const SizedBox(height: 16),
                   if (_status(context, update) case final status?) ...[status, const SizedBox(height: 16)],
-                  if (!update.desktopInstaller && !update.busy && (update.task == UpdateTaskPhase.ready ||
+                  if (!update.busy && (update.task == UpdateTaskPhase.ready ||
                       update.task == UpdateTaskPhase.needsPermission ||
                       update.task == UpdateTaskPhase.failed && _systemInstallerHelps.contains(update.problem))) ...[
                     _routeControls(context, update),
@@ -489,9 +468,7 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
       case UpdateTaskPhase.installing:
         return _Progress(
           title: l10n.updateInstalling,
-          note: update.desktopInstaller
-              ? l10n.updateDesktopInstallingNote
-              : switch (update.installRoute) {
+          note: switch (update.installRoute) {
                   UpdateInstallRoute.system => l10n.updateConfirmInstallNote,
                   UpdateInstallRoute.root => l10n.selfUpdateRootHint,
                   _ => l10n.selfUpdateNativeConfirm,
@@ -593,15 +570,13 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
               messenger?.showSnackBar(SnackBar(content: Text(appL10n.updateSystemInstallerFailed)));
             }
           },
-          child: Text(update.desktopInstaller ? l10n.updateDesktopOpenInstaller : l10n.updateInstallWithSystem),
+          child: Text(l10n.updateInstallWithSystem),
         ),
       ],
     );
 
     // The verified package is still here: it can be saved to sign by hand (Android only).
-    Widget withExport(Widget buttons) => update.desktopInstaller
-        ? buttons
-        : Column(
+    Widget withExport(Widget buttons) => Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -725,7 +700,7 @@ class _UpdateSheetState extends ConsumerState<UpdateSheet> {
         final route = _route(update);
         final unsupportedUid = route == UpdateInstallRoute.shizuku &&
             update.privilegedStatus.shizukuUid != null && update.privilegedStatus.shizukuUid != 2000;
-        final installLabel = update.desktopInstaller ? l10n.updateDesktopInstallRestart : l10n.commonInstall;
+        final installLabel = l10n.commonInstall;
         final install = pair(l10n.commonLater, close, installLabel,
           update.loadingInstallStatus || !_validPort || unsupportedUid ? null :
             () => _submitInstall(),

@@ -7,9 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/clipboard_attachments.dart';
-import '../../desktop/platform.dart';
-import '../../desktop/ui/file_drop_overlay.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../notify/chat_alerts.dart' show AlertKind, approvalText, questionText;
@@ -688,33 +685,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     _addDrafts([picture]);
   }
 
-  Future<bool> _pasteDesktop() async {
-    final key = _draftKey;
-    final picked = await readDesktopClipboardAttachments(
-      ref.read(desktopClipboardProvider),
-      limit: maxAttachments - _drafts.length,
-      heldBytes: totalAttachmentBytes(_drafts),
-    );
-    if (picked == null) return false;
-    if (!mounted || key != _draftKey) return true;
-    if (picked.attachments.isNotEmpty) Feel.tick();
-    _addDrafts(picked.attachments, problem: picked.problem);
-    return true;
-  }
-
-  Future<void> _dropFiles(List<String> paths) async {
-    if (paths.isEmpty) return;
-    final key = _draftKey;
-    final picked = await readAttachmentFilePaths(
-      paths,
-      limit: maxAttachments - _drafts.length,
-      heldBytes: totalAttachmentBytes(_drafts),
-    );
-    if (!mounted || key != _draftKey) return;
-    if (picked.attachments.isNotEmpty) Feel.tick();
-    _addDrafts(picked.attachments, problem: picked.problem);
-  }
-
   /// As DSH's: what fits goes into the tray, the first problem is said.
   void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
     final view = ref.read(agentChatProvider);
@@ -1342,7 +1312,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                       SendMode.steer => null,
                       SendMode.interrupt => l10n.agentRunningHintInterrupt,
                       _ when view.queuesWhileRunning => l10n.agentRunningHintQueue,
-                      _ => isDesktop ? l10n.desktopAgentRunningHintBusy : l10n.agentRunningHintBusy,
+                      _ => l10n.agentRunningHintBusy,
                     },
                     placeholder: l10n.agentBackendPlaceholder(label),
                     // The page's context: Scaffold drops the keyboard inset below.
@@ -1353,9 +1323,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                     voice: _voice,
                     onKeyEvent: _composerKey,
                     onContentInserted: connected ? _pasteContent : null,
-                    onDesktopPaste: isDesktop && connected ? _pasteDesktop : null,
-                    hasDesktopClipboardAttachment:
-                        isDesktop && connected ? () => ref.read(desktopClipboardProvider).hasAttachment() : null,
                     hasAttachments: _drafts.isNotEmpty,
                     leading: TextFieldTapRegion(
                       groupId: _composerGroup,
@@ -1388,11 +1355,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
       ),
     );
 
-    final droppable = DesktopDropOverlay(
-      enabled: connected,
-      onDrop: (paths) => unawaited(_dropFiles(paths)),
-      child: scaffold,
-    );
+    final droppable = scaffold;
 
     // 「分享」 in here shares this conversation, not the DSH chat behind it.
     return AgentShareScope(

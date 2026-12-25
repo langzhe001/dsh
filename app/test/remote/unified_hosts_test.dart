@@ -8,7 +8,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/remote/computer/computer_link.dart';
 import 'package:dsh_app/remote/computer/computer_road.dart';
 import 'package:dsh_app/remote/computer/unified_computer_link.dart';
@@ -286,11 +285,8 @@ void main() {
   );
 
   setUp(() {
-    debugDesktop = false;
     SharedPreferences.setMockInitialValues({});
   });
-
-  tearDown(() => debugDesktop = null);
 
   group('unified_hosts pure helpers', () {
     test('sameIdentityKey, matchingRelayHost, unmergedRelayHosts, and unifiedComputerSubtitle', () {

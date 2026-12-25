@@ -5,7 +5,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_remote/dsh_remote.dart' show GatewayException, GatewaySession, RemoteDshClient;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../desktop/dsh_presence.dart' show dshPresenceProvider;
 import '../l10n/l10n.dart';
 import '../remote/computer/computer_link.dart';
 import '../remote/computer/computer_road.dart';
@@ -789,8 +788,7 @@ final passiveActiveConnectionProvider = Provider<HostConnection?>((ref) {
   final fallback = ref.watch(defaultHostProvider);
   final onThisComputer = host.isThisComputer || (host.kind == HostKind.local && fallback.isThisComputer);
   if (onThisComputer && ref.watch(agentBackendChoiceProvider) != null) {
-    final dshRunning = ref.watch(dshPresenceProvider.select((s) => s.value?.running == true));
-    if (!dshRunning && !ref.exists(activeConnectionProvider)) {
+    if (!ref.exists(activeConnectionProvider)) {
       final diag = ref.read(connectionDiagnosticsProvider);
       final sub = diag.changes.listen((_) {
         if (ref.mounted && ref.exists(activeConnectionProvider)) ref.invalidateSelf();

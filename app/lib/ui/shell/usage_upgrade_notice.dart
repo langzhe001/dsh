@@ -11,8 +11,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_layout_state.dart';
 import '../../l10n/l10n.dart';
 import '../../state/android_features.dart';
 import '../../state/notify_state.dart' show launchNoticeShownProvider;
@@ -219,16 +217,6 @@ class _UsageUpgradeNoticeState extends ConsumerState<UsageUpgradeNotice> {
     // Builds that count nothing have nothing to tell, nor has one that sends nothing.
     if (!UsageBuild.active || ref.read(operatingSystemProvider) == 'ohos') return;
     ref.listenManual(usageStatsProvider, (_, s) => _schedule(s), fireImmediately: true);
-    if (isDesktop) {
-      ref.listenManual(desktopFirstRunDoneProvider, (_, done) {
-        if (done == false) {
-          _timer?.cancel();
-          _timer = null;
-        } else if (done == true) {
-          _schedule(ref.read(usageStatsProvider));
-        }
-      });
-    }
   }
 
   @override
@@ -237,19 +225,17 @@ class _UsageUpgradeNoticeState extends ConsumerState<UsageUpgradeNotice> {
     super.dispose();
   }
 
-  bool get _inDesktopFirstRun => isDesktop && ref.read(desktopFirstRunDoneProvider) == false;
-
   bool _owed(UsageStatsState s) =>
       s.loaded && s.enabled && (!s.noticed || (ref.read(operatingSystemProvider) == 'android' && !s.v4Noticed));
 
   void _schedule(UsageStatsState s) {
-    if (_shown || _timer != null || _inDesktopFirstRun || !_owed(s)) return;
+    if (_shown || _timer != null || !_owed(s)) return;
     _timer = Timer(widget.delay, _show);
   }
 
   void _show() {
     _timer = null;
-    if (!mounted || _shown || _inDesktopFirstRun || !_owed(ref.read(usageStatsProvider))) return;
+    if (!mounted || _shown || !_owed(ref.read(usageStatsProvider))) return;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     // A page or sheet over the home, or the app away: when it is back.

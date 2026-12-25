@@ -21,7 +21,6 @@ import 'package:dsh_client/dsh_client.dart' show AgentOption;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../desktop/platform.dart';
 import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/agent_backend_state.dart';
@@ -67,7 +66,7 @@ String? agentModeHint(L10n l10n, String backend, String mode) => switch ((backen
   ('claude', 'dontAsk') => l10n.agentControlModeDontAsk,
   ('claude', 'bypassPermissions') => l10n.agentControlModeBypass,
   ('codex', 'read-only') => l10n.agentControlModeReadOnly,
-  ('codex', 'auto') => !isDesktop ? l10n.agentControlModeCodexPhone : l10n.agentControlModeWorkspace,
+  ('codex', 'auto') => l10n.agentControlModeCodexPhone,
   ('codex', 'full-access' || 'danger-full-access') => l10n.agentControlModeFullAccess,
   ('codex', 'plan') => l10n.agentControlModeCodexPlan,
   ('codex', 'custom') => l10n.agentControlModeCustom,
@@ -84,7 +83,7 @@ String? agentModeHint(L10n l10n, String backend, String mode) => switch ((backen
 /// Subtitle for [option] on [backend]: prefers the phone-specific Codex warning
 /// on `auto`, else any backend description, else [agentModeHint].
 String? agentModeSubtitle(L10n l10n, String backend, AgentOption option) {
-  if (!isDesktop && backend == 'codex' && option.id == 'auto') return l10n.agentControlModeCodexPhone;
+  if (backend == 'codex' && option.id == 'auto') return l10n.agentControlModeCodexPhone;
   final desc = option.description?.trim();
   if (desc != null && desc.isNotEmpty) return desc;
   return agentModeHint(l10n, backend, option.id);

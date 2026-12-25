@@ -6,7 +6,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
@@ -371,7 +370,7 @@ class _HivePanelDeviceState extends ConsumerState<HivePanelDevice> {
             onClose: widget.onClose,
             about: Text(
               device.phone
-                  ? (isDesktop ? l10n.hiveOnline : l10n.hiveThisDevice)
+                  ? l10n.hiveThisDevice
                   : [
                       if (device.view.name.isNotEmpty &&
                           device.view.name != device.name &&

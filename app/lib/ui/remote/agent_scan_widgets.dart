@@ -5,12 +5,10 @@
 import 'dart:async';
 
 import 'package:dsh_client/dsh_client.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
@@ -347,17 +345,6 @@ class _CustomCliPathSheetState extends ConsumerState<_CustomCliPathSheet> {
     super.dispose();
   }
 
-  Future<void> _browse() async {
-    try {
-      final picked = await FilePicker.pickFile();
-      final path = picked?.path;
-      if (path != null && path.isNotEmpty && mounted) {
-        _controller.text = path;
-        setState(() => _error = null);
-      }
-    } catch (_) {}
-  }
-
   Future<void> _submit(String? path) async {
     setState(() {
       _saving = true;
@@ -390,8 +377,6 @@ class _CustomCliPathSheetState extends ConsumerState<_CustomCliPathSheet> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final colors = DshColors.of(context);
-    final host = ref.watch(activeHostProvider);
-    final canBrowseLocal = isDesktop && (host.isLocal || host.isThisComputer);
     final hasOverride = widget.backend.overridePath != null && widget.backend.overridePath!.isNotEmpty;
 
     return Padding(
@@ -422,14 +407,7 @@ class _CustomCliPathSheetState extends ConsumerState<_CustomCliPathSheet> {
                         smartQuotesType: SmartQuotesType.disabled,
                         decoration: InputDecoration(
                           hintText: widget.backend.executablePath ?? widget.backend.id,
-                          suffixIcon: canBrowseLocal
-                              ? IconButton(
-                                  key: const ValueKey('custom-cli-path-browse'),
-                                  tooltip: l10n.agentScanBrowseFile,
-                                  icon: const Icon(AppIcons.folderOpen, size: 18),
-                                  onPressed: _saving ? null : () => unawaited(_browse()),
-                                )
-                              : null,
+
                         ),
                         onChanged: (_) => setState(() => _error = null),
                         onSubmitted: (_) {
@@ -536,20 +514,6 @@ class _ManualAgentPathSheetState extends ConsumerState<_ManualAgentPathSheet> {
     });
   }
 
-  Future<void> _browse() async {
-    try {
-      final picked = await FilePicker.pickFile();
-      final path = picked?.path;
-      if (path != null && path.isNotEmpty && mounted) {
-        _controller.text = path;
-        setState(() {
-          _edited = true;
-          _error = null;
-        });
-      }
-    } catch (_) {}
-  }
-
   Future<void> _submit(String? path) async {
     setState(() {
       _saving = true;
@@ -582,8 +546,6 @@ class _ManualAgentPathSheetState extends ConsumerState<_ManualAgentPathSheet> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final colors = DshColors.of(context);
-    final host = ref.watch(activeHostProvider);
-    final canBrowseLocal = isDesktop && (host.isLocal || host.isThisComputer);
     final hasSaved = (_savedPaths[_selectedId]?.isNotEmpty ?? false);
     final canSubmit = !_saving && (_controller.text.trim().isNotEmpty || hasSaved);
 
@@ -631,14 +593,7 @@ class _ManualAgentPathSheetState extends ConsumerState<_ManualAgentPathSheet> {
                         smartQuotesType: SmartQuotesType.disabled,
                         decoration: InputDecoration(
                           hintText: _placeholder,
-                          suffixIcon: canBrowseLocal
-                              ? IconButton(
-                                  key: const ValueKey('manual-agent-path-browse'),
-                                  tooltip: l10n.agentScanBrowseFile,
-                                  icon: const Icon(AppIcons.folderOpen, size: 18),
-                                  onPressed: _saving ? null : () => unawaited(_browse()),
-                                )
-                              : null,
+
                         ),
                         onChanged: (_) => setState(() {
                           _edited = true;

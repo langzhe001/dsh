@@ -9,9 +9,6 @@ import '../../l10n/l10n.dart';
 import '../../launch/launch_state.dart';
 import '../../launch/startup_trace.dart';
 import '../../runtime/local_footprint.dart';
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_layout_state.dart';
-import '../../desktop/window.dart';
 import '../../diagnostics/diagnostics_publish.dart';
 import '../../diagnostics/automatic_diagnostics.dart';
 import '../../runtime/runtime_bridge.dart';
@@ -64,7 +61,6 @@ OnboardingStep? initialOnboardingStep({
 }) {
   // The phone's set-up unpacks a Linux guest and asks for a key; a computer has neither, and
   // its own first run is the desktop app's (docs/design/desktop.md).
-  if (isDesktop) return null;
   final installedCurrent = status.installedVersion != null && status.installedVersion == status.bundledVersion;
   final needsRuntime = switch (status.phase) {
     RuntimePhase.notInstalled || RuntimePhase.installing => true,
@@ -147,23 +143,6 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   ProviderContainer get _container => ProviderScope.containerOf(context, listen: false);
 
-  StreamSubscription<void>? _pairRequests;
-
-  @override
-  void initState() {
-    super.initState();
-    if (!isDesktop) return;
-    // The tray's 配对手机 opens 设备; one asked for before this was built is answered now.
-    void showDevices() => ref.read(desktopSectionProvider.notifier).show(DesktopSection.devices);
-    _pairRequests = DesktopWindow.instance.onPairRequested.listen((_) => showDevices());
-    if (DesktopWindow.instance.consumePairRequest()) showDevices();
-  }
-
-  @override
-  void dispose() {
-    unawaited(_pairRequests?.cancel());
-    super.dispose();
-  }
 
   void _goTo(OnboardingStep? step) {
     if (!mounted) return;
@@ -354,7 +333,7 @@ class _RootGateState extends ConsumerState<RootGate> {
     // Watch only the one-way startup readiness flags so post-launch setting or
     // runtime-field edits do not rebuild the app root.
     final settingsLoaded = ref.watch(settingsProvider.select((s) => s.loaded));
-    final runtimeLoaded = isDesktop || ref.watch(localRuntimeProvider.select((s) => s.loaded));
+    final runtimeLoaded = ref.watch(localRuntimeProvider.select((s) => s.loaded));
     final prefsLoaded = ref.watch(onboardingPrefsProvider.select((p) => p.loaded));
     // Pre-warm the stored UI mode (native / web) alongside settings & runtime
     // so ModeHome does not flash an extra blank AppBackdrop after _Splash.
@@ -364,7 +343,7 @@ class _RootGateState extends ConsumerState<RootGate> {
     ref.read(activeHostProvider);
 
     // Mobile-only runtime, bundled-skill, rootfs, and OHOS restoration hooks.
-    if (!isDesktop) {
+    {
       // "重置运行环境" sends the user back through setup; 「卸载运行环境」
       // (localDeclined) stays home.
       ref.listen(localRuntimeProvider.select((s) => s.status.phase), (prev, next) {
@@ -409,13 +388,13 @@ class _RootGateState extends ConsumerState<RootGate> {
 
     final Widget child;
     final loaded = settingsLoaded && runtimeLoaded && prefsLoaded;
-    final RuntimeStatus? runtimeStatus = !isDesktop && !_decided && loaded
+    final RuntimeStatus? runtimeStatus = !_decided && loaded
         ? ref.read(localRuntimeProvider).status
         : null;
     final OnboardingPrefs? onboardingPrefs = !_decided && loaded ? ref.read(onboardingPrefsProvider) : null;
     final pendingStep = _decided
         ? _step
-        : (loaded && !isDesktop
+        : (loaded
               ? () {
                   final settings = ref.read(settingsProvider);
                   return initialOnboardingStep(
@@ -436,10 +415,10 @@ class _RootGateState extends ConsumerState<RootGate> {
       if (!_decided) {
         _decided = true;
         _step = pendingStep;
-        _chooseRuntime = !isDesktop && runtimeStepAsks(runtimeStatus!);
+        _chooseRuntime = runtimeStepAsks(runtimeStatus!);
         // The choice shows what installing costs: read it before it opens.
         if (_chooseRuntime && _step != null) ref.read(localFootprintProvider);
-        if (!isDesktop && _step != OnboardingStep.officialChannels) {
+        if (_step != OnboardingStep.officialChannels) {
           _resumeBeside(onboardingPrefs!.setupStep, runtimeStatus!);
         }
       }
@@ -464,7 +443,7 @@ class _RootGateState extends ConsumerState<RootGate> {
           onKeyDone: _afterKey,
         );
       } else {
-        if (!isDesktop && !_autoStartDone) {
+        if (!_autoStartDone) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _maybeAutoStart();
           });

@@ -4,7 +4,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dsh_app/desktop/platform.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hive_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
@@ -137,13 +136,7 @@ class _RecordingWatch extends HiveWatch {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUp(() {
-    debugDesktop = false;
-  });
 
-  tearDown(() {
-    debugDesktop = null;
-  });
 
   test('defaults sync waits for loaded prefs (no empty wipe), includes dsh, and syncs per-host independently', () async {
     const pcHost = HostRef.ssh('pc');

@@ -16,8 +16,6 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_bits.dart';
 import '../../l10n/l10n.dart';
 import '../common/fade_in.dart';
 import '../common/pressable.dart';
@@ -271,11 +269,6 @@ abstract final class SuggestionCardMetrics {
   /// the cards go one per row instead.
   static const minCell = 150.0;
 
-  /// Desktop uses slightly roomier frosted cards and gutters.
-  static const desktopGap = 12.0;
-  static const desktopPadH = 14.0;
-  static const desktopPadV = 13.0;
-  static const desktopBadge = 36.0;
 }
 
 /// The hairline around a quiet card: the same weight as the chips' fill.
@@ -355,20 +348,6 @@ class SuggestionCard extends StatelessWidget {
       _ => scheme.primary,
     };
     final tap = enabled ? onTap : null;
-    if (isDesktop && (themeStyle.pack == null || cardVariant == ThemeSuggestionCardStyle.glass)) {
-      return _DesktopGlassSuggestionCard(
-        suggestion: suggestion,
-        detail: detail,
-        showDetail: showDetail,
-        detailMaxLines: detailMaxLines,
-        tint: tint,
-        iconColor: iconColor,
-        radius: themeStyle.pack == null
-            ? AppShape.radiusLg
-            : BorderRadius.all(Radius.circular(themeStyle.shapes.cardRadius ?? themeStyle.scaleRadius(AppShape.lg))),
-        onTap: tap,
-      );
-    }
     return Semantics(
       button: true,
       enabled: tap != null,
@@ -444,173 +423,6 @@ class SuggestionCard extends StatelessWidget {
   }
 }
 
-/// Desktop frosted-glass starter card: [GlassTier.card] (`blurSigma == 0`) with
-/// crisp 0.5px hairline, top specular rim, aligned tinted icon tile, and subtle
-/// hover/focus lift isolated in a [RepaintBoundary].
-class _DesktopGlassSuggestionCard extends StatefulWidget {
-  const _DesktopGlassSuggestionCard({
-    required this.suggestion,
-    required this.detail,
-    required this.showDetail,
-    required this.detailMaxLines,
-    required this.tint,
-    required this.iconColor,
-    required this.radius,
-    required this.onTap,
-  });
-
-  final ChatSuggestion suggestion;
-  final String? detail;
-  final bool showDetail;
-  final int detailMaxLines;
-  final Color tint;
-  final Color iconColor;
-  final BorderRadius radius;
-  final VoidCallback? onTap;
-
-  @override
-  State<_DesktopGlassSuggestionCard> createState() => _DesktopGlassSuggestionCardState();
-}
-
-class _DesktopGlassSuggestionCardState extends State<_DesktopGlassSuggestionCard> {
-  bool _hover = false;
-  bool _down = false;
-  bool _focus = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final dsh = DshColors.of(context);
-    final scheme = theme.colorScheme;
-    final dark = theme.brightness == Brightness.dark;
-    final base = DshSurfaces.of(context).card;
-    final enabled = widget.onTap != null;
-    final activeFill = !enabled
-        ? base.fill
-        : _down
-        ? Color.alphaBlend(desktopHoverFill(context, pressed: true), base.fill)
-        : _hover
-        ? Color.alphaBlend(desktopHoverFill(context), base.fill)
-        : base.fill;
-    final activeHairline = _focus
-        ? desktopFocusRing(context)
-        : !enabled
-        ? base.hairline
-        : (_hover || _down)
-        ? (dark ? Colors.white.withValues(alpha: 0.14) : scheme.onSurface.withValues(alpha: 0.12))
-        : base.hairline;
-    final style = base.copyWith(
-      fill: activeFill,
-      fallbackFill: activeFill,
-      hairline: activeHairline,
-      hairlineWidth: _focus ? 1.5 : 0.5,
-    );
-    final detail = widget.detail;
-    return Semantics(
-      button: true,
-      enabled: enabled,
-      label: detail == null ? widget.suggestion.label : '${widget.suggestion.label}, $detail',
-      onTap: widget.onTap,
-      excludeSemantics: true,
-      child: MouseRegion(
-        onEnter: enabled ? (_) => setState(() => _hover = true) : null,
-        onExit: (_) => setState(() => _hover = false),
-        child: FocusableActionDetector(
-          enabled: enabled,
-          mouseCursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
-          onShowFocusHighlight: (value) => setState(() => _focus = value),
-          actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.onTap?.call())},
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: enabled ? (_) => setState(() => _down = true) : null,
-            onTapCancel: () => setState(() => _down = false),
-            onTap: enabled
-                ? () {
-                    setState(() => _down = false);
-                    widget.onTap!();
-                  }
-                : null,
-            child: RepaintBoundary(
-              child: Pressable(
-                enabled: enabled,
-                child: GlassSurface(
-                  tier: GlassTier.card,
-                  borderRadius: widget.radius,
-                  style: style,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: SuggestionCardMetrics.desktopPadH,
-                    vertical: SuggestionCardMetrics.desktopPadV,
-                  ),
-                  child: Row(
-                    children: [
-                      DecoratedBox(
-                        decoration: ShapeDecoration(
-                          color: widget.tint.withValues(alpha: dark ? 0.18 : 0.12),
-                          shape: SquircleBorder(
-                            borderRadius: AppShape.radiusSm,
-                            side: BorderSide(
-                              color: widget.tint.withValues(alpha: dark ? 0.28 : 0.16),
-                              width: 0.5,
-                            ),
-                          ),
-                        ),
-                        child: SizedBox.square(
-                          dimension: SuggestionCardMetrics.desktopBadge,
-                          child: Icon(
-                            widget.suggestion.icon,
-                            size: SuggestionCardMetrics.glyph,
-                            color: widget.iconColor,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: SuggestionCardMetrics.badgeGap),
-                      Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              widget.suggestion.label,
-                              maxLines: widget.showDetail && detail != null ? 1 : 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                color: scheme.onSurface,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                            if (widget.showDetail && detail != null) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                detail,
-                                maxLines: widget.detailMaxLines,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(color: dsh.textTertiary),
-                              ),
-                            ],
-                            if (widget.suggestion.source case final source?) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                context.l10n.plugslotsPluginSource(source),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.labelSmall?.copyWith(color: dsh.textTertiary),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// The suggestions as cards: two equal columns edge to edge with the
 /// composer, [SuggestionCardMetrics.gap] apart both ways, each row as tall as
 /// its taller card. Titles wrap to two lines, so large text keeps two columns
@@ -637,10 +449,9 @@ class SuggestionCards extends StatelessWidget {
     if (suggestions.isEmpty) return const SizedBox.shrink();
     return LayoutBuilder(
       builder: (context, constraints) {
-        final desktop = isDesktop;
-        final gap = desktop ? SuggestionCardMetrics.desktopGap : SuggestionCardMetrics.gap;
-        final padH = desktop ? SuggestionCardMetrics.desktopPadH : SuggestionCardMetrics.padH;
-        final badge = desktop ? SuggestionCardMetrics.desktopBadge : SuggestionCardMetrics.badge;
+        const gap = SuggestionCardMetrics.gap;
+        const padH = SuggestionCardMetrics.padH;
+        const badge = SuggestionCardMetrics.badge;
         final preferGrid = DshThemeStyle.of(context).emptyState.suggestionsDisplay == ThemeSuggestionsDisplay.grid;
         final minCell = preferGrid ? 128.0 : SuggestionCardMetrics.minCell;
         final cell = (constraints.maxWidth - gap) / 2;
@@ -892,20 +703,7 @@ class _TipLineState extends State<TipLine> with WidgetsBindingObserver {
       onTapHint: _many ? l10n.viewTipNext : null,
       onTap: _many ? _next : null,
       excludeSemantics: true,
-      child: isDesktop
-          ? (_many
-                ? Tooltip(
-                    message: l10n.viewTipNext,
-                    waitDuration: const Duration(milliseconds: 500),
-                    child: DesktopHover(
-                      onTap: _next,
-                      borderRadius: AppShape.radiusMd,
-                      cursor: SystemMouseCursors.click,
-                      child: content,
-                    ),
-                  )
-                : content)
-          : Material(
+      child: Material(
               type: MaterialType.transparency,
               child: InkWell(
                 onTap: _many ? _next : null,
@@ -972,9 +770,7 @@ class SetupItem extends StatelessWidget {
       onTapHint: onTapHint,
       onTap: onTap,
       excludeSemantics: true,
-      child: isDesktop
-          ? DesktopHover(onTap: onTap, borderRadius: AppShape.radiusSm, cursor: SystemMouseCursors.click, child: body)
-          : Material(
+      child: Material(
               type: MaterialType.transparency,
               child: InkWell(
                 onTap: onTap,

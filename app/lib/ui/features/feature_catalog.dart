@@ -8,7 +8,6 @@ import 'package:dsh_client/dsh_client.dart' show DshGoPanel, PluginBundle;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/dsh_presence.dart' show dshPresenceProvider;
 import '../../l10n/l10n.dart';
 import '../../plugins/native/native_icons.dart';
 import '../../plugins/native/native_model.dart' show NativeCanvas;
@@ -438,7 +437,7 @@ final dshFeaturesAvailableProvider = Provider.autoDispose<bool>((ref) {
   final externalAgent = ref.watch(activeAgentBackendProvider) != null;
   final host = ref.watch(activeHostProvider);
   if (host.isThisComputer && externalAgent && !ref.exists(activeConnectionProvider)) {
-    return ref.watch(dshPresenceProvider).value?.running == true;
+    return false;
   }
   final hasDsh = ref.watch(activeConnectionProvider.select((c) => c.value?.hasDsh));
   return !(hasDsh == false || (externalAgent && hasDsh != true));

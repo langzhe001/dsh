@@ -18,8 +18,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../desktop/dsh_presence.dart';
-import '../desktop/platform.dart';
 import '../l10n/l10n.dart';
 import '../remote/computer/computer_link.dart';
 import '../runtime/local_footprint.dart';
@@ -80,7 +78,7 @@ class SystemAccountBrowser implements AccountBrowser {
   Future<bool> open(Uri url) async {
     // HarmonyOS's url_launcher answers the in-app mode with a developer's toast,
     // and desktop platforms open OAuth directly in the system browser.
-    final modes = Platform.operatingSystem == 'ohos' || isDesktop
+    final modes = Platform.operatingSystem == 'ohos'
         ? const [LaunchMode.externalApplication]
         : const [LaunchMode.inAppBrowserView, LaunchMode.externalApplication];
     for (final mode in modes) {
@@ -110,10 +108,6 @@ final accountEngineStarterProvider = Provider<Future<void> Function()>((ref) {
       if (conn.hasError || link?.status.phase == HostLinkPhase.failed) {
         ref.read(remoteConnectionProvider(HostRef.thisComputer).notifier).retry();
         return;
-      }
-      final presence = ref.read(dshPresenceProvider).value;
-      if (presence != null && presence.installed && !presence.running) {
-        await ref.read(dshPresenceProvider.notifier).start();
       }
     };
   }
@@ -655,12 +649,9 @@ class AccountController extends Notifier<AccountState> {
   Future<void> _start(_Run run) async {
     // Nothing to wait 90 s for: say so at once. (The runtime's state lives
     // as long as the app; without it there is no report to go by.)
-    if (ref.read(defaultHostProvider).isThisComputer) {
-      if (ref.exists(dshPresenceProvider) && ref.read(dshPresenceProvider).value?.installed == false) {
-        _fail(run, const SignInFailure(SignInFailureKind.noRuntime));
-        return;
-      }
-    } else if (ref.exists(localRuntimeProvider) && ref.read(localRuntimeProvider).status.runtimeMissing) {
+    if (!ref.read(defaultHostProvider).isThisComputer &&
+        ref.exists(localRuntimeProvider) &&
+        ref.read(localRuntimeProvider).status.runtimeMissing) {
       _fail(run, const SignInFailure(SignInFailureKind.noRuntime));
       return;
     }

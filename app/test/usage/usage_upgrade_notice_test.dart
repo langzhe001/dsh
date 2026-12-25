@@ -9,8 +9,6 @@
 
 import 'dart:async';
 
-import 'package:dsh_app/desktop/platform.dart';
-import 'package:dsh_app/desktop/ui/desktop_layout_state.dart';
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/runtime/runtime_bridge.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
@@ -30,7 +28,6 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../desktop/support.dart' show FixedFirstRun;
 import '../engine_settings/support.dart' as engine;
 import '../shell/golden_harness.dart';
 import 'support.dart';
@@ -359,23 +356,5 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('desktop first run defers the notice until firstRunDone becomes true', (tester) async {
-      debugDesktop = true;
-      addTearDown(() => debugDesktop = false);
-      await pumpWide(tester, extra: [desktopFirstRunDoneProvider.overrideWith(() => FixedFirstRun(false))]);
-
-      await _wait(tester, const Duration(seconds: 10));
-      expect(find.byKey(_notice), findsNothing);
-      expect(_container(tester).read(usageStatsProvider).noticed, isFalse);
-
-      await _container(tester).read(desktopFirstRunDoneProvider.notifier).finish();
-      await tester.pump();
-      await _wait(tester);
-
-      expect(find.byKey(_notice), findsOneWidget);
-      expect(find.text(appL10n.usageUpgradeNotice), findsOneWidget);
-      expect(_container(tester).read(usageStatsProvider).noticed, isTrue);
-      expect(tester.takeException(), isNull);
-    });
   });
 }

@@ -26,8 +26,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_bits.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
@@ -219,10 +217,8 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
         about = path == null ? primary : '$primary\n${truncateCliPath(path)}';
       }
       Widget actionPill({Key? key, required String label, required bool primary, required VoidCallback onPressed}) =>
-          isDesktop
-          ? _DesktopAgentPillButton(key: key, label: label, primary: primary, onPressed: onPressed)
-          : FormSmallButton(key: key, label: label, onPressed: onPressed);
-      Widget inUseBadge() => isDesktop ? _DesktopInUseBadge(l10n.agentsInUse) : BotTag(l10n.agentsInUse);
+          FormSmallButton(key: key, label: label, onPressed: onPressed);
+      Widget inUseBadge() => BotTag(l10n.agentsInUse);
       Widget? badge;
       final isCurrent = choice == backend.id;
       if (isCurrent && backend.hasWslMatches) {
@@ -265,7 +261,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   ProviderDot(tone),
-                  SizedBox(width: isDesktop ? 8 : 6),
+                  const SizedBox(width: 6),
                   actionPill(
                     key: ValueKey('agent-use-${backend.id}'),
                     label: l10n.agentsUse,
@@ -291,7 +287,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
       actions: const [AgentRescanAction(buttonKey: ValueKey('agents-rescan'))],
       children: [
         // A computer's window has 蜂巢 beside this page already.
-        if (!isDesktop) const HiveEntry(),
+        const HiveEntry(),
         AgentLiveCard(
           live: ref.watch(agentLiveProvider).value ?? snapshot.value?.live ?? const [],
           labelOf: (id) => backends.where((b) => b.id == id).firstOrNull?.label ?? id,
@@ -324,7 +320,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                 title: l10n.agentBackendDsh,
                 subtitle: l10n.agentBackendDshSubtitle,
                 badge: choice == null
-                    ? (isDesktop ? _DesktopInUseBadge(l10n.agentsInUse) : BotTag(l10n.agentsInUse))
+                    ? BotTag(l10n.agentsInUse)
                     : null,
                 trailing: choice != null && hasNativeDsh
                     ? Row(
@@ -332,16 +328,8 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           const ProviderDot(StatusTone.ok),
-                          SizedBox(width: isDesktop ? 8 : 6),
-                          if (isDesktop)
-                            _DesktopAgentPillButton(
-                              key: const ValueKey('agent-use-dsh'),
-                              label: l10n.agentsUse,
-                              primary: true,
-                              onPressed: () => unawaited(useEngine(null)),
-                            )
-                          else
-                            FormSmallButton(
+                          const SizedBox(width: 6),
+                          FormSmallButton(
                               key: const ValueKey('agent-use-dsh'),
                               label: l10n.agentsUse,
                               onPressed: () => unawaited(useEngine(null)),
@@ -375,15 +363,7 @@ class _AgentsPageState extends ConsumerState<AgentsPage> {
         if (hostView.on) AgentHostCard(host: host),
       ],
     );
-    if (!isDesktop) return page;
-    final theme = Theme.of(context);
-    return Theme(
-      data: theme.copyWith(
-        hoverColor: desktopHoverFill(context),
-        highlightColor: desktopHoverFill(context, pressed: true),
-      ),
-      child: page,
-    );
+    return page;
   }
 }
 
@@ -603,144 +583,5 @@ Future<void> showStartupAgentSheet(BuildContext context, WidgetRef ref) async {
   if (picked != null && picked.id != current) {
     Feel.tick();
     await ref.read(startupAgentProvider.notifier).set(picked.id);
-  }
-}
-
-/// Restrained primary-tinted badge marking the active agent on desktop.
-class _DesktopInUseBadge extends StatelessWidget {
-  const _DesktopInUseBadge(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final dark = theme.brightness == Brightness.dark;
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        color: scheme.primary.withValues(alpha: dark ? 0.18 : 0.10),
-        shape: RoundedSuperellipseBorder(
-          borderRadius: AppShape.radiusXs,
-          side: BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.32 : 0.18), width: 0.5),
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-        child: Text(
-          text,
-          textScaler: TextScaler.noScaling,
-          style: theme.textTheme.labelSmall?.copyWith(
-            color: scheme.primary,
-            fontWeight: FontWeight.w500,
-            height: 1.2,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Compact desktop action pill (`用它聊天` / `安装`) with subtle hover fill,
-/// hairline border, focus ring, and click cursor isolated in a [RepaintBoundary].
-class _DesktopAgentPillButton extends StatefulWidget {
-  const _DesktopAgentPillButton({
-    super.key,
-    required this.label,
-    required this.primary,
-    required this.onPressed,
-  });
-
-  final String label;
-  final bool primary;
-  final VoidCallback onPressed;
-
-  @override
-  State<_DesktopAgentPillButton> createState() => _DesktopAgentPillButtonState();
-}
-
-class _DesktopAgentPillButtonState extends State<_DesktopAgentPillButton> {
-  bool _hover = false;
-  bool _down = false;
-  bool _focus = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final dark = theme.brightness == Brightness.dark;
-    final Color fill;
-    final Color border;
-    final Color foreground;
-    if (widget.primary) {
-      fill = scheme.primary.withValues(
-        alpha: _down
-            ? (dark ? 0.30 : 0.20)
-            : _hover
-            ? (dark ? 0.24 : 0.15)
-            : (dark ? 0.15 : 0.09),
-      );
-      border = _focus
-          ? desktopFocusRing(context)
-          : scheme.primary.withValues(alpha: _hover ? (dark ? 0.42 : 0.28) : (dark ? 0.28 : 0.18));
-      foreground = scheme.primary;
-    } else {
-      final base = desktopWell(context);
-      fill = _down
-          ? Color.alphaBlend(desktopHoverFill(context, pressed: true), base)
-          : _hover
-          ? Color.alphaBlend(desktopHoverFill(context), base)
-          : base;
-      border = _focus ? desktopFocusRing(context) : DshSurfaces.of(context).card.hairline;
-      foreground = scheme.onSurface;
-    }
-    return Semantics(
-      button: true,
-      label: widget.label,
-      onTap: widget.onPressed,
-      excludeSemantics: true,
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hover = true),
-        onExit: (_) => setState(() => _hover = false),
-        child: FocusableActionDetector(
-          mouseCursor: SystemMouseCursors.click,
-          onShowFocusHighlight: (value) => setState(() => _focus = value),
-          actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.onPressed())},
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (_) => setState(() => _down = true),
-            onTapCancel: () => setState(() => _down = false),
-            onTap: () {
-              setState(() => _down = false);
-              widget.onPressed();
-            },
-            child: RepaintBoundary(
-              child: AnimatedContainer(
-                duration: AppMotion.of(context, AppMotion.quick),
-                curve: AppMotion.std,
-                constraints: const BoxConstraints(minHeight: 28),
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
-                decoration: ShapeDecoration(
-                  color: fill,
-                  shape: StadiumBorder(side: BorderSide(color: border, width: _focus ? 1.5 : 0.5)),
-                ),
-                child: Center(
-                  widthFactor: 1,
-                  child: Text(
-                    widget.label,
-                    maxLines: 1,
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      color: foreground,
-                      fontWeight: FontWeight.w500,
-                      height: 1.2,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }

@@ -4,8 +4,6 @@ import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
-import '../../desktop/ui/desktop_layout_state.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/agents_state.dart' show selectConversation;
@@ -27,14 +25,7 @@ Future<void> openHiveSession(
 }) async {
   void show() {
     if (!navigator.mounted) return;
-    if (isDesktop) {
-      final desktopSection = ref.context.mounted ? ref.read(desktopSectionProvider.notifier) : null;
-      navigator.popUntil((route) => route.isFirst);
-      // 对话 is another part of a computer's window.
-      desktopSection?.show(DesktopSection.chat);
-    } else {
-      unawaited(navigator.push(hiveConversationRoute(from)));
-    }
+    unawaited(navigator.push(hiveConversationRoute(from)));
   }
 
   final session = cell.session, host = model.devices[cell.device];

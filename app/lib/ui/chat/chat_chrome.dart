@@ -12,7 +12,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../desktop/platform.dart';
 import '../../state/settings_state.dart';
 import '../common/progressive_blur.dart';
 import '../common/ui_trace.dart';
@@ -102,16 +101,13 @@ class ChatChrome extends StatelessWidget {
   /// status bar while the header is aside ([typing]). On desktop [ChatLayout]
   /// starts the body slot directly below the header bar so scrolled content
   /// never collides with the floating header pills.
-  static double headerHeightOf(BuildContext context, {required bool typing}) => typing
-      ? MediaQuery.paddingOf(context).top + AppSpace.sm
-      : isDesktop
-      ? AppSpace.sm
-      : ChatHeader.heightOf(context);
+  static double headerHeightOf(BuildContext context, {required bool typing}) =>
+      typing ? MediaQuery.paddingOf(context).top + AppSpace.sm : ChatHeader.heightOf(context);
 
   @override
   Widget build(BuildContext context) {
     return CustomMultiChildLayout(
-      delegate: ChatLayout(edges.veilHeight, desktop: isDesktop && !aside),
+      delegate: ChatLayout(edges.veilHeight),
       children: [
         LayoutId(id: _Slot.body, child: RepaintBoundary(child: body)),
         LayoutId(id: _Slot.pluginOverlay, child: pluginOverlay),

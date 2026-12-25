@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'desktop/ui/mac_window_insets.dart';
 import 'l10n/l10n.dart';
 import 'performance/performance_state.dart';
 import 'performance/refresh_rate.dart';
@@ -346,11 +345,9 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
                 fit: StackFit.expand,
                 children: [
                   LaunchUnder(
-                    child: MacWindowInsets(
-                      child: Platform.operatingSystem == 'ohos'
-                          ? EasedKeyboardInset(child: MirroredSideInsets(child: child!))
-                          : MirroredSideInsets(child: child!),
-                    ),
+                    child: Platform.operatingSystem == 'ohos'
+                        ? EasedKeyboardInset(child: MirroredSideInsets(child: child!))
+                        : MirroredSideInsets(child: child!),
                   ),
                   const LaunchLayer(),
                 ],
