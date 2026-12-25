@@ -12,18 +12,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
-import io.github.ccch1mneyyy.dsh_app.phone.DiagnosticsTool
 import io.github.ccch1mneyyy.dsh_app.root.RootAccessGate
-import io.github.ccch1mneyyy.dsh_app.root.RootController
 import org.json.JSONArray
 import org.json.JSONObject
-import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillStore
-import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillValidation
-import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillProblem
-import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillRoute
 import java.io.File
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
@@ -348,7 +340,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 finally { closing?.close() }
                 val publishError = runCatching {
                     SafSharePrefs.notifyRootsChanged(app)
-                    RootController.peek()?.onProfileChanged() ?: RootAccessGate.peek()?.refresh()
+                    RootAccessGate.peek()?.refresh()
                     emitStatus()
                 }.exceptionOrNull()
                 main.post { onDone(error ?: publishError) }
@@ -487,18 +479,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
 
     @Synchronized internal fun clearServiceRecovery() = serviceRecovery.clear()
 
-    // The attached Flutter engine owns collection; detaching it revokes only its callback.
-    @Volatile private var diagnosticsRefresh: (() -> Boolean)? = null
-    val diagnosticsTool = DiagnosticsTool {
-        val callback = diagnosticsRefresh ?: throw DiagnosticsTool.Failure("diagnostics_unavailable")
-        callback() && diagnosticsRefresh === callback
-    }
-
-    @Synchronized internal fun attachDiagnosticsRefresh(callback: () -> Boolean) { diagnosticsRefresh = callback }
-    @Synchronized internal fun detachDiagnosticsRefresh(callback: () -> Boolean) {
-        if (diagnosticsRefresh === callback) diagnosticsRefresh = null
-    }
-
     /**
      * Writes the app's diagnostics snapshot where the engine's agent can read it
      * (`$DSH_HOME/dsh-app/diagnostics.md`). A few KB on the platform thread, after the
@@ -509,7 +489,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         if (safShare.state.runtimeBlocked || !installer.isCurrent()) null
         else {
             val file = GuestSetup.writeDiagnostics(installer.rootfs, markdown, safe = currentModeSafe(), manual = manual)
-            diagnosticsTool.published(collectedAt, sections, manual)
             mapOf("path" to file.absolutePath, "bytes" to file.length())
         }
     } catch (_: Exception) {
@@ -519,7 +498,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
     fun stop() {
         synchronized(this) {
             serviceRecovery.clear()
-            phoneSkillStoppedGeneration = maxOf(phoneSkillStoppedGeneration, runGen)
         }
         managedSkillGate.stop(runGen)
         val intent = Intent(app, DshService::class.java).setAction(DshService.ACTION_STOP)
@@ -542,149 +520,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
 
     internal fun cancelManagedSkill(owner: ManagedSkillOwner, requestId: String? = null) {
         managedSkills.cancel(owner, requestId)
-    }
-
-    /** Original Runtime/root captured at the trusted local button request, never after queueing.
-     * This is a read origin, not an invocation or permission to execute a phone action. */
-    internal class PhoneSkillOrigin internal constructor(
-        internal val runtime: RuntimeController,
-        internal val generation: Int,
-        internal val root: File,
-    )
-
-    @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
-        if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
-            phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-
-    // Read-only generation fence for physical action gates; never acquires the Runtime monitor.
-    // The final generation read rejects mixed fields across an unexpected-exit/restart.
-    internal fun phoneSkillOriginCurrent(origin: PhoneSkillOrigin): Boolean =
-        origin.runtime === this && phase == Phase.RUNNING && !runSafe && !resetting &&
-            runGen == origin.generation && stopGen < origin.generation &&
-            phoneSkillStoppedGeneration < origin.generation && runGen == origin.generation
-
-    /** One rootfs owner for native UI mutations, learned-skill reads, reset and publication. */
-    internal fun <T> phoneSkills(origin: PhoneSkillOrigin?, work: (PhoneSkillStore) -> T):
-        CompletableFuture<T> {
-        val result = CompletableFuture<T>()
-        worker.execute {
-            try {
-                if (safShare.state.runtimeBlocked || resetting || origin != null && !phoneSkillOriginCurrent(origin)) {
-                    throw PhoneSkillProblem("unavailable", "Runtime retired.")
-                }
-                val store = PhoneSkillStore(phoneSkillRoot(installer.baseDir), File(app.filesDir, "phone-skills"),
-                    PhoneSkillValidation::clean,
-                    PhoneSkillValidation::redactLegacy)
-                result.complete(work(store))
-            } catch (e: Exception) { result.completeExceptionally(e) }
-        }
-        return result
-    }
-
-    /** Return an exact prepared invocation to this worker even after retirement. A false flag
-     * permits memory-only close, never storage access. No replacement store/root is constructed. */
-    internal fun <T> completePhoneSkill(origin: PhoneSkillOrigin, work: (Boolean) -> T): CompletableFuture<T> {
-        val result = CompletableFuture<T>()
-        worker.execute {
-            try { result.complete(work(phoneSkillOriginCurrent(origin))) }
-            catch (e: Exception) { result.completeExceptionally(e) }
-        }
-        return result
-    }
-
-    /** Uses the existing rootfs worker. The only descriptor input is the native reviewed table;
-     * private UI/JSON never supplies it. An empty table has no executable App registration.
-     * Caller keeps this same origin for pending/claim checks, outside registry/Tasks locks. */
-    internal fun readPhoneSkillBundle(origin: PhoneSkillOrigin, name: String, revision: String?,
-        descriptors: Map<String, PhoneSkillRoute.Descriptor>,
-        onDone: (PhoneSkillBundleReader.Read) -> Unit) {
-        val reviewed = java.util.Collections.unmodifiableMap(LinkedHashMap(descriptors))
-        worker.execute {
-            val result = if (!phoneSkillOriginCurrent(origin)) {
-                PhoneSkillBundleReader.Read.Rejected(PhoneSkillBundleReader.Reason.UNAVAILABLE)
-            } else PhoneSkillBundleReader.read(origin.root, name, revision, reviewed)
-            main.post {
-                onDone(if (phoneSkillOriginCurrent(origin)) result
-                    else PhoneSkillBundleReader.Read.Rejected(PhoneSkillBundleReader.Reason.UNAVAILABLE))
-            }
-        }
-    }
-
-    /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
-    internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
-        val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-        if (origin == null) {
-            val result = PhoneSkillInstallResult.Refused.STALE
-            write.finish(result)
-            main.post { onDone(result) }
-            return
-        }
-        try { worker.execute {
-            fun current(): Boolean = phoneSkillOriginCurrent(origin)
-            var result: PhoneSkillInstallResult? = null
-            try {
-                val bundle = write.bundle
-                result = if (bundle == null) PhoneSkillInstaller.install(origin.root, write.document,
-                    canStage = { synchronized(this) { current() && write.canStage() } },
-                    beginCommit = { synchronized(this) { current() && write.beginCommit() } },
-                ) else when (val saved = PhoneSkillBundleInstaller.install(origin.root, bundle,
-                    canStage = { synchronized(this) { current() && write.canStage() } },
-                    beginCommit = { synchronized(this) { current() && write.beginCommit() } },
-                )) {
-                    is PhoneSkillBundleInstaller.Result.Saved -> PhoneSkillInstallResult.BundleSaved(saved.identity)
-                    is PhoneSkillBundleInstaller.Result.Unverified -> PhoneSkillInstallResult.BundleUnverified(
-                        saved.identity, saved.publication, saved.code)
-                    PhoneSkillBundleInstaller.Result.Refused.STALE -> PhoneSkillInstallResult.Refused.STALE
-                    PhoneSkillBundleInstaller.Result.Refused.NO_HOME -> PhoneSkillInstallResult.Refused.NO_HOME
-                    PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
-                    PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
-                }
-            } finally {
-                // Physical completion precedes any UI callback. A permit already consumed is
-                // not proof of zero publication when the operation fails without a result.
-                val finished = result ?: write.bundle?.takeIf { write.phase() == PhoneSkillWrite.Phase.COMMITTING }?.let {
-                    PhoneSkillInstallResult.BundleUnverified(it.identity, PhoneSkillBundleInstaller.Publication.UNKNOWN,
-                        PhoneSkillBundleInstaller.Verification.VERIFICATION_UNAVAILABLE)
-                } ?: PhoneSkillInstallResult.Refused.IO
-                write.finish(finished)
-                main.post { onDone(finished) }
-            }
-        } } catch (_: java.util.concurrent.RejectedExecutionException) {
-            // Submission failed: this job cannot enter the reader/installer.
-            val result = PhoneSkillInstallResult.Refused.IO
-            write.finish(result)
-            main.post { onDone(result) }
-        }
-    }
-
-    /** Original worker/root only. Completion runs in the physical job's finally, NOT on main.
-     * The caller clears its Receipt pin there before separately delivering UI callbacks. */
-    internal fun checkPhoneSkillSave(binding: PhoneSkillWrite.SaveBinding,
-        publication: PhoneSkillBundleInstaller.Publication, onDone: (PhoneSkillInstallResult) -> Unit) {
-        fun unverified(code: PhoneSkillBundleInstaller.Verification) =
-            PhoneSkillInstallResult.BundleUnverified(binding.identity, publication, code)
-        try { worker.execute {
-            var result: PhoneSkillInstallResult = unverified(PhoneSkillBundleInstaller.Verification.VERIFICATION_UNAVAILABLE)
-            try {
-                val origin = binding.origin
-                result = if (origin == null || !phoneSkillOriginCurrent(origin)) {
-                    unverified(PhoneSkillBundleInstaller.Verification.ORIGIN_UNAVAILABLE)
-                } else {
-                    val identity = binding.identity
-                    val read = PhoneSkillBundleReader.read(origin.root, identity.name, identity.revision, binding.descriptors)
-                    when {
-                        !phoneSkillOriginCurrent(origin) -> unverified(PhoneSkillBundleInstaller.Verification.ORIGIN_UNAVAILABLE)
-                        read is PhoneSkillBundleReader.Read.Accepted && PhoneSkillBundleInstaller.matches(identity, read) ->
-                            PhoneSkillInstallResult.BundleSaved(identity)
-                        read is PhoneSkillBundleReader.Read.Rejected && read.reason == PhoneSkillBundleReader.Reason.IO ->
-                            unverified(PhoneSkillBundleInstaller.Verification.VERIFICATION_UNAVAILABLE)
-                        else -> unverified(PhoneSkillBundleInstaller.Verification.BUNDLE_INVALID)
-                    }
-                }
-            } finally { onDone(result) }
-        } } catch (_: java.util.concurrent.RejectedExecutionException) {
-            onDone(unverified(PhoneSkillBundleInstaller.Verification.ORIGIN_UNAVAILABLE))
-        }
     }
 
     internal fun attachManagedSkillOwner(): ManagedSkillOwner {
@@ -740,9 +575,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 noteDns(GuestSetup.writeResolvConf(app, installer.rootfs), DnsConfigSource.START)
                 val storage = pendingPhoneStorage && PhoneStorage.isGranted(app) && PhoneStorage.binds().isNotEmpty()
                 PhoneStorage.syncShortcut(installer.rootfs, storage)
-                // Phone control: bridge up and guest files written before DSH starts; off in safe mode.
-                val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
-                RootController.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
                 val searchOverlay = !safe && SessionSearchGuest.writeFiles(installer.rootfs)
                 if (!safe && !searchOverlay) {
                     log("[dsh-app] message search overlay not written; searching matches titles only", "system")
@@ -817,22 +649,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     }
                 } ?: run {
                     launchStore?.close()
-                    PhoneControl.peek()?.onEngineStopped()
-                    RootController.peek()?.onEngineStopped()
                     return@execute
                 }
                 timeline.spawned()
                 val direct = directEngine()
                 val tawc = tawcEngine()
-                p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
+                p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, false, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                     tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                     // SafeMode.prepare writes its own briefing; leave the original home untouched.
                     if (!safe) GuestSetup.writeAgentsMd(
-                        installer.rootfs, storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
+                        installer.rootfs, storage, false, pendingVisualReplies, actualDirect,
                         nativeLocale = if (AppStrings.isEnglish(app)) "en" else "zh-CN",
                     )
                 }
-                if (phone) PhoneControl.get(app).launched(p.phoneMounted)
             } catch (e: Throwable) {
                 siwcStore?.close()
                 // Keep ownership while the old UID sweep runs, including a
@@ -842,8 +671,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 synchronized(this) {
                     if (gen != runGen) return@execute
                     process = null
-                    PhoneControl.peek()?.onEngineStopped()
-                    RootController.peek()?.onEngineStopped()
                     val failedProcess = launched
                     if (failedProcess != null &&
                         SafePolicy.tawcStartExceptionFailed(e, failedProcess.tawc, failedProcess.tawcLaunchAttempted) &&
@@ -945,7 +772,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         serviceRecovery.clear()
         stopGen = runGen
         resetting = true
-        RootController.peek()?.onProfileChanged() ?: RootAccessGate.peek()?.refresh()
+        RootAccessGate.peek()?.refresh()
         setPhase(Phase.STOPPING)
         worker.execute {
             try {
@@ -989,7 +816,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     resetting = false
                     setPhase(Phase.NOT_INSTALLED)
                 }
-                RootController.peek()?.onProfileChanged() ?: RootAccessGate.peek()?.refresh()
+                RootAccessGate.peek()?.refresh()
                 main.post { onDone(null) }
             } catch (e: Throwable) {
                 log("[dsh-app] reset failed: ${e.message}", "system")
@@ -1004,7 +831,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                         else -> Phase.NOT_INSTALLED
                     })
                 }
-                RootController.peek()?.onProfileChanged() ?: RootAccessGate.peek()?.refresh()
+                RootAccessGate.peek()?.refresh()
                 main.post { onDone(e) }
             }
         }
@@ -1075,7 +902,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                         "disabled ${plan.disable}, enabled ${plan.enable}, settings layer ${if (plan.patchChanged) "restored" else "unchanged"}",
                     "system",
                 )
-                RootController.peek()?.onProfileChanged() ?: RootAccessGate.peek()?.refresh()
+                RootAccessGate.peek()?.refresh()
                 main.post { onDone(plan.toMap(), null) }
             } catch (e: Throwable) {
                 log("[dsh-app] restoring the last good plugin set failed: ${e.message}", "system")
@@ -1110,7 +937,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 if (disabled.isNotEmpty()) {
                     log("[dsh-app] disabled third-party plugin(s) for recovery: ${disabled.joinToString(", ")}", "system")
                 }
-                RootController.peek()?.onProfileChanged() ?: RootAccessGate.peek()?.refresh()
+                RootAccessGate.peek()?.refresh()
                 main.post { onDone(disabled, null) }
             } catch (e: Throwable) {
                 log("[dsh-app] disabling third-party plugins failed: ${e.message}", "system")
@@ -1351,8 +1178,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         log("[dsh-app] DSH is listening at $baseUrl${if (runSafe) " (safe mode)" else ""}", "system")
         timeline.ready()?.let { log(it, "system") }
         setPhase(Phase.RUNNING)
-        PhoneControl.get(app).onEngineReady()
-        RootController.peek()?.onEngineReady()
         val gen = runGen
         main.postDelayed({
             synchronized(this) {
@@ -1367,8 +1192,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             if (source.startupError != null) source.launchDiagnostics.failed("startFailed")
             else if (!expected && stopGen < runGen) source.launchDiagnostics.failed("exit:$code")
             process = null
-            PhoneControl.peek()?.onEngineStopped()
-            RootController.peek()?.onEngineStopped()
             baseUrl = null
             token = null
             healthyAt = null

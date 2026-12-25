@@ -1,6 +1,5 @@
 package io.github.ccch1mneyyy.dsh_app.update.privileged
 
-import io.github.ccch1mneyyy.dsh_app.phone.background.RootProcess
 import io.github.ccch1mneyyy.dsh_app.root.RootAccessGate
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArraySet
@@ -189,7 +188,7 @@ internal class SelfUpdateRoot private constructor(
 
         fun connect(
             isUnlocked: () -> Boolean,
-            spawn: (List<String>) -> Process = RootProcess::startSu,
+            spawn: (List<String>) -> Process = { command -> ProcessBuilder(command).start() },
             initialProbeTimeoutMs: Long = INITIAL_PROBE_TIMEOUT_MS,
             gate: RootAccessGate? = null,
         ): SelfUpdateRoot {

@@ -84,7 +84,6 @@ OnboardingStep? initialOnboardingStep({
     final connected = hasApiKey || hasCustomProvider || prefs.keySkipped;
     return switch (resume) {
       SetupStep.appearance => OnboardingStep.appearance,
-      SetupStep.access => OnboardingStep.access,
       SetupStep.connect when !connected => OnboardingStep.apiKey,
       _ => needsRuntime ? OnboardingStep.finishing : null,
     };
@@ -244,11 +243,6 @@ class _RootGateState extends ConsumerState<RootGate> {
   }
 
   void _afterAppearance() {
-    unawaited(_prefs.setSetupStep(SetupStep.access));
-    _goTo(OnboardingStep.access);
-  }
-
-  void _afterAccess() {
     final connected = ref.read(hasModelAccessProvider) || ref.read(onboardingPrefsProvider).keySkipped;
     if (connected) return _finishBeside();
     unawaited(_prefs.setSetupStep(SetupStep.connect));
@@ -336,7 +330,6 @@ class _RootGateState extends ConsumerState<RootGate> {
     if (saved == null) return;
     _beside = switch (_step) {
       OnboardingStep.appearance ||
-      OnboardingStep.access ||
       OnboardingStep.apiKey ||
       OnboardingStep.finishing => true,
       _ => false,
@@ -458,7 +451,6 @@ class _RootGateState extends ConsumerState<RootGate> {
           beside: _beside,
           onLocal: _chooseRuntime ? _chooseLocal : null,
           onAppearanceDone: _afterAppearance,
-          onAccessDone: _afterAccess,
           onFinished: _afterFinishing,
           onRemote: _useRemote,
           onWelcomeDone: () {

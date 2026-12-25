@@ -18,11 +18,9 @@ import '../../state/connection_state.dart';
 import '../../state/engine_settings_state.dart';
 import '../../state/features_state.dart';
 import '../../state/hosts_state.dart';
-import '../../state/phone_state.dart';
 import '../../state/plugins_state.dart';
 import '../../state/sessions_state.dart';
 import '../../state/settings_state.dart';
-import '../../state/system_actions_state.dart';
 import '../../state/ui_mode_state.dart';
 import '../../state/update_state.dart';
 import '../common/ask_ai.dart';
@@ -36,8 +34,6 @@ import '../engine_settings/web_search_page.dart';
 import 'media_settings_page.dart';
 import '../features/feature_format.dart' show permissionName;
 import '../features/permission_page.dart';
-import '../phone/phone_control_screen.dart';
-import '../phone/system_actions_page.dart';
 import '../plugins/native/native_settings_items.dart';
 import '../plugins/plugins_screen.dart';
 import '../plugins/seats/plugin_settings_tiles.dart';
@@ -67,7 +63,6 @@ import 'privacy_page.dart';
 import 'index/spot_anchor.dart' show SpotFocus;
 import 'search/settings_search_page.dart';
 import 'settings_widgets.dart';
-import 'system_access_page.dart';
 import 'voice_settings_page.dart';
 
 /// One hue per group on the hub: rows of a group share it.
@@ -116,7 +111,6 @@ class SettingsScreen extends ConsumerWidget {
     final colors = DshColors.of(context);
     final notifier = ref.read(settingsProvider.notifier);
     final android = !desktop && ref.watch(androidSystemFeaturesProvider);
-    final ios = !desktop && ref.watch(operatingSystemProvider) == 'ios';
     final uiMode = ref.watch(uiModeProvider.select((s) => s.mode));
     final host = ref.watch(activeHostProvider);
     Widget? text(String? value, {Color? color}) =>
@@ -128,14 +122,6 @@ class SettingsScreen extends ConsumerWidget {
         ? (replyPrefsSummary(ref) == null ? l10n.commonNotSet : l10n.hubValueSet)
         : null;
     // 能力.
-    final phone = android || ios ? ref.watch(phoneProvider) : null;
-    final phoneValue = phone == null || !phone.loaded || !phone.status.ready
-        ? null
-        : !phone.status.enabled
-        ? l10n.hubValueOff
-        : (ios ? phone.status.bridgeListening : phone.status.a11y.ok)
-        ? l10n.pluginsTurnedOn
-        : l10n.hubValueOneStep;
     final plugins = ref.watch(installedPluginsProvider.select((s) => s.value?.length));
     // Read only once the host's settings are at hand: the hub asks for nothing.
     final search = ref.exists(engineSettingsProvider) ? ref.watch(engineSettingsProvider).value : null;
@@ -212,25 +198,6 @@ class SettingsScreen extends ConsumerWidget {
         SettingsSection(
           title: l10n.hubGroupCapabilities,
           children: [
-            if (!desktop)
-              if (android || ios)
-                SettingsTile(
-                  icon: AppIcons.phoneControl,
-                  tint: SettingsHues.abilities,
-                  spot: SettingsIndex.entry(SettingsPageId.phone),
-                  value: text(phoneValue, color: phoneValue == l10n.hubValueOneStep ? colors.warning : null),
-                  onTap: () => _push(context, const PhoneControlScreen()),
-                )
-              else
-                SettingsTile(
-                  icon: AppIcons.phoneControl,
-                  tint: SettingsHues.abilities,
-                  spot: SettingsIndex.entry(SettingsPageId.systemActions),
-                  value: text(
-                    ref.watch(systemActionsProvider.select((s) => s.enabled)) ? l10n.pluginsTurnedOn : l10n.hubValueOff,
-                  ),
-                  onTap: () => _push(context, const SystemActionsPage()),
-                ),
             if (!desktop) ...nativeSettingsItems(context, ref, groups: const ['phone'], tint: SettingsHues.abilities),
             SettingsTile(
               icon: AppIcons.webSearch,
@@ -344,12 +311,6 @@ class SettingsScreen extends ConsumerWidget {
                   color: exempt == false ? colors.warning : null,
                 ),
                 onTap: () => _push(context, const BackgroundGuidePage()),
-              ),
-              SettingsTile(
-                icon: AppIcons.systemAccess,
-                tint: SettingsHues.general,
-                spot: SettingsIndex.entry(SettingsPageId.systemAccess),
-                onTap: () => _push(context, const SystemAccessPage()),
               ),
             ],
             SettingsTile(

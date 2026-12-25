@@ -24,7 +24,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart' show WebViewPlatform;
 
 import '../../state/hosts_state.dart';
-import '../../state/root_state.dart';
 import '../../state/sessions_state.dart';
 import '../../ui_config/ui_config_ignores.dart' show uiHostKey;
 import '../../update/version.dart' show AppVersion;
@@ -616,7 +615,7 @@ bool? debugNativeCanvasWebView;
 /// `micro` (drawn in Flutter), what the platform reports, and supported v1.5
 /// capabilities (`hooks`, `before-send`, `attach`, `prompt`, `open-params`,
 /// plus `canvas` when [nativeCanvasWebViewSupported] is true). `host-root` is
-/// offered only on the phone's own engine while its Root is unlocked.
+/// never offered: the host-root channel is excluded from this build.
 final nativeCapabilityDiscoveryProvider = FutureProvider.autoDispose<void>((ref) async {
   final plugins = ref.watch(nativeContributionsProvider).plugins.where((p) => p.native).toList(growable: false);
   final declarations = plugins.expand((p) => p.capabilities).toSet();
@@ -626,10 +625,6 @@ final nativeCapabilityDiscoveryProvider = FutureProvider.autoDispose<void>((ref)
   final hasV15Surface = plugins.any((p) => p.hasV15Surface);
 
   final media = declarations.any({'audio', 'voice', 'micro', 'overlay'}.contains);
-  final hostRoot =
-      declarations.contains('host-root') &&
-      ref.watch(activeHostProvider.select((h) => h.isLocal)) &&
-      ref.watch(localRootUnlockedProvider);
   final bridge = ref.watch(nativeBridgeProvider);
   // Establish both dependencies before awaiting: a host switch can dispose this
   // discovery while either platform probe is still pending.
@@ -643,7 +638,6 @@ final nativeCapabilityDiscoveryProvider = FutureProvider.autoDispose<void>((ref)
     if (media) 'micro',
     ...mediaFeatures,
     if (fileSupported) 'files',
-    if (hostRoot) 'host-root',
     if ((isV15Bridge || declarations.contains('canvas')) && nativeCanvasWebViewSupported) 'canvas',
     if (isV15Bridge || declarations.contains('hooks')) 'hooks',
     if (isV15Bridge || declarations.contains('before-send')) 'before-send',

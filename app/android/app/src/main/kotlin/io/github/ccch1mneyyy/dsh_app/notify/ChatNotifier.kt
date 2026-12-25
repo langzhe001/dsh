@@ -213,18 +213,6 @@ class ChatNotifier(private val app: Context) {
             .setGroup(tag)
             .setContentIntent(openIntent(post, tag, id))
         plan.category?.let(builder::setCategory)
-        // The floating pet is out and its bubble says 做完了 (never silences failed or attention).
-        if (!isReveal && !processing) {
-            io.github.ccch1mneyyy.dsh_app.pet.ResultSilence.apply(
-                builder = builder,
-                group = tag,
-                attention = post.attention,
-                sessionId = post.sessionId,
-                kind = post.kind,
-                context = app,
-                channelId = channel,
-            )
-        }
         // Approval buttons, in the approval card's order; not on the lock screen.
         if (!processing) {
             if (post.canApprove) actions[tag to id] = ActionEntry(post, postedAt) else actions.remove(tag to id)

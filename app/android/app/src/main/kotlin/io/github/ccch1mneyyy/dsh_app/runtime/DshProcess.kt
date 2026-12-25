@@ -5,7 +5,6 @@ import android.os.Process as AndroidProcess
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -62,9 +61,6 @@ class DshProcess(
     @Volatile var startupTokenTimedOut: Boolean = false
         private set
 
-    /** The launch command got the phone-control overlay (see [PhoneGuest.launchArg]). */
-    var phoneMounted: Boolean = false
-        private set
 
     /** Actual method for this process, fixed before it can be spawned. Safe mode stays proot. */
     var direct: Boolean = false
@@ -158,16 +154,13 @@ class DshProcess(
             } else {
                 val selected = SafeMode.profileArg(arg, safe)
                 if (selected != null) profileSelected = true
-                // Phone control: add its --patch overlay to `dsh web` (never in safe mode).
-                val withPhone = if (phone && !safe && !phoneMounted) PhoneGuest.launchArg(selected ?: arg) else null
-                if (withPhone != null) phoneMounted = true
-                val withSearch = if (searchPending) SessionSearchGuest.launchArg(withPhone ?: selected ?: arg) else null
+                val withSearch = if (searchPending) SessionSearchGuest.launchArg(selected ?: arg) else null
                 if (withSearch != null) searchPending = false
-                val withAuth = if (authPending) AppAuthGuest.launchArg(withSearch ?: withPhone ?: selected ?: arg) else null
+                val withAuth = if (authPending) AppAuthGuest.launchArg(withSearch ?: selected ?: arg) else null
                 if (withAuth != null) authPending = false
-                val withSpeech = if (speechPending) SpeechGuest.launchArg(withAuth ?: withSearch ?: withPhone ?: selected ?: arg) else null
+                val withSpeech = if (speechPending) SpeechGuest.launchArg(withAuth ?: withSearch ?: selected ?: arg) else null
                 if (withSpeech != null) speechPending = false
-                argv += expand(withSpeech ?: withAuth ?: withSearch ?: withPhone ?: selected ?: arg)
+                argv += expand(withSpeech ?: withAuth ?: withSearch ?: selected ?: arg)
             }
         }
         check(!safe || profileSelected) { "safe mode: this runtime's launch command has no `dsh web` to replace" }

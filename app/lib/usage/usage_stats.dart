@@ -12,7 +12,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/l10n.dart';
-import '../phone/phone_channel.dart';
 import 'usage_ledger.dart';
 import 'usage_net.dart';
 import 'usage_v4_ledger.dart';
@@ -61,11 +60,6 @@ final usageResumesProvider = Provider<VoidCallback Function(VoidCallback onResum
   (ref) =>
       (onResume) => AppLifecycleListener(onResume: onResume).dispose,
 );
-
-/// A phone control task began between [before] and [now]: a new number, or
-/// active again.
-bool phoneTaskStarted(PhoneTaskStatus before, PhoneTaskStatus now) =>
-    now.active && (!before.active || (now.id != null && now.id != before.id));
 
 class UsageStatsController extends Notifier<UsageStatsState> {
   static const enabledKey = 'usage_stats_enabled';

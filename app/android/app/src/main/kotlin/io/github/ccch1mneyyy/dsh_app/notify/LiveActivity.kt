@@ -10,8 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
@@ -24,12 +22,7 @@ import android.util.Log
 import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
-import io.github.ccch1mneyyy.dsh_app.pet.PetOverlay
-import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneNotificationMarker
-import io.github.ccch1mneyyy.dsh_app.phone.a11y.IconPainter
-import io.github.ccch1mneyyy.dsh_app.phone.a11y.StatusLines
-import io.github.ccch1mneyyy.dsh_app.runtime.DshService
 import io.github.ccch1mneyyy.dsh_app.runtime.VendorSettings
 import io.github.ccch1mneyyy.dsh_app.theme.ThemeAccent
 
@@ -128,7 +121,7 @@ internal fun computeLiveStatus(
 }
 
 /**
- * Pure island-support calculation for phone control's 「用系统灵动岛显示」 switch.
+ * Pure island-support calculation for the live activity.
  * Never hardcode-excludes Pixel, Samsung One UI 8+, or Global vivo OriginOS 6 when [canPromote] is true.
  */
 internal fun computeIslandSupport(
@@ -181,8 +174,8 @@ internal fun formatLiveExpandedBody(
 }
 
 /**
- * The live activity: one ongoing notification (channel [CHANNEL], id [ID]) while DSH works, waits
- * on the person or drives the phone, asking Android 16 to promote it to a Live Update: the status
+ * The live activity: one ongoing notification (channel [CHANNEL], id [ID]) while DSH works or
+ * waits on the person, asking Android 16 to promote it to a Live Update: the status
  * bar chip, the top of the shade, the lock screen. HyperOS 3.1+, ColorOS 16, MagicOS 10, Pixel,
  * One UI 8+, and QPR1+ Global OriginOS draw promoted notifications in their islands/chips;
  * HyperOS's focus template rides along where SystemUI takes it ([XiaomiFocus]).
@@ -248,10 +241,6 @@ object LiveActivity {
     private var posted = true
     private var postedAt = 0L
     private var holdScheduled = false
-    private var phoneTask = 0L
-    private var phoneSince = 0L
-    private var portraitKey: String? = null
-    private var portrait: Bitmap? = null
 
     // Shared across main (BroadcastReceiver) and live thread.
     private val approvalLock = Any()
@@ -261,16 +250,12 @@ object LiveActivity {
     private val unlockLock = Any()
     private var unlockReceiver: BroadcastReceiver? = null
 
-    /** The app DSH works in and its icon as the island shows it (the floating bar found it; [setPhoneIcon]). */
-    @Volatile private var phoneIcon: Pair<String, Bitmap>? = null
 
     /** Whether the phone's own island shows the live activity; null until checked ([islandShows]). */
     @Volatile private var island: Boolean? = null
     @Volatile private var islandAt = 0L
     @Volatile private var islandChecking = false
 
-    /** Told (on the live thread) when [islandShows] changes. */
-    @Volatile var islandListener: (() -> Unit)? = null
 
     private val applyNow = Runnable { apply() }
     private val holdCancel = Runnable {
@@ -283,8 +268,8 @@ object LiveActivity {
     }
 
     /**
-     * Dart's part: whether the live activity is on ([enabled], kept for phone control while no
-     * engine runs), the pet pack the pictures come from, what the agent is doing (null: nothing),
+     * Dart's part: whether the live activity is on ([enabled]), the pack id Dart still sends
+     * (unused since the pet was removed), what the agent is doing (null: nothing),
      * and [forceRefresh] (invalidates caches and reposts immediately even if content matches).
      */
     fun update(
@@ -316,21 +301,6 @@ object LiveActivity {
         handler.post { apply(explicitClear = true) }
     }
 
-    /**
-     * A brought pet's files changed (imported again, removed): its cached portrait is stale though
-     * its id isn't. Drawn again from the files, and a post showing it is redone. Any thread.
-     */
-    fun forgetPack(context: Context, pack: String) {
-        val ctx = attach(context)
-        handler.post {
-            if (portraitKey?.startsWith("$pack/") != true) return@post
-            portraitKey = null
-            portrait = null
-            // The post carries the old picture; the same content would not be posted again.
-            shownKey = null
-            refresh(ctx)
-        }
-    }
 
     /** Something it shows changed: post the latest within [MIN_GAP_MS] of the last post (or now if [immediate]). Any thread. */
     fun refresh(context: Context, immediate: Boolean = false) {
@@ -383,24 +353,6 @@ object LiveActivity {
         return island == true
     }
 
-    /**
-     * For the phone-control settings page: `vendor` (this phone has an island or promoted chip the
-     * live activity can use) and `shows` (it does now). Call off the main thread.
-     */
-    fun islandSupport(context: Context): Map<String, Any?> {
-        val ctx = attach(context)
-        val canPost = canPromote(ctx)
-        val focusAllowed = XiaomiFocus.allowed(ctx)
-        val (hasIsland, shows) = computeIslandSupport(
-            vendor = VendorSettings.vendorOf(Build.MANUFACTURER, Build.BRAND),
-            canPromote = canPost,
-            focusAllowed = focusAllowed,
-            enabled = enabled(ctx),
-            posts = posts(ctx),
-        )
-        updateIslandCache(shows)
-        return mapOf("vendor" to hasIsland, "shows" to shows)
-    }
 
     private fun checkIsland(ctx: Context, fresh: Boolean = false): Boolean {
         val (_, shows) = computeIslandSupport(
@@ -419,26 +371,9 @@ object LiveActivity {
         islandChecking = false
         if (island != shows) {
             island = shows
-            islandListener?.invoke()
-        }
+            }
     }
 
-    /**
-     * The icon of the app DSH works in ([label]), as the floating bar draws it: a rounded square,
-     * for the island. Any thread; drawn once per app.
-     */
-    fun setPhoneIcon(context: Context, label: String, icon: Drawable) {
-        if (phoneIcon?.first == label) return
-        val ctx = attach(context)
-        val px = (PORTRAIT_DP * ctx.resources.displayMetrics.density).toInt().coerceIn(96, 256)
-        val bitmap = runCatching {
-            Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888).also { b ->
-                IconPainter().draw(Canvas(b), icon.constantState?.newDrawable(ctx.resources)?.mutate() ?: icon, px / 2f, px / 2f, px.toFloat(), 1f)
-            }
-        }.getOrNull() ?: return
-        phoneIcon = label to bitmap
-        refresh(ctx)
-    }
 
     /** The system page with this app's 「实时活动」 switch (Android 16 QPR1+); check it resolves. */
     fun settingsIntent(context: Context): Intent =
@@ -608,7 +543,7 @@ object LiveActivity {
         }
         checkIsland(ctx, fresh = forced)
         val permitted = enabled(ctx) && (canPromote(ctx) || XiaomiFocus.allowed(ctx))
-        val content = if (permitted) LiveContent.pick(phoneContent(ctx), agent) else null
+        val content = if (permitted) agent else null
         if (content == null) {
             when (decideNullTransition(permitted, explicitClear, shown, fromHoldTimeout)) {
                 LiveNullAction.HOLD -> {
@@ -661,33 +596,6 @@ object LiveActivity {
         if (!content.ending) handler.postDelayed(repost, REFRESH_MS)
     }
 
-    private fun phoneContent(ctx: Context): LiveContent? {
-        val task = PhoneControl.peek()?.liveTask() ?: return null
-        if (task.id != phoneTask) {
-            phoneTask = task.id
-            phoneSince = System.currentTimeMillis()
-        }
-        val title = AppStrings.get(ctx, R.string.phone_running)
-        // 「微信 · 点「发送」」: the line without its 「DSH 正在操作 · 」, after the app.
-        val line = task.line?.let {
-            StatusLines(AppStrings.get(ctx, R.string.phone_waived_status), AppStrings.get(ctx, R.string.phone_acting)).parse(it).text
-        }
-        val chip = AppStrings.get(ctx, if (task.paused) R.string.live_chip_paused else R.string.live_chip_phone)
-        return LiveContent(
-            kind = LiveContent.Kind.PHONE,
-            title = title,
-            text = listOfNotNull(task.app, line).joinToString(" · "),
-            chip = chip,
-            publicText = title,
-            sinceMs = phoneSince,
-            packId = packId,
-            mood = "working",
-            phoneTaskId = task.id,
-            phonePaused = task.paused,
-            iconApp = task.app?.takeIf { it == phoneIcon?.first },
-            focusChip = chip,
-        )
-    }
 
     private fun post(
         ctx: Context,
@@ -698,9 +606,7 @@ object LiveActivity {
     ) {
         val nm = nm(ctx)
         ensureChannel(ctx, nm, localeOverride = c.locale)
-        // Phone control shows the app DSH works in; otherwise the pet doing what the activity says.
-        val picture = c.iconApp?.let { app -> phoneIcon?.takeIf { it.first == app }?.second }
-            ?: c.packId?.let { portraitOf(ctx, it, c.mood) }
+        val picture: Bitmap? = null
         val bodyText = if (processingApproval) {
             AppStrings.getForLocale(ctx, c.locale, R.string.notify_action_processing)
         } else {
@@ -750,21 +656,6 @@ object LiveActivity {
         }
 
         when {
-            c.kind == LiveContent.Kind.PHONE && c.phoneTaskId != null -> {
-                // 暂停 / 继续 first, as on the floating bar; 停止 after it.
-                val pause = PendingIntent.getService(
-                    ctx, ID + 1, DshService.phonePauseIntent(ctx, c.phoneTaskId, !c.phonePaused),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                val pauseLabel = AppStrings.getForLocale(ctx, c.locale, if (c.phonePaused) R.string.live_phone_resume else R.string.live_phone_pause)
-                registerAction(pauseLabel, Notification.Action.Builder(null, PhoneNotificationMarker.label(pauseLabel), pause).build())
-                val stop = PendingIntent.getService(
-                    ctx, ID, DshService.phoneStopIntent(ctx, c.phoneTaskId),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                val stopLabel = AppStrings.getForLocale(ctx, c.locale, R.string.service_stop_phone)
-                registerAction(stopLabel, Notification.Action.Builder(null, PhoneNotificationMarker.label(stopLabel), stop).build())
-            }
             c.canStop && !c.host.isNullOrBlank() && !c.sessionId.isNullOrBlank() -> {
                 val stopLabel = AppStrings.getForLocale(ctx, c.locale, R.string.overlay_stop)
                 val stopPi = liveStopIntent(ctx, c.host, c.sessionId)
@@ -810,10 +701,6 @@ object LiveActivity {
     }
 
     private fun openIntent(ctx: Context, c: LiveContent): PendingIntent {
-        // Phone control: 回到 DSH Go, pausing a task on the person's own screen first.
-        if (c.kind == LiveContent.Kind.PHONE && c.phoneTaskId != null) {
-            return PendingIntent.getService(ctx, ID + 2, DshService.phoneBackIntent(ctx, c.phoneTaskId), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        }
         val session = c.sessionId
         val host = c.host
         if (session != null && host != null) return ChatNotifier(ctx).sessionIntent(session, host, "live", c.eventId, ID)
@@ -891,13 +778,4 @@ object LiveActivity {
         runCatching { ctx.applicationContext.unregisterReceiver(receiver) }
     }
 
-    /** The pet doing what the activity says, in the shade and in HyperOS's island. */
-    private fun portraitOf(ctx: Context, pack: String, mood: String): Bitmap? {
-        val key = "$pack/$mood"
-        if (key == portraitKey) return portrait
-        val px = (PORTRAIT_DP * ctx.resources.displayMetrics.density).toInt().coerceIn(96, 256)
-        portrait = PetOverlay.portrait(pack, mood, px)
-        portraitKey = key
-        return portrait
-    }
 }

@@ -57,9 +57,6 @@ enum SetupStep {
   /// 选择外观.
   appearance,
 
-  /// 想让 DSH Go 帮你做哪些事, and the permissions that takes.
-  access,
-
   /// 连接 DeepSeek.
   connect,
 

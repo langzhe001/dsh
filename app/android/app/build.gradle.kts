@@ -148,9 +148,61 @@ android {
     }
 
     sourceSets {
+        // lz stage C: phone control stays in the tree at its upstream paths for diffs, but no
+        // build compiles it. The same applies to the companion/pet suites removed in stage B
+        // (their Kotlin side) and to the plugin host-root channel. Only the shared core files
+        // named here still compile, in place: Json and the notification marker (notify/runtime),
+        // the ADB key store and the root gate (privileged self-update transports), and the
+        // system-TTS voice plugin (speech). Everything else under those four packages, the
+        // phone assets and the phone/companion resources are excluded from the APK.
+        val stageCKeep = setOf(
+            "phone/Json.kt",
+            "phone/PhoneNotificationMarker.kt",
+            "phone/background/AdbKeyStore.kt",
+            "companion/CompanionVoicePlugin.kt",
+            "root/RootAccessGate.kt",
+        )
+        val stageCTestKeep = setOf("phone/JsonTest.kt", "root/RootAccessGateTest.kt")
+        fun excludeSuites(set: com.android.build.api.dsl.AndroidSourceSet, srcRoot: File, keep: Set<String>) {
+            for (suite in listOf("phone", "companion", "pet", "root")) {
+                srcRoot.resolve(suite).walkTopDown().filter { it.isFile }.forEach { f ->
+                    val rel = f.relativeTo(srcRoot).invariantSeparatorsPath
+                    if (rel !in keep) {
+                        set.java.exclude("io/github/ccch1mneyyy/dsh_app/$rel")
+                        set.java.exclude("kotlin/io/github/ccch1mneyyy/dsh_app/$rel")
+                    }
+                }
+            }
+        }
         getByName("main") {
+            excludeSuites(this, file("src/main/kotlin/io/github/ccch1mneyyy/dsh_app"), stageCKeep)
+            assets.exclude("phone/**")
+            // Phone-skill installers live in runtime/ upstream; they only served phone control.
+            for (name in listOf("PhoneSkillBundleInstaller.kt", "PhoneSkillBundleReader.kt", "PhoneSkillInstaller.kt")) {
+                java.exclude("io/github/ccch1mneyyy/dsh_app/runtime/$name")
+                java.exclude("kotlin/io/github/ccch1mneyyy/dsh_app/runtime/$name")
+            }
+            // Pet-screenshot entry helpers in shortcuts/ upstream; the pet is gone.
+            for (name in listOf("ScreenshotEntry.kt", "ScreenshotFiles.kt")) {
+                java.exclude("io/github/ccch1mneyyy/dsh_app/shortcuts/$name")
+                java.exclude("kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/$name")
+            }
+            res.exclude(
+                "values*/phone_*.xml", "values*/skydive_*.xml", "values*/companion_*.xml",
+                "xml/phone_accessibility_service.xml", "xml-v33/phone_accessibility_service.xml",
+                "xml/companion_*.xml", "layout/companion_widget.xml",
+                "drawable*/companion_widget*", "drawable/ic_pet_*.xml",
+            )
             jniLibs.srcDir(File(tawcrootOut, "jniLibs"))
             jniLibs.srcDir(File(rootPtyOut, "jniLibs"))
+        }
+        getByName("test") {
+            excludeSuites(this, file("src/test/kotlin/io/github/ccch1mneyyy/dsh_app"), stageCTestKeep)
+            resources.exclude("phone/**")
+        }
+        getByName("androidTest") {
+            excludeSuites(this, file("src/androidTest/kotlin/io/github/ccch1mneyyy/dsh_app"), emptySet())
+            excludeSuites(this, file("src/androidTest/java/io/github/ccch1mneyyy/dsh_app"), emptySet())
         }
         getByName("arm64") {
             assets.srcDir(File(runtimeOut, "arm64-v8a/assets"))
@@ -253,7 +305,7 @@ dependencies {
     // 1.23.2 crashed on Snapdragon 8 Elite with Android 16 (SME, onnxruntime#27884).
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
     testImplementation("com.microsoft.onnxruntime:onnxruntime:1.27.0")
-    // Bundled Chinese OCR. SDK statistics disclosed separately; initialization is opt-in per use.
+    // ML Kit (kept): pairing barcode scan initializes it; the OCR callers were phone control (stage C).
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     testImplementation("junit:junit:4.13.2")
     // Android stubs do not implement JSONObject in local JVM upgrade tests.
@@ -262,7 +314,9 @@ dependencies {
     // .tar.xz support for the rootfs bundle.
     implementation("org.tukaani:xz:1.10")
 
-    // 不打扰模式 (phone/background): a shell-uid privileged display via Shizuku or self-ADB.
+    // Privileged self-update transports only (update/privileged): Shizuku and self-ADB.
+    // Stage C removed the Shizuku provider/permission declarations with phone control, so the
+    // Shizuku transport reports unavailable; the API stays for the self-update code path.
     implementation("dev.rikka.shizuku:api:13.1.5")       // MIT
     implementation("dev.rikka.shizuku:provider:13.1.5")  // MIT
     implementation("com.github.MuntashirAkon:libadb-android:3.1.1") // used under its Apache-2.0 option; pulls in spake2-android (LGPL-3.0)

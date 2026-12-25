@@ -156,20 +156,11 @@ List<SearchHit> searchSettings(
 }
 
 const _desktopHiddenPages = <SettingsPageId>{
-  SettingsPageId.phone,
-  SettingsPageId.phoneAppRules,
-  SettingsPageId.phoneAlwaysAllow,
-  SettingsPageId.phoneAndroidShell,
-  SettingsPageId.phoneDnd,
-  SettingsPageId.phoneSkills,
-  SettingsPageId.phoneUnlocks,
-  SettingsPageId.systemActions,
   SettingsPageId.linuxEnvironment,
   SettingsPageId.notifications,
   SettingsPageId.voice,
   SettingsPageId.voiceReading,
   SettingsPageId.background,
-  SettingsPageId.systemAccess,
   SettingsPageId.engine,
 };
 
@@ -177,7 +168,6 @@ bool _hiddenOnDesktop(SettingSpot spot) {
   if (_desktopHiddenPages.contains(spot.page)) return true;
   if (spot.opens case final opens? when _desktopHiddenPages.contains(opens)) return true;
   return spot.id == Spots.phoneFiles.id ||
-      spot.id == Spots.permissionPhoneConfirm.id ||
       spot.id == Spots.webPhoneLayout.id ||
       spot.id == Spots.feelHaptics.id ||
       spot.id == Spots.feelStreamHaptics.id ||

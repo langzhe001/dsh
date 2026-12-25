@@ -27,7 +27,6 @@ import '../engine/diagnostics_export_card.dart';
 import '../engine/engine_screen.dart' show shortRuntimeVersion;
 import '../engine/engine_status.dart';
 import '../shell/page_frame.dart';
-import '../phone/phone_control_screen.dart';
 import '../theme/app_icons.dart';
 import 'settings_widgets.dart';
 import 'direct_engine_settings.dart';
@@ -393,17 +392,6 @@ class _SystemImeDiagnosticsSectionState extends ConsumerState<SystemImeDiagnosti
             InfoRow(
               label: l10n.systemImeCapturedAt,
               value: DateTime.fromMillisecondsSinceEpoch(evidence.capturedAt).toString().split('.').first,
-            ),
-          if (evidence?.code == 'unavailable' && !ohos)
-            SettingsTile(
-              icon: AppIcons.permissions,
-              title: l10n.systemImePermissions,
-              subtitle: l10n.systemImePermissionsHint,
-              onTap: () {
-                _diagnostics.cancelPending();
-                Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const PhoneControlScreen()));
-              },
-              tinted: false,
             ),
           SettingsTile(
             icon: AppIcons.clearAll,

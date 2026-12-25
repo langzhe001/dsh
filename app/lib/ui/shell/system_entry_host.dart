@@ -9,9 +9,6 @@
 //   launcher shortcut  新对话 / 语音输入 → 新对话 (listening) · a recent
 //                      conversation → that conversation, on its host
 //   Quick Settings     新对话
-//   pet screenshot     新对话 with the image attached, focused and unsent
-//   companion phone    back to her room when the task was asked for there;
-//   task               otherwise the app as it was
 //   a file opened with the app that no feature claims → 新对话 with it attached
 //
 // and keeps the launcher's recent conversations current. Bridges:
@@ -36,7 +33,6 @@ import '../../state/attachments.dart';
 import '../../state/compose_inbox.dart';
 import '../../state/draft_store.dart';
 import '../../state/hosts_state.dart';
-import '../../state/phone_skill_draft_target.dart';
 import '../../state/sessions_state.dart';
 import '../common/discard_guard.dart';
 
@@ -135,18 +131,6 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         // intent can arrive a beat before Flutter hears it is resumed.
         if (voice) await _untilResumed();
         if (mounted) await _compose(ComposeRequest(text: text, voice: voice));
-      case ScreenshotEntry(:final path):
-        final draft = ref.read(draftStoreProvider).drafts['new'];
-        // Reuse share intake's validation and cache cleanup; unlike an opened
-        // file, this copy belongs only to this pending attachment.
-        final request = await ComposeRequest.fromShare(
-          IncomingShare(
-            files: [SharedFile(path: path, name: path.split('/').last)],
-          ),
-          heldBytes: totalAttachmentBytes(draft?.attachments ?? const []),
-        );
-        await _untilResumed();
-        if (mounted) await _compose(request);
       case OpenChatEntry(:final host, :final sessionId, :final draftId):
         if (!await _showChat(current: current) || !current()) return;
         if (host.kind == HostKind.ssh) {
@@ -173,9 +157,6 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         }
         ref.read(activeHostProvider.notifier).select(host);
         ref.read(currentSessionProvider.notifier).select(sessionId);
-        if (draftId != null || ref.exists(phoneSkillDraftTargetProvider)) {
-          ref.read(phoneSkillDraftTargetProvider.notifier).open(sessionId, draftId);
-        }
     }
   }
 
