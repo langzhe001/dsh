@@ -127,6 +127,9 @@ typedef MarketFileFetcher = Future<MarketFile> Function(Uri url, {String? etag})
 
 /// GETs [url], with `If-None-Match: [etag]` when given.
 Future<MarketFile> fetchMarketFile(Uri url, {String? etag}) async {
+  if (await CommunityServicesGate.blocks(CommunityService.market, url)) {
+    throw const MarketFetchException(communityGateMessage);
+  }
   final http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
     ..userAgent = 'dsh-app';

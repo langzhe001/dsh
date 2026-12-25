@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
+import '../../state/community_services_state.dart';
 import '../../whale_island/whale_island_client.dart';
 import '../companion_elapsed_clock.dart';
 import 'social_card_codec.dart';
@@ -203,6 +204,9 @@ class SocialClient {
     bool binary = false,
     bool allowMissing = false,
   }) async {
+    if (await CommunityServicesGate.blocks(CommunityService.social, origin)) {
+      throw const SocialClientException(SocialFailure.offline, 'community_gate_off');
+    }
     final abort = Completer<void>();
     final request = http.AbortableRequest(method, origin.resolve(path), abortTrigger: abort.future)
       ..followRedirects = false;

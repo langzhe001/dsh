@@ -11,6 +11,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../l10n/l10n.dart';
+import '../state/community_services_state.dart';
 import 'hosted_config.dart';
 import 'hosted_crypto.dart';
 import 'hosted_link.dart';
@@ -130,6 +131,9 @@ class HostedShareClient {
   }
 
   Future<http.Response> _send(String method, Uri url, {Map<String, String> headers = const {}, List<int>? body}) async {
+    if (await CommunityServicesGate.blocks(CommunityService.share, url)) {
+      throw const HostedShareException(HostedShareError.forbidden);
+    }
     final abort = Completer<void>();
     final request = http.AbortableRequest(method, url, abortTrigger: abort.future)..headers.addAll(headers);
     if (body != null) request.bodyBytes = body;

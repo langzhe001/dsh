@@ -17,6 +17,7 @@ import '../update/version.dart';
 import '../usage/usage_stats.dart';
 import 'android_features.dart';
 import 'app_info.dart';
+import 'community_services_state.dart';
 import 'connection_state.dart';
 import 'market_sidecar.dart';
 import 'market_stats.dart';

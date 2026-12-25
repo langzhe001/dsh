@@ -11,6 +11,7 @@ import '../l10n/l10n.dart';
 import '../remote/link_status.dart';
 import '../remote/relay/dsh_remote_backend.dart';
 import 'android_features.dart';
+import 'community_services_state.dart';
 import 'app_info.dart';
 import '../remote/relay/relay_backend.dart';
 import '../remote/relay/webrtc_peer.dart';
@@ -548,6 +549,13 @@ final relayServerProvider = NotifierProvider<RelayServerController, String?>(Rel
 /// The relay client (`packages/dsh_remote`) for the chosen server. Tests
 /// override with a fake; [UnavailableRelayBackend] turns the native relay off.
 final relayBackendProvider = Provider<RelayBackend>((ref) {
+  // Default server (dsh.r2049.cn) only when its community switch is on;
+  // a self-hosted server the person typed in stays available. SSH and
+  // LAN pairing are separate paths and unaffected.
+  if (ref.watch(relayServerProvider) == null &&
+      !ref.watch(communityServicesProvider).allows(CommunityService.remoteServer)) {
+    return const UnavailableRelayBackend();
+  }
   final history = ref.read(remoteCompactHistoryProvider.notifier);
   final backend = DshRemoteRelayBackend(
     secrets: ref.watch(secretStoreProvider),

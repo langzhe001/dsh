@@ -16,6 +16,7 @@ import '../workshop/workshop_http.dart';
 import '../workshop/workshop_models.dart';
 import '../workshop/workshop_repository.dart';
 import 'app_info.dart';
+import 'community_services_state.dart';
 import 'appearance_state.dart';
 
 /// Our own deployment unless the build names another; an empty value builds
@@ -23,6 +24,11 @@ import 'appearance_state.dart';
 final workshopOriginProvider = Provider<Uri?>((ref) {
   const configured = String.fromEnvironment('DSH_WORKSHOP_ORIGIN', defaultValue: 'https://go.chimneys.ai');
   if (configured.isEmpty) return null;
+  final host = Uri.tryParse(configured)?.host ?? '';
+  if (CommunityServicesGate.isAuthorHost(host) &&
+      !ref.watch(communityServicesProvider).allows(CommunityService.workshop)) {
+    return null;
+  }
   final parsed = Uri.tryParse(configured);
   if (parsed == null) workshopInvalid('workshop_untrusted_origin');
   return workshopOrigin(parsed);

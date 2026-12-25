@@ -1,3 +1,7 @@
+// Android v4 daily-activity ledger types. Reporting is permanently off in
+// this build (see usage_stats.dart): nothing here is recorded or sent; the
+// enums stay because call sites still name them.
+
 import 'dart:convert';
 import 'dart:math';
 

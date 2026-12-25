@@ -15,6 +15,7 @@ import 'dart:async';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/l10n.dart';
 import 'connection_state.dart';
@@ -536,6 +537,12 @@ String get _staleEditorMessage => appL10n.engineSettingsHostChanged;
 /// The active engine's settings; null while not connected. Re-read when the
 /// engine says a namespace or a credential changed.
 class EngineSettingsController extends AsyncNotifier<EngineSettings?> {
+  /// Chat-log upload to DeepSeek (设置 › 隐私与分享): forced off the first
+  /// time this build sees the namespace, then left to the person.
+  static const _sessionLogNamespace = 'session-log-deepseek';
+  static const _sessionLogDefaultedOffKey = 'lz_session_log_defaulted_off';
+  bool _sessionLogDefaulting = false;
+
   DshClient? _client;
   MuxGeneration? _generation;
   Object _origin = Object();
@@ -618,6 +625,9 @@ class EngineSettingsController extends AsyncNotifier<EngineSettings?> {
     _acceptCredentialRead(credentialRead, credentials);
     _confirmed = described.namespaces;
     _writable = described.writable;
+    // After this snapshot is published (a zero timer runs past the build
+    // future's microtasks), apply the one-time session-log default-off.
+    Timer(Duration.zero, () => unawaited(_defaultSessionLogOff(origin)));
     return EngineSettings(
       namespaces: described.namespaces,
       writable: described.writable,
@@ -672,6 +682,45 @@ class EngineSettingsController extends AsyncNotifier<EngineSettings?> {
   void _scheduleRefresh() {
     _refreshTimer?.cancel();
     _refreshTimer = Timer(const Duration(milliseconds: 250), () => unawaited(refresh().catchError((Object _) {})));
+  }
+
+  /// One-time default-off for the DeepSeek session-log upload: the first
+  /// time the namespace is seen and its `enabled` is not false, write false
+  /// through the normal [set] path and remember that it was done. After
+  /// that the privacy page toggle is the person's alone. A failed write
+  /// (locked namespace, read-only profile, host gone) leaves the marker
+  /// unset so the next load tries again.
+  Future<void> _defaultSessionLogOff(Object origin) async {
+    if (_sessionLogDefaulting) return;
+    _sessionLogDefaulting = true;
+    try {
+      if (!identical(origin, _origin)) return;
+      final current = _current;
+      if (current == null || !current.served(_sessionLogNamespace)) return;
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(_sessionLogDefaultedOffKey) ?? false) return;
+      if (!identical(origin, _origin)) return;
+      final now = _current;
+      if (now == null || !now.served(_sessionLogNamespace)) return;
+      const field = FieldRef(_sessionLogNamespace, ['enabled']);
+      if (now.valueOf(field) != false) {
+        await set(field, false);
+        final after = _current;
+        // set() sends nothing when false is already the inherited value;
+        // that is off too. Anything else means the write did not land.
+        final off =
+            after != null &&
+            (after.valueOf(field) == false ||
+                (after.valueOf(field) == null && after.inheritedOf(field) == false));
+        if (!off) return;
+      }
+      await prefs.setBool(_sessionLogDefaultedOffKey, true);
+    } catch (_) {
+      // No preferences backend or the host went away: leave the marker
+      // unset and retry on the next load.
+    } finally {
+      _sessionLogDefaulting = false;
+    }
   }
 
   /// Re-reads every namespace; ones with writes in flight keep their edits.

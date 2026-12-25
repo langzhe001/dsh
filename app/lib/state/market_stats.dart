@@ -12,8 +12,8 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../remote/secret_store.dart';
+import 'community_services_state.dart';
 import '../secrets/secure_storage.dart';
-import '../usage/usage_stats.dart';
 
 // ── Shared engagement contract constants ─────────────────────────────────────
 
@@ -438,6 +438,9 @@ Future<void> _writeStatsCopy(_StatsCopy copy) async {
 
 /// Fetches [url] with optional `If-None-Match` [etag].
 Future<MarketStatsFile> fetchMarketStatsFile(Uri url, {String? etag}) async {
+  if (await CommunityServicesGate.blocks(CommunityService.market, url)) {
+    throw HttpException(communityGateMessage, uri: url);
+  }
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 10)
     ..userAgent = 'dsh-app';
@@ -565,7 +568,6 @@ class MarketApiException implements Exception {
 
 typedef MarketLikeResponse = ({String target, bool liked, int downloads, int likes});
 typedef MarketReactionsResponse = ({String target, List<String> tags, Map<String, int> reactions});
-typedef MarketInstallResponse = ({String target, int downloads, int likes, bool counted});
 typedef MarketMeResponse = ({Set<String> likes, Map<String, List<String>> reactions});
 
 /// HTTP client for `/api/market/v1/*` with Ed25519 request signing.
@@ -622,24 +624,6 @@ class MarketApiClient {
     );
   }
 
-  Future<MarketInstallResponse> postInstall(
-    MarketVoterIdentity identity, {
-    required String target,
-  }) async {
-    final json = await _sendJson(
-      'POST',
-      '/api/market/v1/install',
-      identity: identity,
-      body: {'target': target},
-    );
-    return (
-      target: json['target'] is String ? json['target']! as String : target,
-      downloads: _nonNegativeInt(json['downloads']),
-      likes: _nonNegativeInt(json['likes']),
-      counted: json['counted'] == true,
-    );
-  }
-
   Future<MarketMeResponse> getMe(MarketVoterIdentity identity) async {
     final json = await _sendJson('GET', '/api/market/v1/me', identity: identity);
     final likes = <String>{};
@@ -676,6 +660,9 @@ class MarketApiClient {
       unixSeconds: unixSeconds,
     );
 
+    if (await CommunityServicesGate.blocks(CommunityService.market, origin)) {
+      throw const MarketApiException(MarketApiErrorKind.offline, code: 'community_gate_off');
+    }
     final request = http.Request(method, origin.resolve(path))..followRedirects = false;
     request.headers.addAll({
       'Accept': 'application/json',
@@ -1160,44 +1147,11 @@ class MarketEngagementController extends Notifier<MarketEngagementState> {
     }
   }
 
-  /// Checks whether anonymous telemetry is currently enabled in user settings.
-  Future<bool> _isAnonymousStatsEnabled() async {
-    final usage = ref.read(usageStatsProvider);
-    if (usage.loaded) return usage.enabled;
-    if (!usage.enabled) return false;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getBool(UsageStatsController.enabledKey) ?? usage.enabled;
-    } catch (_) {
-      return usage.enabled;
-    }
-  }
-
-  /// Fire-and-forget install report (`POST /api/market/v1/install`).
-  /// Respects the anonymous usage statistics opt-out toggle and never throws.
-  Future<void> reportInstall(String target) async {
-    try {
-      if (!await _isAnonymousStatsEnabled()) return;
-      if (!ref.mounted) return;
-      final identity = await ref.read(marketVoterIdentityProvider.future);
-      if (!ref.mounted) return;
-      final response = await ref.read(marketApiClientProvider).postInstall(identity, target: target);
-      if (!ref.mounted) return;
-      final now = _now();
-      state = state.copyWith(
-        overrides: {
-          ...state.overrides,
-          target: (state.overrides[target] ?? ItemStatsOverride(recordedAt: now)).copyWith(
-            downloads: response.downloads,
-            likes: response.likes,
-            recordedAt: now,
-          ),
-        },
-      );
-    } on Object {
-      // Never propagate telemetry errors into install flows.
-    }
-  }
+  /// Install counts are never reported in this build: no request is made
+  /// and no local overlay is recorded. Kept as a no-op so install flows
+  /// that fire-and-forget it compile unchanged. (Reading the public
+  /// stats snapshot for display is unaffected.)
+  Future<void> reportInstall(String _) async {}
 
   /// Low-frequency on-demand sync with `GET /api/market/v1/me`.
   /// Returns true on success and degrades silently when offline.
