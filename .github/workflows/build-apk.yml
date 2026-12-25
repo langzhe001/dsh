@@ -115,6 +115,13 @@ jobs:
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > app/android/local.properties
           (cd app/android && gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type all)
 
+      - name: Install pinned NDK
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("runtime/tawcroot/source.json"))["ndkVersion"])')
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$version"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$version" >> "$GITHUB_ENV"
+
       - name: Build signed arm64 APK
         env:
           VERSION_NAME: ${{ inputs.version_name || '2.3.3' }}
