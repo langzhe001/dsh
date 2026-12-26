@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/provider_presets.dart';
 import '../../state/providers_state.dart';
 import '../common/app_dialog.dart';
 import '../common/app_sheet.dart';
@@ -225,6 +226,24 @@ class _ProviderFormPageState extends ConsumerState<ProviderFormPage> with FieldP
       selection: TextSelection.collapsed(offset: text.length),
     );
     _edited(_F.key);
+    // 粘 Key 自动拉模型: with an address already filled and no models yet,
+    // discovery runs by itself instead of waiting for another tap.
+    if (_baseUrl.text.trim().isNotEmpty && _models.isEmpty && !_discovering && !_saving) {
+      unawaited(_discover());
+    }
+  }
+
+  /// One-tap preset: fills name, protocol and Base URL; the key and the
+  /// model list stay the person's (paste the key and models auto-fetch).
+  void _applyPreset(ProviderPreset preset) {
+    setState(() {
+      _name.text = preset.name;
+      _api = preset.api;
+      _baseUrl.text = preset.baseUrl;
+      _baseUrlNote = null;
+      _errors = const {};
+      _formError = null;
+    });
   }
 
   Future<void> _discover() async {
@@ -386,6 +405,27 @@ class _ProviderFormPageState extends ConsumerState<ProviderFormPage> with FieldP
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (!_isEdit)
+              SettingsSection(
+                title: '预设渠道',
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final preset in providerPresets)
+                          ChoiceChip(
+                            label: Text(preset.name),
+                            selected: _baseUrl.text == preset.baseUrl && _api == preset.api,
+                            onSelected: busy ? null : (_) => _applyPreset(preset),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             SettingsSection(
               title: l10n.engineProviderBasicInfo,
               children: [

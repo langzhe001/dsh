@@ -9,6 +9,7 @@ import '../../l10n/l10n.dart';
 import '../../state/account_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/models_state.dart';
+import '../../state/provider_extras_state.dart';
 import '../../state/providers_state.dart';
 import '../../state/read_list_cache.dart';
 import '../../state/read_list_identity.dart';
@@ -28,6 +29,7 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'new_chat_defaults_card.dart';
 import 'provider_detail_page.dart';
+import 'provider_extras_page.dart';
 import 'provider_form_page.dart';
 import 'provider_widgets.dart';
 import 'subscription_page.dart';
@@ -136,7 +138,7 @@ class ProvidersPage extends ConsumerWidget {
           : summary == null
           ? null
           : Text(summary),
-      children: [const NewChatDefaultsCard(), ...orderedCards],
+      children: [const NewChatDefaultsCard(), const _ExtrasEntry(), ...orderedCards],
     );
   }
 }
@@ -475,3 +477,38 @@ void openProviders(BuildContext context) =>
 /// A remote engine's catalog lists DeepSeek models (account or API Key).
 bool catalogHasDeepSeek(ModelCatalog? catalog) =>
     catalog?.groups.any((g) => g.id.startsWith('deepseek') && g.models.isNotEmpty) ?? false;
+
+/// Resident balance strip + entry to 渠道扩展 (multi-key slots, cookie
+/// import, batch import). Balances refresh when the extras page opens and
+/// stay cached here between visits.
+class _ExtrasEntry extends ConsumerWidget {
+  const _ExtrasEntry();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final balances = ref.watch(providerExtrasProvider.select((s) => s.balances));
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: ListPageCard(
+        title: '余额与扩展',
+        children: [
+          for (final balance in balances)
+            ListPageRow(
+              leading: const Monogram('¥'),
+              title: balance.label,
+              subtitle: balance.low ? '余额偏低' : null,
+              trailing: Text(balance.text, style: const TextStyle(fontWeight: FontWeight.w600)),
+            ),
+          ListPageRow(
+            icon: AppIcons.add,
+            title: '渠道扩展',
+            subtitle: '多 Key 槽位 · Cookie 导入 · 批量导入 · 余额刷新',
+            chevron: true,
+            onTap: () =>
+                Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ProviderExtrasPage())),
+          ),
+        ],
+      ),
+    );
+  }
+}

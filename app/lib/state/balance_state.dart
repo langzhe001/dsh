@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'account_state.dart';
@@ -109,11 +110,20 @@ typedef BalanceFetcher = Future<BalanceResult> Function(String apiKey);
 const deepSeekBalanceUrl = 'https://api.deepseek.com/user/balance';
 const deepSeekTopUpUrl = 'https://platform.deepseek.com/top_up';
 
-/// The key balance is no longer fetched directly from DeepSeek: the balance
-/// surfaces and the low-balance banner are retired, and DeepSeek is one
-/// channel among the others. Kept as a no-op with the same signature so the
-/// call chain and tests keep their shape for upstream diffs.
-Future<BalanceResult> fetchDeepSeekBalance(String apiKey) async => const BalanceUnavailable();
+/// Restored (lz): the saved DeepSeek key's balance is asked directly again,
+/// for the resident quota board on the channels page. The key goes only to
+/// DeepSeek's official host over HTTPS; failures read as unavailable.
+Future<BalanceResult> fetchDeepSeekBalance(String apiKey) async {
+  if (apiKey.trim().isEmpty) return const BalanceUnavailable();
+  try {
+    final response = await http
+        .get(Uri.parse(deepSeekBalanceUrl), headers: {'Authorization': 'Bearer ${apiKey.trim()}'})
+        .timeout(const Duration(seconds: 15));
+    return balanceResultOf(response.statusCode, response.body);
+  } catch (_) {
+    return const BalanceUnavailable();
+  }
+}
 
 /// Swappable for tests.
 final balanceFetcherProvider = Provider<BalanceFetcher>((ref) => fetchDeepSeekBalance);
