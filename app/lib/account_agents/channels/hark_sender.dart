@@ -15,6 +15,8 @@
 // 诚实标注:未真机联调,实验性;附件/审批/媒体未接。
 import 'dart:async';
 import 'dart:convert';
+
+import 'package:flutter/services.dart' show PlatformException;
 import 'dart:math';
 
 import '../executors/member_executors.dart';
@@ -70,6 +72,7 @@ String mergeHarkPlaceholder(String base, String pending) {
   if (base == pending) return base;
   if (pending.startsWith(base)) return pending;
   if (pending.length > 1 && (base.startsWith(pending) || base.endsWith(pending))) return base;
+  if (pending.length >= 3 && base.contains(pending)) return base;
   for (var k = pending.length - 1; k > 0; k--) {
     if (base.endsWith(pending.substring(0, k))) {
       return base + pending.substring(k);
@@ -153,7 +156,7 @@ abstract final class HarkSender {
     } catch (e) {
       // 原生 needs-auth 在提交前核查抛出=确认未提交;其余 POST
       // 已发出结果未知按已提交对待,禁止重发/DOM 回退。429 分类保留。
-      final kind = ChannelFlow.classifyNativeError('$e');
+      final kind = ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e');
       throw HarkSendException(
         'Hark 发送请求失败: $e',
         outcome: kind == ChannelErrorKind.auth ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
@@ -175,7 +178,7 @@ abstract final class HarkSender {
     }
     final sendErr = ChannelFlow.structuredErrorKind(_json(sendBody));
     if (sendErr != null) {
-      throw HarkSendException('Hark 发送错误体', outcome: TurnOutcome.notSubmitted, kind: sendErr);
+      throw HarkSendException('Hark 发送错误体', outcome: TurnOutcome.unknown, kind: sendErr); // 2xx 错误体可能已受理
     }
     // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮。
     final deadline = DateTime.now().add(pollDeadline);
@@ -213,9 +216,11 @@ abstract final class HarkSender {
       return await t(a, method: 'GET', path: path, query: query);
     } on HarkSendException {
       rethrow;
+    } on AccountGateClosedException {
+      rethrow;
     } catch (e) {
       // 原生 HARK_NEEDS_AUTH/429 等码不得改写成 network 吞掉停号。
-      final kind = ChannelFlow.classifyNativeError('$e');
+      final kind = ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e');
       throw HarkSendException('Hark 请求失败: $e', outcome: TurnOutcome.notSubmitted, kind: kind);
     }
   }
@@ -331,7 +336,7 @@ abstract final class HarkSender {
           if (val is Map && val['id'] != null && val['id'].toString().trim() != pid) return false;
         }
       } else {
-        return false;
+        throw HarkSendException('Hark 未知帧 type', outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.protocolChanged);
       }
       parsed.add(v);
     }
@@ -499,7 +504,7 @@ abstract final class HarkSender {
     if (direct != null && direct.role != 'user') {
       // direct 存在即独占(role 未知占位也等 entry,不认别端回复)。
       // 本轮 responseId 已出现只等它,不 fallback 认别的新消息。
-      return (!direct.placeholder && !direct.streaming && direct.content.trim().isNotEmpty) ? direct.content.trim() : '';
+      return (!direct.streaming && direct.content.trim().isNotEmpty && (!direct.placeholder || direct.role == 'assistant')) ? direct.content.trim() : '';
     }
     for (final e in messages.entries) {
       final m = e.value;
@@ -507,6 +512,8 @@ abstract final class HarkSender {
       // 只认基线后新 id(基线消息内容变化可能是别端活动,不认);
       // 内容与旧回复相同不误杀——新 id 本身即本轮证据。
       if (!beforeIds.contains(e.key)) return m.content.trim();
+      // 基线占位/streaming 续写:内容较基线变化才认
+      if ((beforeText[e.key] ?? '').isEmpty && m.content.trim().isNotEmpty) return m.content.trim();
     }
     return '';
   }

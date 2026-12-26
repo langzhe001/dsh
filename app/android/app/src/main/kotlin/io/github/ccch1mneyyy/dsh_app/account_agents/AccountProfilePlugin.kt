@@ -703,16 +703,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 submitted = true
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val status = conn.responseCode
-                if (status == 401 || status == 403) {
+                if (status !in 200..299) {
+                    val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(8192) } ?: ""
                     conn.disconnect()
-                    throw IllegalStateException("XIAODOU_NEEDS_AUTH")
-                }
-                if (status >= 400) {
-                    val err = conn.errorStream?.readBytes()?.take(4096)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
-                    conn.disconnect()
-                    if (err.contains("710012001")) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
-                    // 4xx 服务端明确拒绝=未提交;5xx 结果未知按已提交。
-                    throw IllegalStateException(if (status < 500) "PRE_XIAODOU_HTTP_$status" else "POST_XIAODOU_HTTP_$status")
+                    structuredStop(status, err, "XIAODOU")?.let { throw IllegalStateException(it) }
+                    if (status in 300..399) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+                    // 408/409/425 可能已受理=unknown;其余4xx明确拒绝,5xx未知。
+                    throw IllegalStateException(if (status in setOf(408,409,425) || status >= 500) "POST_XIAODOU_HTTP_$status" else "PRE_XIAODOU_HTTP_$status")
                 }
                 var totalBytes = 0
                 var curEvent = ""
@@ -947,37 +944,37 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // 结构错误(error/errors/error_code/status_code/success:false/
     // 数字码)一律停;2xx 非 JSON 协议停,不续撞下一 RPC。
     private fun structuredStop(status: Int, body: String, prefix: String): String? {
-        val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","denied","dismissed","expired","cancelled","canceled","terminated","aborted","")
+        val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","denied","dismissed","expired","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","")
         fun norm(v: Any?): String = v.toString().trim().lowercase().replace(Regex("[_\\-]+"), " ").replace(Regex("\\s+"), " ")
         fun benignValue(v: Any?): Boolean {
             if (v == null || v == org.json.JSONObject.NULL) return true
             if (v is Boolean) return v
-            if (v is Number) { val n=v.toInt(); return n==0||n==1||n in 200..299 }
+            if (v is Number) { val n=v.toInt(); return n==0||n==1||n==10000||n in 200..299 }
             val t=norm(v); val n=t.toIntOrNull()
-            if (n != null) return n==0||n==1||n in 200..299
+            if (n != null) return n==0||n==1||n==10000||n in 200..299
             return t in benign
         }
         fun hintOf(o: org.json.JSONObject): String {
             val parts = mutableListOf<String>(); var has = false
-            fun add(v: Any?, errCtx: Boolean, depth: Int) {
-                if (depth > 12) return
+            val errBenign = setOf("","ok","success","none","null","true","0","1","200","201","202","204")
+            fun add(v: Any?, errCtx: Boolean, depth: Int, statusField: Boolean = false) {
+                if (depth > 12) { has = true; parts.add("protocol depth"); return }
                 when (v) {
                     null, org.json.JSONObject.NULL -> {}
                     is org.json.JSONObject -> {
-                        for (k in listOf("code","error_code","errorCode","err_code","ret_code","status_code","http_status","type","status","state","name","reason","message","detail")) {
-                            if ((k=="message"||k=="detail"||k=="reason"||k=="name") && !errCtx) continue
-                            if (k=="type") { val t=v.optString(k).lowercase(); if (listOf("error","fail","rate","captcha","banned","quota","unauth","risk","suspend").none { t.contains(it) }) continue }
-                            if (v.has(k)) add(v.opt(k), true, depth+1)
+                        for (k in listOf("code","error_code","errorCode","err_code","ret_code","retcode","errno","status_code","statusCode","http_status","http_code","type","errorType","error_type","status","state","name","reason","message","detail","errmsg","error_message","errorMessage","error_description","msg")) {
+                            if ((k=="message"||k=="detail"||k=="reason"||k=="name"||k=="msg") && !errCtx) continue
+                            if (k=="type"||k=="errorType"||k=="error_type") { val toks=v.optString(k).lowercase().split(Regex("[^a-z]+")).toSet(); if (toks.intersect(setOf("error","fail","failed","failure","rate","captcha","banned","quota","unauth","risk","suspend","suspended","forbidden","expired","limit","disabled","auth")).isEmpty()) continue }
+                            if (v.has(k)) add(v.opt(k), true, depth+1, !errCtx && k in setOf("status","state","code","status_code","statusCode"))
                         }
-                        val succ=v.opt("success"); val okv=v.opt("ok")
-                        if (succ==false||succ?.toString()?.lowercase() in setOf("false","0","no")||okv==false||okv?.toString()?.lowercase() in setOf("false","0","no")) has=true
-                        for (k in listOf("error","errors","data","result","payload","response","body","detail","cause")) {
+                        for (k in listOf("success","ok")) if (v.has(k) && !benignValue(v.opt(k))) { has=true; parts.add(norm(v.opt(k))) }
+                        for (k in listOf("error","errors","data","result","payload","response","body","detail","cause","credits","freeQuota","free_quota")) {
                             if (v.has(k)) add(v.opt(k), errCtx||k=="error"||k=="errors"||k=="cause", depth+1)
                         }
                     }
                     is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx, depth+1)
                     is Boolean -> if (v && errCtx) has = true
-                    else -> if (!benignValue(v)) { has = true; parts.add(norm(v)) }
+                    else -> { val b = if (statusField) benignValue(v) else if (errCtx) (norm(v) in errBenign || (v is Number && benignValue(v))) else benignValue(v); if (!b) { has = true; parts.add(norm(v)) } }
                 }
             }
             add(o, false, 0)
@@ -999,7 +996,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             status == 429 || num == 429 || low.contains("rate limit") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") || low.contains("限流") || low.contains("稍后再试") -> "PRE_${prefix}_HTTP_429"
             low.contains("risk") || low.contains("风控") || low.contains("风险控制") || low.contains("安全验证") || low.contains("suspended") || low.contains("异常访问") -> "PRE_${prefix}_RISK_CONTROL"
             low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
-            status == 401 || status == 403 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("unauthorized") || low.contains("session expired") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("未登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
+            status == 401 || status == 403 || status in 300..399 || num == 401 || num == 403 || low=="false" || low=="no" || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("unauthorized") || low.contains("session expired") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("未登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
             status == 426 || num == 426 || low.contains("protocol") || low.contains("unsupported version") || low.contains("upgrade required") -> "PRE_${prefix}_PROTOCOL"
             status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
             else -> "PRE_${prefix}_PROTOCOL"
@@ -1148,17 +1145,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         ws.sendText("3")
                         continue
                     }
+                    if (t.startsWith("44") || t.startsWith("41")) throw IllegalStateException("CUE_NEEDS_AUTH")
                     if (t.startsWith("42")) {
                         frames.add(t)
                         totalBytes += t.length
                         if (totalBytes > 8 * 1024 * 1024) break
-                        if (settleAt == null && (t.contains("\"agentStatus\":\"stopped\"") ||
-                                t.contains("\"agentStatus\": \"stopped\"") ||
-                                t.contains("\"agentStatus\":\"error\"") ||
-                                t.contains("\"agentStatus\": \"error\"") ||
-                                t.contains("\"type\":\"agent_error\"") ||
-                                t.contains("\"type\": \"agent_error\""))
-                        ) {
+                        if (settleAt == null && Regex("\\\"agentStatus\\\"\\s*:\\s*\\\"(stopped|error)\\\"").containsMatchIn(t)) {
                             settleAt = System.currentTimeMillis() + 800
                         }
                     }
@@ -2044,15 +2036,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val probeJs = """
                 (function(){
                   var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
-                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
+                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
                   var texts=[];
                   var ds2=docs(document,[]);for(var i=0;i<asst.length;i++){var els=[];for(var q=0;q<ds2.length;q++){els=els.concat([].slice.call(ds2[q].querySelectorAll(asst[i])));}
                     for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t);}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   return JSON.stringify({composer:!!first(comp),texts:texts.slice(-5),
                     stopping:!!first(stop),captcha:!!document.querySelector('iframe[src*="captcha"],iframe[src*="challenge"],[class*="captcha"],[id*="captcha"],[class*="turnstile"],[class*="hcaptcha"]'),
-                    rateLimited:!first(comp)&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000)),
-                    banned:!first(comp)&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000)),
+                    rateLimited:/rate limit|too many requests|请求过于频繁/i.test((document.querySelector('[role="alert"],[role="banner"]')||{}).innerText||'')||(!first(comp)&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000))),
+                    banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test((document.querySelector('[role="alert"],[role="banner"]')||{}).innerText||'')||(!first(comp)&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000))),
                     loginWall:/log in|sign in|登录|登入/i.test(body.slice(0,2000)) && !first(comp)});
                 })()
             """.trimIndent()
@@ -2060,7 +2052,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 (function(){
                   var comp=${jsArray(composerSel)}, send=${jsArray(sendSel)};
                   var text=${org.json.JSONObject.quote(prompt)};
-                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
+                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
                   var el=first(comp); if(!el) return 'no-composer';
                   el.focus();
                   if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){
@@ -2070,8 +2062,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   } else { document.execCommand('selectAll',false,null); document.execCommand('insertText',false,text); }
                   el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
                   el.dispatchEvent(new Event('change',{bubbles:true}));
+                  var val=(el.value!==undefined?el.value:el.innerText)||'';
+                  if(val.indexOf(text)<0) return 'fill-failed';
                   var btn=first(send);
-                  if(btn && !btn.disabled){ btn.click(); return 'clicked'; }
+                  if(btn && !btn.disabled && btn.offsetParent!==null){ btn.click(); return 'clicked'; }
                   el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));
                   el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}));
                   return 'enter';
@@ -2128,7 +2122,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         wv.evaluateJavascript(fillJs) { fillRaw ->
                             if (done) return@evaluateJavascript
                             val how = fillRaw?.trim('"') ?: ""
-                            if (how == "no-composer") {
+                            if (how == "no-composer" || how == "fill-failed" || how.isEmpty() || how == "null") {
                                 finish(null, "PRE_DOM_NO_COMPOSER")
                             } else {
                                 submitted = true
@@ -2137,6 +2131,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                         }
                     } else {
+                        if (json.optBoolean("loginWall")) { finish(null, "POST_DOM_NEEDS_AUTH"); return@evaluateJavascript }
                         val arr = json.optJSONArray("texts")
                         val texts = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
@@ -2155,6 +2150,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
             }
             try { requireGate() } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@post }
+            handler.postDelayed({ if (!done) finish(null, if (submitted) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT") }, 185000)
             wv.loadUrl(loginUrl)
             handler.postDelayed({ tick() }, 1500)
         }

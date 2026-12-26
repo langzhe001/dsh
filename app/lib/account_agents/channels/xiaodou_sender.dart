@@ -118,7 +118,7 @@ class XiaodouSseAccumulator {
       final content = b['content'];
       if (content is Map) {
         final cm = content.cast<String, dynamic>();
-        final txt = (cm['text_block'] as Map?)?['text']?.toString() ?? '';
+        final txt = (cm['text_block'] is Map ? cm['text_block'] as Map : null)?['text']?.toString() ?? '';
         if (txt.isNotEmpty) {
           parts.write(txt);
           continue;
@@ -190,7 +190,8 @@ class XiaodouSseAccumulator {
 
   void pushEvent(String eventName, String rawData) {
     final ev = eventName.trim();
-    if (ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL') return;
+    if (finished && ev != 'SSE_REPLY_END') return; // 终态吸收
+    final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (ev == 'SSE_REPLY_END') {
       finished = true;
       return;
@@ -209,20 +210,20 @@ class XiaodouSseAccumulator {
     }
     if (decoded is! Map) return;
     final val = decoded.cast<String, dynamic>();
-    final earlyUserType = ((val['message'] as Map?)?['user_type'] as num?)?.toInt() ?? (val['user_type'] as num?)?.toInt();
+    final earlyUserType = ((val['message'] is Map ? (val['message'] as Map)['user_type'] : null) is num ? ((val['message'] as Map)['user_type'] as num).toInt() : int.tryParse('${(val['message'] is Map ? (val['message'] as Map)['user_type'] : null) ?? ''}')) ?? (val['user_type'] is num ? (val['user_type'] as num).toInt() : int.tryParse('${val['user_type'] ?? ''}'));
     // 自己消息回显先过滤;ACK 只豁免良性字段,顶层错误仍停。
     if (earlyUserType != 1) {
       final sk = ChannelFlow.structuredErrorKind(val);
-      final ackTopError = val.containsKey('error') || val.containsKey('error_code') || val['success'] == false;
-      if (sk != null && (ev != 'SSE_ACK' || ackTopError)) {
+      if (sk != null) {
         structuredKind = structuredKind == null ? sk : ChannelFlow.mergeKind(structuredKind!, sk);
       }
     }
+    if (isHeartbeat) return;
     if (ev == 'SSE_ACK') {
       final q = (val['query_list'] as List?)?.firstOrNull;
       final qid = q is Map ? q['question_id']?.toString().trim() : null;
       if (qid != null && qid.isNotEmpty) questionId = qid;
-      final cid = (val['ack_client_meta'] as Map?)?['conversation_id']?.toString().trim();
+      final cid = (val['ack_client_meta'] is Map ? val['ack_client_meta'] as Map : null)?['conversation_id']?.toString().trim();
       if (cid != null && cid.isNotEmpty) conversationId = cid;
       return;
     }
@@ -234,11 +235,11 @@ class XiaodouSseAccumulator {
       finished = true;
       return;
     }
-    final userType = ((val['message'] as Map?)?['user_type'] as num?)?.toInt() ?? (val['user_type'] as num?)?.toInt();
+    final userType = ((val['message'] is Map ? (val['message'] as Map)['user_type'] : null) is num ? ((val['message'] as Map)['user_type'] as num).toInt() : int.tryParse('${(val['message'] is Map ? (val['message'] as Map)['user_type'] : null) ?? ''}')) ?? (val['user_type'] is num ? (val['user_type'] as num).toInt() : int.tryParse('${val['user_type'] ?? ''}'));
     if (userType == 1) return;
     if (ev == 'FULL_MSG_NOTIFY') {
-      final msg = (val['message'] as Map?)?.cast<String, dynamic>() ?? val;
-      if ((msg['user_type'] as num?)?.toInt() == 2 || userType == null) {
+      final msg = (val['message'] is Map ? val['message'] as Map : null)?.cast<String, dynamic>() ?? val;
+      if ((msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) == 2 || userType == null) {
         final txt = extractMessageText(msg);
         if (txt.trim().isNotEmpty && txt.trim().length >= _fullText.trim().length) _fullText = txt;
         final blocks = msg['content_block'];
@@ -253,12 +254,12 @@ class XiaodouSseAccumulator {
         if (raw is! Map) continue;
         handledPatch = true;
         final p = raw.cast<String, dynamic>();
-        final prefixReplace = (p['patch_type'] as num?)?.toInt() != 1;
-        final pv = (p['patch_value'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{};
+        final prefixReplace = (p['patch_type'] is num ? (p['patch_type'] as num).toInt() : int.tryParse('${p['patch_type'] ?? ''}')) != 1;
+        final pv = (p['patch_value'] is Map ? p['patch_value'] as Map : null)?.cast<String, dynamic>() ?? const <String, dynamic>{};
         final topId = _fallbackBlockId(p['patch_object']?.toString() ?? '');
         final blocks = pv['content_block'];
         if (blocks is List) _applyBlocks(blocks, overwrite: false, prefixReplace: prefixReplace);
-        final txt = (pv['text_block'] as Map?)?['text']?.toString() ?? '';
+        final txt = (pv['text_block'] is Map ? pv['text_block'] as Map : null)?['text']?.toString() ?? '';
         if (txt.isNotEmpty) _upsert(topId, txt, overwrite: false, prefixReplace: prefixReplace);
         final cb = pv['code_block'];
         if (cb is Map) {
@@ -269,14 +270,14 @@ class XiaodouSseAccumulator {
         if (contentVal is String && contentVal.isNotEmpty) {
           _upsert(topId, contentVal, overwrite: false, prefixReplace: prefixReplace);
         } else if (contentVal is Map) {
-          final t = (contentVal['text_block'] as Map?)?['text']?.toString() ?? contentVal['content']?.toString() ?? '';
+          final t = (contentVal['text_block'] is Map ? contentVal['text_block'] as Map : null)?['text']?.toString() ?? contentVal['content']?.toString() ?? '';
           if (t.isNotEmpty) _upsert(topId, t, overwrite: false, prefixReplace: prefixReplace);
         }
       }
     }
     if (!handledPatch) {
       final msg = val['message'];
-      if (msg is Map && (msg['user_type'] as num?)?.toInt() != 1) {
+      if (msg is Map && (msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) != 1) {
         final m = msg.cast<String, dynamic>();
         final blocks = m['content_block'];
         if (blocks is List) {
@@ -302,13 +303,13 @@ String? findXiaodouReplyInRecent(
 }) {
   var merged = '';
   for (final msg in messages) {
-    if ((msg['user_type'] as num?)?.toInt() != 2) continue;
+    if ((msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) != 2) continue;
     final cid = msg['conversation_id']?.toString().trim() ?? '';
-    if (conversationId != null && conversationId.isNotEmpty && cid.isNotEmpty && cid != conversationId) continue;
+    if (conversationId != null && conversationId.isNotEmpty && cid != conversationId) continue;
     final replyId = msg['reply_id']?.toString() ?? '';
-    final createTime = (msg['create_time'] as num?)?.toInt() ?? 0;
+    final createTime = (msg['create_time'] is num ? (msg['create_time'] as num).toInt() : int.tryParse('${msg['create_time'] ?? ''}')) ?? 0;
     final matchesQid = questionId != null && questionId.isNotEmpty && replyId == questionId;
-    if (!matchesQid && createTime < startedSec - 2) continue;
+    if (!matchesQid && (questionId != null && questionId.isNotEmpty || createTime < startedSec - 2)) continue;
     final txt = XiaodouSseAccumulator.extractMessageText(msg).trim();
     if (txt.isEmpty || merged.contains(txt)) continue;
     merged = merged.isEmpty ? txt : (txt.contains(merged) ? txt : '$merged\n\n$txt');
@@ -337,10 +338,7 @@ abstract final class XiaodouSender {
       rethrow;
     } catch (e) {
       // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
-      final s = '$e';
-      if (s.contains('XIAODOU_NEEDS_AUTH')) {
-        throw XiaodouSendException('小豆登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
-      }
+      final s = e is PlatformException ? e.code : '$e';
       final kind = ChannelFlow.classifyNativeError(s);
       var partial = '';
       if (e is PlatformException && e.details is String) {
@@ -358,6 +356,9 @@ abstract final class XiaodouSender {
                   : s.contains('POST_') || partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.unknown,
               kind: merged, partialText: partial);
         }
+      }
+      if (s.contains('XIAODOU_NEEDS_AUTH')) {
+        throw XiaodouSendException('小豆登录已失效', outcome: partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth, partialText: partial);
       }
       if (s.contains('PRE_')) {
         throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
@@ -416,7 +417,7 @@ abstract final class XiaodouSender {
           }
         } catch (e) {
           // 轮询 429/auth/风控不得吞:重抛停号带部分文本。
-          final kind = ChannelFlow.classifyNativeError('$e');
+          final kind = ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e');
           if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
             throw XiaodouSendException('小豆轮询失败: $e',
                 outcome: TurnOutcome.submitted, kind: kind, partialText: text);

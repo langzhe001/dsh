@@ -117,6 +117,8 @@ class CueStreamAccumulator {
         for (final item in arr) {
           if (item is! Map) continue;
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
+          final isid = (inner['sessionId'] ?? item['sessionId'])?.toString() ?? '';
+          if (isid.isNotEmpty && sessionUid.isNotEmpty && isid != sessionUid) continue;
           _pushSingle(inner);
         }
       }
@@ -129,12 +131,12 @@ class CueStreamAccumulator {
 
   void _pushSingle(Map<String, dynamic> ev) {
     final type = ev['type']?.toString() ?? '';
-    final ts = (ev['timestamp'] as num?)?.toInt();
+    final ts = ev['timestamp'] is num ? (ev['timestamp'] as num).toInt() : int.tryParse('${ev['timestamp'] ?? ''}');
     final stale = ts != null && ts < sendStartedMs - 2000;
     final beforeAck = _ackTs != null && ts != null && ts < _ackTs!;
     if (stale || beforeAck) return; // 历史/ack前帧错误不误停本轮
-    if (_awaitingAck && type != 'chat' && type != 'agent_error') return;
     _noteStructured(ev);
+    if (_awaitingAck && type != 'chat' && type != 'agent_error' && !(type == 'statusUpdate' && ev['agentStatus']?.toString() == 'error')) return;
     if (ev['type'] == 'agent_error') { errorMsg ??= (ev['message']?.toString() ?? 'Cue Agent 返回错误'); settled = true; return; }
     switch (type) {
       case 'chatDelta':
@@ -142,7 +144,7 @@ class CueStreamAccumulator {
         final deltaId = ev['id']?.toString() ?? '';
         if (deltaId.isNotEmpty && !_seenDeltas.add(deltaId)) return;
         if ((ev['sender']?.toString() ?? 'assistant') != 'assistant') return;
-        final chunk = ((ev['delta'] as Map?)?['content']?.toString()) ?? '';
+        final chunk = (ev['delta'] is Map ? (ev['delta'] as Map)['content']?.toString() : null) ?? '';
         if (chunk.isEmpty) return;
         final target = ev['targetEventId']?.toString() ?? '_default';
         seenRunning = true;
@@ -165,13 +167,15 @@ class CueStreamAccumulator {
         if (content.isNotEmpty) {
           seenRunning = true;
           settled = false;
+          // 全文覆盖 delta 流:同文/前缀流删除防双份
+          for (final k in _streams.keys.toList()) { if (k != msgId && content.startsWith(_streams[k]!)) { _streams.remove(k); _order.remove(k); } }
           if (!_streams.containsKey(msgId)) _order.add(msgId);
           _streams[msgId] = content;
         }
         final errType = ev['errorType']?.toString().trim() ?? '';
         if (errType.isNotEmpty) errorMsg ??= 'Cue 响应异常: $errType';
       case 'statusUpdate':
-        if (_awaitingAck || stale || ev['fromSnapshot'] == true) return;
+        if (stale || ev['fromSnapshot'] == true) return;
         final st = ev['agentStatus']?.toString() ?? '';
         if (const {'running', 'thinking', 'working', 'pending'}.contains(st)) {
           seenRunning = true;
@@ -183,7 +187,7 @@ class CueStreamAccumulator {
           settled = true;
         } else if (st == 'stopped') {
           if (beforeAck) return;
-          if (seenRunning || userMsgAcked || _streams.isNotEmpty) settled = true;
+          if (seenRunning || userMsgAcked || _streams.isNotEmpty) { settled = true; if (_streams.isNotEmpty && structuredKind == null) errorMsg = null; }
         }
     }
   }
@@ -224,10 +228,7 @@ abstract final class CueSender {
       rethrow;
     } catch (e) {
       // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
-      final s = '$e';
-      if (s.contains('CUE_NEEDS_AUTH')) {
-        throw CueSendException('Cue 登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
-      }
+      final s = e is PlatformException ? e.code : '$e';
       final kind = ChannelFlow.classifyNativeError(s);
       var partial = '';
       if (e is PlatformException && e.details is String) {
@@ -240,6 +241,9 @@ abstract final class CueSender {
           final merged = ChannelFlow.mergeKind(kind, acc.structuredKind!);
           throw CueSendException('Cue 发送失败: $s', outcome: s.contains('PRE_') ? TurnOutcome.notSubmitted : (s.contains('POST_') ? TurnOutcome.submitted : TurnOutcome.unknown), kind: merged, partialText: partial);
         }
+      }
+      if (s.contains('CUE_NEEDS_AUTH')) {
+        throw CueSendException('Cue 登录已失效', outcome: partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth, partialText: partial);
       }
       if (s.contains('PRE_')) {
         throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);

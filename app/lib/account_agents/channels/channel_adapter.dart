@@ -309,17 +309,16 @@ abstract final class ChannelFlow {
   /// network/unknown 被 persistStop 放行。
   static int? _numCode(Object? v) => v is num ? v.toInt() : (v is String ? int.tryParse(v.trim()) : null);
   static String _normBenign(Object? v) => '$v'.trim().toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ').replaceAll(RegExp(r'\s+'), ' ');
-  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','denied','dismissed','expired','cancelled','canceled','terminated','aborted'};
+  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','denied','dismissed','expired','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived'};
   static bool _benignValue(Object? v) {
     if (v == null) return true;
     if (v is bool) return v;
-    if (v is num) return v == 0 || v == 1 || (v >= 200 && v < 300);
+    if (v is num) return v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300);
     final t = _normBenign(v);
     final n = int.tryParse(t);
-    if (n != null) return n == 0 || n == 1 || (n >= 200 && n < 300);
+    if (n != null) return n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300);
     return t.isEmpty || _benign.contains(t);
   }
-  static bool _falseValue(Object? v) => v == false || v == 0 || (v is String && {'false','0','no'}.contains(v.trim().toLowerCase()));
 
   /// 唯一响应分类器:body 结构优先(递归任意层 result/payload/
   /// response/data/body 与列表),body 无结构错误才用 HTTP 状态兜底;
@@ -344,36 +343,40 @@ abstract final class ChannelFlow {
 
   static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
     final hints = <String>[];
-    int? status;
+    final codes = <int>[];
     var hasError = false;
-    void addField(Object? v, {bool errorContext = false, int depth = 0}) {
-      if (v == null || depth > 12) return;
+    const errBenign = {'','ok','success','none','null','true','0','1','200','201','202','204'};
+    void addField(Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
+      if (depth > 12) { hasError = true; hints.add('protocol depth'); return; }
+      if (v == null) return;
       if (v is Map) {
         // 任意嵌套层都查结构字段;message/detail 仅错误上下文。
-        for (final k in ['code','error_code','errorCode','err_code','ret_code','status_code','http_status','type','status','state','name','reason','message','detail']) {
-          if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name') && !errorContext) continue;
-          if (k == 'type') { final t = '${v[k] ?? ''}'.toLowerCase(); if (!['error','fail','rate','captcha','banned','quota','unauth','risk','suspend'].any(t.contains)) continue; }
-          if (v.containsKey(k)) addField(v[k], errorContext: true, depth: depth + 1);
+        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code','type','errorType','error_type','status','state','name','reason','message','detail','errmsg','error_message','errorMessage','error_description','msg']) {
+          if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name' || k == 'errmsg' || k == 'error_message' || k == 'errorMessage' || k == 'error_description' || k == 'msg') && !errorContext && !k.startsWith('error') && k != 'errmsg') continue;
+          if (k == 'type' || k == 'errorType' || k == 'error_type') { final t = '${v[k] ?? ''}'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' '); final toks = t.split(' ').toSet(); if (!toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth'}).isNotEmpty && !t.contains('rate limit') && !t.contains('risk control')) continue; }
+          if (v.containsKey(k)) addField(v[k], errorContext: true, statusField: !errorContext && {'status','state','code','status_code','statusCode'}.contains(k), depth: depth + 1);
         }
-        if (_falseValue(v['success']) || _falseValue(v['ok'])) hasError = true;
-        for (final k in ['error','errors','data','result','payload','response','body','detail','cause']) {
+        for (final k in ['success','ok']) { if (v.containsKey(k) && !_benignValue(v[k])) { hasError = true; hints.add('${v[k]}'); } }
+        for (final k in ['error','errors','data','result','payload','response','body','detail','cause','credits','freeQuota','free_quota']) {
           if (v.containsKey(k)) addField(v[k], errorContext: errorContext || k == 'error' || k == 'errors' || k == 'cause', depth: depth + 1);
         }
         return;
       }
       if (v is List) { for (final e in v) { addField(e, errorContext: errorContext, depth: depth + 1); } return; }
       if (v is bool) { if (errorContext && v) hasError = true; return; }
-      if (_benignValue(v)) return;
+      if (statusField ? _benignValue(v) : (errorContext ? errBenign.contains(_normBenign(v)) || (v is num && _benignValue(v)) : _benignValue(v))) return;
       final text = '$v'.trim();
       hasError = true;
       hints.add(text);
       final n = _numCode(v);
-      if (n != null && n >= 400) status ??= n;
-      if (n != null && status == null && errorContext) status = n;
+      if (n != null) codes.add(n);
     }
     addField(body);
     if (!hasError) return null;
-    return _kindFrom(hints, status);
+    var kind = _kindFrom(hints, null);
+    for (final c in codes) { kind = mergeKind(kind, _kindFrom(const [], c)); }
+    if (codes.contains(710012001) || codes.contains(710012002)) kind = mergeKind(kind, ChannelErrorKind.auth);
+    return kind;
   }
   static ChannelErrorKind _kindFrom(List<String> hints, int? status) {
     final kind = classify(status, hints.join(' '));
@@ -434,7 +437,7 @@ abstract final class ChannelFlow {
     final s = raw.toUpperCase().replaceAll(RegExp(r'[_\-]+'), ' ');
     // 部分分类优先级:封号 > 验证码 > 429 > 风控 > auth > 协议。
     // NEEDS_AUTH 字样不得掩盖同串的封号/429(部分文本+错误终态)。
-    if (s.contains('BANNED') || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED') ||
+    if (RegExp(r'(^| )BANNED( |$)').hasMatch(s) || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED') ||
         raw.contains('封禁') || raw.contains('账号已禁用') || raw.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
@@ -450,16 +453,16 @@ abstract final class ChannelFlow {
         raw.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
+    if (RegExp(r'(^| )RISK( |$)').hasMatch(s) || s.contains('SUSPENDED') || s.contains('WAF') ||
+        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
+      return ChannelErrorKind.riskControl;
+    }
     if (s.contains('QUOTA EXCEEDED') || s.contains('INSUFFICIENT QUOTA') || s.contains('QUOTA EXHAUSTED') ||
         raw.contains('额度不足') || raw.contains('用量已达上限') || raw.contains('额度已用尽')) {
       return ChannelErrorKind.quotaExhausted;
     }
-    if (s.contains('RISK') || s.contains('SUSPENDED') || s.contains('WAF') ||
-        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
-      return ChannelErrorKind.riskControl;
-    }
     if (s.contains('NEEDS AUTH') || s.contains('UNAUTHORIZED') || s.contains('SESSION EXPIRED') ||
-        s.contains('FORBIDDEN') || s.contains('HTTP 401') || s.contains('HTTP 403') ||
+        s.contains('FORBIDDEN') || s.contains('HTTP 401') || s.contains('HTTP 403') || RegExp(r'HTTP 30[0-9]').hasMatch(s) ||
         s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期') || raw.contains('未登录') || raw.contains('身份验证失败')) {
       return ChannelErrorKind.auth;
     }

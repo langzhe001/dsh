@@ -10,6 +10,8 @@
 // 诚实标注:未真机联调,实验性。
 import 'dart:convert';
 
+import 'package:flutter/services.dart' show PlatformException;
+
 import '../gate/account_channel_gate.dart';
 import 'channel_adapter.dart' show ChannelFlow, ChannelErrorKind;
 import '../store/account_store.dart';
@@ -216,7 +218,7 @@ abstract final class QuotaFetch {
     } catch (e) {
       _lastFetchMs[stored.id] = now;
       try {
-        await ChannelFlow.persistStop(store, stored, ChannelFlow.classifyNativeError('$e'), originalError: e);
+        await ChannelFlow.persistStop(store, stored, ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e'), originalError: e);
       } finally {
         // 抓取失败清额度(停号落盘后清,防旧快照回写覆盖):
         // 旧新鲜缓存不得继续放行发送(失败即未知)。

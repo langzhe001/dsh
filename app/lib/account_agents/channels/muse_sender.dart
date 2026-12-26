@@ -333,7 +333,7 @@ abstract final class MuseSender {
     } on MuseSendException {
       rethrow;
     } catch (e) {
-      final s = '$e';
+      final s = e is PlatformException ? e.code : '$e';
       final acc = MuseStreamAccumulator();
       if (e is PlatformException && e.details is String) {
         for (final line in (e.details as String).split('\n')) {
@@ -345,10 +345,10 @@ abstract final class MuseSender {
       if (s.contains('MUSE_NEEDS_AUTH')) {
         throw MuseSendException('Muse 登录已失效',
             outcome: partial.isNotEmpty || needsAp ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
-            kind: ChannelErrorKind.auth, partialText: partial,
+            kind: acc.structuredKind == null ? ChannelErrorKind.auth : ChannelFlow.mergeKind(ChannelErrorKind.auth, acc.structuredKind!), partialText: partial,
             needsApproval: needsAp, approvalId: acc.approvalId);
       }
-      if (s.contains('PRE_CVM') && !needsAp) {
+      if (s.contains('PRE_CVM') && !needsAp && acc.structuredKind == null) {
         throw MuseSendException('Muse CVM 机密实例需网页端证明,未提交',
             outcome: TurnOutcome.notSubmitted, cvmFallback: true, partialText: partial);
       }
