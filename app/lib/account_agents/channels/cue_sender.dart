@@ -1,0 +1,306 @@
+// Cue/Manus 渠道协议发送(逐渠道第二项,手写对照原版 protocol_cue.rs
+// send_and_stream_reply_with_meta 逻辑,借方法不抄代码):
+//   RPC agents.v1.AgentsService/ListAgentsV2 选 isManus 会话
+//   (无则 InitManusAgent) -> Socket.IO WS(wss api.manus.im/socket.io/
+//   EIO=4) CONNECT{token} -> join_session -> user_message
+//   -> 流式 event 累加(chatDelta/chat/statusUpdate,ack 前/过期帧丢弃,
+//      delta 去重,settled 后宽限收尾)。
+// cookie/token 安全路径:全程只在原生侧解密注入
+// (AccountProfileStoreBridge.cueSend:RPC+WS 均原生),Dart 只收
+// WS 文本帧与会话 uid,永不接触 cookie/token 真值。
+// 抗封:发送前 pickAndReserve 选号(冷却停轮/间隔/并发1/粘性),
+// markUsed 持预留 token 落盘,错误经生产者冷却/NeedsAuth/协议变更;
+// 代理未接线时配代理账号拒绝发送,绝不直连泄漏出口。
+// TurnOutcome 三态:提交前失败=notSubmitted,写帧失败=unknown,
+// 已提交无回复=submitted。cue 永不 DOM 回退(原版 group_execution
+// 同规,ChannelFlow.fallbackStep 恒 null),失败只抛不降级重发。
+// 诚实标注:未真机联调,实验性;附件/审批/媒体/额度未接。
+import 'dart:convert';
+import 'dart:math';
+
+import '../executors/member_executors.dart';
+import '../gate/account_channel_gate.dart';
+import '../registry/account_registry.dart' show MemberKind;
+import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
+import '../webview/account_profiles.dart';
+import 'channel_adapter.dart';
+
+/// 原生一轮结果:frames 为 WS 文本帧原文(不含凭据)。
+typedef CueNativeResult = ({String sessionUid, List<String> frames});
+
+typedef CueTransport = Future<CueNativeResult> Function(
+  AccountRecord account, {
+  required String prompt,
+  required String msgId,
+  required int sentAtMs,
+});
+
+class CueSendException implements Exception {
+  CueSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  final String message;
+  final TurnOutcome outcome;
+  final ChannelErrorKind kind;
+  @override
+  String toString() => 'CueSendException($outcome,$kind): $message';
+}
+
+/// 原版 gen_cue_id22:22 位字母数字。
+String cueId22() {
+  const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  final r = Random.secure();
+  return List.generate(22, (_) => alphabet[r.nextInt(alphabet.length)]).join();
+}
+
+/// 流式累加器(对照原版 CueStreamAccumulator):ack 前与发送前
+/// 2 秒以上的旧帧丢弃,delta 按 id 去重,chat 全文覆盖 delta 流。
+class CueStreamAccumulator {
+  CueStreamAccumulator({required this.expectedUserMsgId, required this.sendStartedMs});
+
+  final String expectedUserMsgId;
+  final int sendStartedMs;
+  final _streams = <String, String>{};
+  final _order = <String>[];
+  final _seenDeltas = <String>{};
+  bool userMsgAcked = false;
+  int? _ackTs;
+  bool seenRunning = false;
+  bool settled = false;
+  String? errorMsg;
+
+  String get combinedText =>
+      _order.map((id) => (_streams[id] ?? '').trim()).where((s) => s.isNotEmpty).join('\n\n');
+
+  /// 吃一帧 Socket.IO 文本;非 message 事件忽略。
+  void pushTextFrame(String frame, String sessionUid) {
+    if (!frame.startsWith('42')) return;
+    final start = frame.indexOf('[');
+    if (start < 0) return;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(frame.substring(start));
+    } catch (_) {
+      return;
+    }
+    if (decoded is! List || decoded.length < 2 || decoded[0] != 'message') return;
+    final payload = decoded[1];
+    if (payload is Map) pushFrame(payload.cast<String, dynamic>(), sessionUid);
+  }
+
+  void pushFrame(Map<String, dynamic> obj, String sessionUid) {
+    final sid = obj['sessionId']?.toString() ?? '';
+    if (sid.isNotEmpty && sid != sessionUid) return;
+    final topType = obj['type']?.toString() ?? '';
+    if (topType == 'agent_error') {
+      final msg = (obj['message']?.toString() ?? 'Cue Agent 返回错误').trim();
+      if (msg.isNotEmpty) errorMsg = msg;
+      settled = true;
+      return;
+    }
+    if (topType != 'event') return;
+    final ev = obj['event'];
+    if (ev is! Map) return;
+    final evMap = ev.cast<String, dynamic>();
+    if (evMap['type'] == 'eventsNotifyEventsAfter') {
+      final arr = evMap['events'] ?? evMap['items'];
+      if (arr is List) {
+        for (final item in arr) {
+          if (item is! Map) continue;
+          final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
+          _pushSingle(inner);
+        }
+      }
+      return;
+    }
+    _pushSingle(evMap);
+  }
+
+  bool get _awaitingAck => !userMsgAcked;
+
+  void _pushSingle(Map<String, dynamic> ev) {
+    final type = ev['type']?.toString() ?? '';
+    final ts = (ev['timestamp'] as num?)?.toInt();
+    final stale = ts != null && ts < sendStartedMs - 2000;
+    final beforeAck = _ackTs != null && ts != null && ts < _ackTs!;
+    switch (type) {
+      case 'chatDelta':
+        if (_awaitingAck || stale || beforeAck) return;
+        final deltaId = ev['id']?.toString() ?? '';
+        if (deltaId.isNotEmpty && !_seenDeltas.add(deltaId)) return;
+        if ((ev['sender']?.toString() ?? 'assistant') != 'assistant') return;
+        final chunk = ((ev['delta'] as Map?)?['content']?.toString()) ?? '';
+        if (chunk.isEmpty) return;
+        final target = ev['targetEventId']?.toString() ?? '_default';
+        seenRunning = true;
+        settled = false;
+        if (!_streams.containsKey(target)) _order.add(target);
+        _streams[target] = (_streams[target] ?? '') + chunk;
+      case 'chat':
+        final sender = ev['sender']?.toString() ?? '';
+        if (sender == 'user') {
+          if (ev['id']?.toString() == expectedUserMsgId) {
+            userMsgAcked = true;
+            _ackTs = ts;
+          }
+          return;
+        }
+        if (_awaitingAck || stale || beforeAck || sender != 'assistant') return;
+        if (ev['noRender'] == true || ev['userCanceled'] == true || ev['fromSnapshot'] == true) return;
+        final msgId = ev['id']?.toString() ?? '_default';
+        final content = _extractContent(ev);
+        if (content.isNotEmpty) {
+          seenRunning = true;
+          settled = false;
+          if (!_streams.containsKey(msgId)) _order.add(msgId);
+          _streams[msgId] = content;
+        }
+        final errType = ev['errorType']?.toString().trim() ?? '';
+        if (errType.isNotEmpty) errorMsg ??= 'Cue 响应异常: $errType';
+      case 'statusUpdate':
+        if (_awaitingAck || stale || ev['fromSnapshot'] == true) return;
+        final st = ev['agentStatus']?.toString() ?? '';
+        if (const {'running', 'thinking', 'working', 'pending'}.contains(st)) {
+          seenRunning = true;
+          settled = false;
+        } else if (st == 'error') {
+          if (beforeAck) return;
+          final desc = (ev['description']?.toString() ?? 'Cue 任务运行出错').trim();
+          if (desc.isNotEmpty) errorMsg = desc;
+          settled = true;
+        } else if (st == 'stopped') {
+          if (beforeAck) return;
+          if (seenRunning || userMsgAcked || _streams.isNotEmpty) settled = true;
+        }
+    }
+  }
+
+  static String _extractContent(Map<String, dynamic> ev) {
+    final raw = ev['content']?.toString() ?? '';
+    if (raw.isNotEmpty) return raw;
+    final arr = ev['contents'];
+    if (arr is List) {
+      final parts = <String>[];
+      for (final item in arr) {
+        if (item is! Map || item['noRender'] == true) continue;
+        final v = (item['value'] ?? item['text'])?.toString().trim() ?? '';
+        if (v.isNotEmpty) parts.add(v);
+      }
+      return parts.join('\n');
+    }
+    return '';
+  }
+}
+
+abstract final class CueSender {
+  /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
+  static Future<String> sendOnce(
+    AccountRecord account,
+    String prompt, {
+    CueTransport? transport,
+    int? nowMs,
+  }) async {
+    final t = transport ?? AccountProfileStoreBridge.cueSend;
+    final msgId = cueId22();
+    final sentAtMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final CueNativeResult result;
+    try {
+      result = await t(account, prompt: prompt, msgId: msgId, sentAtMs: sentAtMs);
+    } on CueSendException {
+      rethrow;
+    } catch (e) {
+      // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
+      final s = '$e';
+      if (s.contains('CUE_NEEDS_AUTH')) {
+        throw CueSendException('Cue 登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+      }
+      if (s.contains('PRE_')) {
+        throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+      }
+      if (s.contains('POST_')) {
+        throw CueSendException('Cue 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+      }
+      throw CueSendException('Cue 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+    }
+    final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
+    for (final frame in result.frames) {
+      acc.pushTextFrame(frame, result.sessionUid);
+    }
+    final text = acc.combinedText;
+    if (text.isEmpty) {
+      // 已提交但无有效回复:cue 永不 DOM 回退,只如实抛。
+      throw CueSendException(
+        acc.errorMsg ?? 'Cue 未返回有效回复(已提交,不重发)',
+        outcome: TurnOutcome.submitted,
+        kind: ChannelFlow.classify(null, acc.errorMsg ?? ''),
+      );
+    }
+    return text;
+  }
+
+  /// 完整一轮:门/已验证/代理未接线拒绝 -> 抗封选号预留 ->
+  /// markUsed 落盘 -> 协议发送 -> 错误生产者落盘停号/冷却。
+  static Future<String> sendWithAntiBan(
+    AccountStore store,
+    String accountId,
+    String prompt, {
+    CueTransport? transport,
+    int? nowMs,
+  }) async {
+    AccountChannelGate.require(AccountChannel.cue);
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final accounts = await store.list();
+    final picked = AntiBanPolicy.pickAndReserve(
+      accounts,
+      now,
+      channel: AccountChannel.cue,
+      stickyId: accountId,
+      eligibleIds: {accountId},
+    );
+    if (picked == null) {
+      throw CueSendException('Cue 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
+    }
+    final (account, reservation) = picked;
+    try {
+      if (account.authSource != AuthSource.verified) {
+        throw CueSendException('Cue 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
+      }
+      if (account.hasProxy) {
+        throw CueSendException('代理尚未接线:拒绝直连发送防出口泄漏', outcome: TurnOutcome.notSubmitted);
+      }
+      final block = ChannelFlow.startBlock(account, now);
+      if (block != null) {
+        throw CueSendException('Cue 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
+      }
+      await store.markUsed(account, now, reservationToken: reservation.token);
+      return await sendOnce(account, prompt, transport: transport);
+    } on CueSendException catch (e) {
+      final errNow = DateTime.now().millisecondsSinceEpoch;
+      await (switch (e.kind) {
+        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
+        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
+        ChannelErrorKind.rateLimited ||
+        ChannelErrorKind.captcha ||
+        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
+        _ => Future.value(account),
+      }).catchError((_) => account);
+      rethrow;
+    } finally {
+      AntiBanPolicy.releaseReservation(reservation.token);
+    }
+  }
+}
+
+/// 注册 cue 账号执行器:只认 verified(cookie 核实)账号,
+/// 用户自证账号不注册、selectable 恒 false。未联调实验性。
+void registerCueExecutors(AccountStore store, List<AccountRecord> accounts) {
+  for (final a in accounts) {
+    if (a.channel != AccountChannel.cue || a.authSource != AuthSource.verified) continue;
+    MemberExecutorRegistry.register(
+      MemberExecutor(
+        id: a.id,
+        kind: MemberKind.accountChannel,
+        send: (prompt) => CueSender.sendWithAntiBan(store, a.id, prompt),
+      ),
+    );
+  }
+}

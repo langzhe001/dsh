@@ -202,4 +202,32 @@ abstract final class AccountProfileStoreBridge {
     if (r == null) throw StateError('HARK_NATIVE_NO_RESPONSE');
     return ((r['status'] as num).toInt(), (r['body'] as String?) ?? '');
   }
+
+  /// Cue 协议一轮(cookie/token 安全路径):RPC 选会话+Socket.IO WS
+  /// 全程原生,cookie/token 只在原生解密注入,Dart 只收 WS 文本帧。
+  /// 原生错误码带阶段前缀(PRE_/POST_/CUE_NEEDS_AUTH)供三态判定。
+  static Future<({String sessionUid, List<String> frames})> cueSend(
+    AccountRecord account, {
+    required String prompt,
+    required String msgId,
+    required int sentAtMs,
+  }) async {
+    if (account.channel != AccountChannel.cue) throw StateError('CUE_ONLY');
+    _requireValidIds(account);
+    AccountChannelGate.require(AccountChannel.cue);
+    final r = await _channel.invokeMapMethod<String, Object?>('cueSend', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': 'cue',
+      'prompt': prompt,
+      'msgId': msgId,
+      'sentAtMs': sentAtMs,
+      'timezone': (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone,
+    });
+    if (r == null) throw StateError('CUE_NATIVE_NO_RESPONSE');
+    return (
+      sessionUid: (r['sessionUid'] as String?) ?? '',
+      frames: ((r['frames'] as List?) ?? const []).map((e) => '$e').toList(),
+    );
+  }
 }

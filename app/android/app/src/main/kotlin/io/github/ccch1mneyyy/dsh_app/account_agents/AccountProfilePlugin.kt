@@ -145,6 +145,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         when (call.method) {
             "isSupported" -> result.success(supported)
             "harkRequest" -> harkRequest(call, result)
+            "cueSend" -> cueSend(call, result)
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
@@ -397,10 +398,378 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
     }
 
+    private fun cueToken(cookie: String): String? {
+        for (target in listOf("cue_session_id", "session_id")) {
+            for (part in cookie.split(";")) {
+                val kv = part.trim().split("=", limit = 2)
+                if (kv.size == 2 && kv[0].trim().equals(target, ignoreCase = true)) {
+                    val v = kv[1].trim().trim('"')
+                    if (v.isNotEmpty()) {
+                        return try {
+                            java.net.URLDecoder.decode(v, "UTF-8")
+                        } catch (e: Exception) {
+                            v
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun cueRpc(cookie: String, token: String?, serviceMethod: String, body: String): Pair<Int, String> {
+        val url = URL("https://api.manus.im/$serviceMethod")
+        val conn = url.openConnection() as HttpsURLConnection
+        conn.requestMethod = "POST"
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 15000
+        conn.readTimeout = 30000
+        conn.doOutput = true
+        conn.setRequestProperty("Cookie", cookie)
+        if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Origin", "https://cue.im")
+        conn.setRequestProperty("Referer", "https://cue.im/")
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("Accept", "application/json")
+        conn.setRequestProperty("User-Agent", CUE_UA)
+        conn.setRequestProperty("connect-protocol-version", "1")
+        conn.setRequestProperty("x-product-name", "manus-agents")
+        conn.setRequestProperty("x-client-type", "web")
+        conn.setRequestProperty("x-client-locale", "zh-CN")
+        conn.setRequestProperty("x-client-id", java.util.UUID.randomUUID().toString())
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val status = conn.responseCode
+        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.readBytes()?.take(2 * 1024 * 1024)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+        conn.disconnect()
+        return status to text
+    }
+
+    /** 最小 WS 客户端(SSLSocket 手写帧):只连 api.manus.im:443。 */
+    private class CueWs(cookie: String, timezone: String) {
+        private val socket: javax.net.ssl.SSLSocket
+        private val input: java.io.BufferedInputStream
+        private val output: java.io.OutputStream
+        private val random = java.security.SecureRandom()
+
+        init {
+            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            socket = factory.createSocket() as javax.net.ssl.SSLSocket
+            socket.connect(java.net.InetSocketAddress("api.manus.im", 443), 15000)
+            socket.soTimeout = 30000
+            socket.startHandshake()
+            input = java.io.BufferedInputStream(socket.inputStream)
+            output = socket.outputStream
+            val keyBytes = ByteArray(16).also { random.nextBytes(it) }
+            val key = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+            val tz = URLEncoder.encode(timezone, "UTF-8")
+            val req = "GET /socket.io/?EIO=4&transport=websocket&locale=zh-CN&tz=$tz" +
+                "&clientType=web&x-product-name=manus-agents&branch=&maxSessionSubscriptions=16" +
+                "&sessionViewUpdates=1 HTTP/1.1\r\n" +
+                "Host: api.manus.im\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                "Sec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n" +
+                "Cookie: $cookie\r\nOrigin: https://cue.im\r\nUser-Agent: $CUE_UA\r\n" +
+                "x-client-id: ${java.util.UUID.randomUUID()}\r\n\r\n"
+            output.write(req.toByteArray(Charsets.UTF_8))
+            output.flush()
+            val head = StringBuilder()
+            val buf = ByteArray(1)
+            while (!head.endsWith("\r\n\r\n") && head.length < 16384) {
+                val n = input.read(buf)
+                if (n < 0) break
+                head.append(buf[0].toInt().toChar())
+            }
+            if (!head.contains(" 101")) {
+                val status = Regex("HTTP/1\\.[01] (\\d+)").find(head)?.groupValues?.get(1) ?: "?"
+                throw IllegalStateException("WS_HANDSHAKE_$status")
+            }
+        }
+
+        fun setTimeoutMs(ms: Int) {
+            socket.soTimeout = ms
+        }
+
+        fun sendText(text: String) {
+            val payload = text.toByteArray(Charsets.UTF_8)
+            val mask = ByteArray(4).also { random.nextBytes(it) }
+            val head = java.io.ByteArrayOutputStream()
+            head.write(0x81)
+            when {
+                payload.size < 126 -> head.write(0x80 or payload.size)
+                payload.size <= 0xFFFF -> {
+                    head.write(0x80 or 126)
+                    head.write(payload.size shr 8)
+                    head.write(payload.size and 0xFF)
+                }
+                else -> {
+                    head.write(0x80 or 127)
+                    for (i in 7 downTo 0) head.write((payload.size.toLong() shr (8 * i)).toInt() and 0xFF)
+                }
+            }
+            head.write(mask)
+            val masked = ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
+            synchronized(output) {
+                output.write(head.toByteArray())
+                output.write(masked)
+                output.flush()
+            }
+        }
+
+        private fun sendPong(payload: ByteArray) {
+            val mask = ByteArray(4).also { random.nextBytes(it) }
+            val masked = ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
+            synchronized(output) {
+                output.write(0x8A)
+                output.write(0x80 or payload.size)
+                output.write(mask)
+                output.write(masked)
+                output.flush()
+            }
+        }
+
+        /** 读一帧文本;ping 自动 pong,close/结束返回 null。 */
+        fun readText(): String? {
+            var assembled: StringBuilder? = null
+            while (true) {
+                val b0 = input.read()
+                if (b0 < 0) return null
+                val b1 = input.read()
+                if (b1 < 0) return null
+                val fin = b0 and 0x80 != 0
+                val opcode = b0 and 0x0F
+                var len = (b1 and 0x7F).toLong()
+                if (len == 126L) {
+                    len = ((input.read() shl 8) or input.read()).toLong()
+                } else if (len == 127L) {
+                    len = 0
+                    repeat(8) { len = (len shl 8) or input.read().toLong() }
+                }
+                if (len < 0 || len > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
+                val masked = b1 and 0x80 != 0
+                val mask = if (masked) ByteArray(4) { input.read().toByte() } else null
+                val payload = ByteArray(len.toInt())
+                var off = 0
+                while (off < payload.size) {
+                    val n = input.read(payload, off, payload.size - off)
+                    if (n < 0) return null
+                    off += n
+                }
+                if (mask != null) {
+                    for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                }
+                when (opcode) {
+                    9 -> sendPong(payload)
+                    8 -> return null
+                    1, 0 -> {
+                        val text = String(payload, Charsets.UTF_8)
+                        if (fin && assembled == null) return text
+                        if (assembled == null) assembled = StringBuilder()
+                        assembled.append(text)
+                        if (fin) return assembled.toString()
+                    }
+                    else -> continue
+                }
+            }
+        }
+
+        fun close() {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Cue 协议一轮:RPC 选会话 + Socket.IO WS 全程原生,cookie/token
+     * 只在此解密注入,永不回 Dart;只回 WS 文本帧。错误码带阶段:
+     * PRE_=提交前(notSubmitted),POST_=已提交,CUE_NEEDS_AUTH=登录失效。
+     * 代理未接线由 Dart 侧拒绝发送。未真机联调,实验性。
+     */
+    private fun cueSend(call: MethodCall, result: MethodChannel.Result) {
+        val profileId = call.argument<String>("profileId")
+        val accountId = call.argument<String>("accountId")
+        val prompt = call.argument<String>("prompt")
+        val msgId = call.argument<String>("msgId")
+        val sentAtMs = (call.argument<Number>("sentAtMs"))?.toLong()
+        val timezone = call.argument<String>("timezone") ?: "Asia/Shanghai"
+        val bound = if (profileId == null) null else decodeBinding(bindings().getString(profileId, null))
+        if (!validId(profileId) || !validId(accountId) || bound == null ||
+            bound.accountId != accountId || bound.channel != "cue" ||
+            bound.domains != listOf("cue.im") ||
+            prompt.isNullOrEmpty() || prompt.length > 65536 ||
+            msgId == null || !msgId.matches(Regex("^[A-Za-z0-9]{22}$")) ||
+            sentAtMs == null || timezone.length > 64
+        ) {
+            result.error("PRE_CUE_REQUEST_REJECTED", null, null)
+            return
+        }
+        val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
+        if (cookie.isNullOrEmpty()) {
+            result.error("CUE_NEEDS_AUTH", "cookie missing", null)
+            return
+        }
+        thread {
+            var submitted = false
+            var ws: CueWs? = null
+            try {
+                val token = cueToken(cookie)
+                // 1) 选会话:ListAgentsV2 优先 isManus,无则 InitManusAgent。
+                var sessionUid: String? = null
+                val (listStatus, listBody) = cueRpc(
+                    cookie, token, "agents.v1.AgentsService/ListAgentsV2",
+                    """{"agentsOffset":0,"agentsLimit":100,"channelsOffset":0,"channelsLimit":1}""",
+                )
+                if (listStatus == 401 || listStatus == 403 ||
+                    listBody.contains("\"unauthenticated\"") || listBody.contains("\"permission_denied\"")
+                ) {
+                    throw IllegalStateException("CUE_NEEDS_AUTH")
+                }
+                if (listStatus in 200..299) {
+                    val agents = org.json.JSONObject(listBody).optJSONArray("agents")
+                    var fallback: String? = null
+                    if (agents != null) {
+                        for (i in 0 until agents.length()) {
+                            val a = agents.optJSONObject(i) ?: continue
+                            val uid = a.optString("sessionUid").trim()
+                            if (uid.isEmpty()) continue
+                            if (a.optBoolean("isManus")) {
+                                sessionUid = uid
+                                break
+                            }
+                            if (fallback == null) fallback = uid
+                        }
+                    }
+                    if (sessionUid == null) sessionUid = fallback
+                }
+                if (sessionUid.isNullOrEmpty()) {
+                    val (initStatus, initBody) = cueRpc(
+                        cookie, token, "agents.v1.AgentsService/InitManusAgent", "{}",
+                    )
+                    if (initStatus == 401 || initStatus == 403) throw IllegalStateException("CUE_NEEDS_AUTH")
+                    if (initStatus in 200..299) {
+                        sessionUid = org.json.JSONObject(initBody).optJSONObject("agent")
+                            ?.optString("sessionUid")?.trim()
+                    }
+                }
+                if (sessionUid.isNullOrEmpty()) throw IllegalStateException("PRE_CUE_NO_SESSION")
+                // 2) WS:open -> CONNECT{token} -> join_session。
+                ws = CueWs(cookie, timezone)
+                val openDeadline = System.currentTimeMillis() + 10000
+                while (true) {
+                    if (System.currentTimeMillis() > openDeadline) throw IllegalStateException("PRE_CUE_WS_OPEN_TIMEOUT")
+                    val t = ws.readText() ?: throw IllegalStateException("PRE_CUE_WS_CLOSED")
+                    if (t == "2") ws.sendText("3") else if (t.startsWith("0")) break
+                }
+                ws.sendText(if (token.isNullOrEmpty()) "40" else "40" + org.json.JSONObject().put("token", token).toString())
+                val ackDeadline = System.currentTimeMillis() + 10000
+                while (true) {
+                    if (System.currentTimeMillis() > ackDeadline) throw IllegalStateException("PRE_CUE_WS_ACK_TIMEOUT")
+                    val t = ws.readText() ?: throw IllegalStateException("PRE_CUE_WS_CLOSED")
+                    if (t == "2") {
+                        ws.sendText("3")
+                    } else if (t.startsWith("44")) {
+                        throw IllegalStateException("CUE_NEEDS_AUTH")
+                    } else if (t.startsWith("40")) {
+                        break
+                    }
+                }
+                val join = org.json.JSONArray()
+                    .put("message")
+                    .put(
+                        org.json.JSONObject()
+                            .put("id", cueId22())
+                            .put("type", "join_session")
+                            .put("sessionId", sessionUid)
+                            .put("lastMessageId", "new_session")
+                            .put("version", 2)
+                            .put("timestamp", System.currentTimeMillis()),
+                    )
+                ws.sendText("42$join")
+                // 3) user_message:写出即提交,此后失败一律 POST_。
+                val userMsg = org.json.JSONArray()
+                    .put("message")
+                    .put(
+                        org.json.JSONObject()
+                            .put("id", msgId)
+                            .put("type", "user_message")
+                            .put("sessionId", sessionUid)
+                            .put("timestamp", sentAtMs)
+                            .put("agentVersion", "agent")
+                            .put("messageType", "text")
+                            .put("content", prompt),
+                    )
+                submitted = true
+                ws.sendText("42$userMsg")
+                // 4) 收帧:settled 标记后 800ms 宽限;90s 无活动或 600s 上限收尾。
+                val frames = mutableListOf<String>()
+                var totalBytes = 0
+                val totalDeadline = System.currentTimeMillis() + 600000
+                var lastActivity = System.currentTimeMillis()
+                var settleAt: Long? = null
+                ws.setTimeoutMs(5000)
+                while (System.currentTimeMillis() < totalDeadline) {
+                    val now = System.currentTimeMillis()
+                    if (settleAt != null && now >= settleAt) break
+                    if (now - lastActivity >= 90000) break
+                    val t = try {
+                        ws.readText()
+                    } catch (e: java.net.SocketTimeoutException) {
+                        continue
+                    } ?: break
+                    lastActivity = System.currentTimeMillis()
+                    if (t == "2") {
+                        ws.sendText("3")
+                        continue
+                    }
+                    if (t.startsWith("42")) {
+                        frames.add(t)
+                        totalBytes += t.length
+                        if (totalBytes > 8 * 1024 * 1024) break
+                        if (settleAt == null && (t.contains("\"agentStatus\":\"stopped\"") ||
+                                t.contains("\"agentStatus\": \"stopped\"") ||
+                                t.contains("\"agentStatus\":\"error\"") ||
+                                t.contains("\"agentStatus\": \"error\"") ||
+                                t.contains("\"type\":\"agent_error\"") ||
+                                t.contains("\"type\": \"agent_error\""))
+                        ) {
+                            settleAt = System.currentTimeMillis() + 800
+                        }
+                    }
+                }
+                ws.close()
+                val uid = sessionUid
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.success(mapOf("sessionUid" to uid, "frames" to frames))
+                }
+            } catch (e: Exception) {
+                ws?.close()
+                val msg = e.message ?: e.javaClass.simpleName
+                val code = when {
+                    msg.contains("CUE_NEEDS_AUTH") -> "CUE_NEEDS_AUTH"
+                    msg.startsWith("PRE_") -> msg
+                    submitted -> "POST_CUE_FAILED"
+                    else -> "PRE_CUE_FAILED"
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.error(code, msg, null)
+                }
+            }
+        }
+    }
+
+    private fun cueId22(): String {
+        val alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        val random = java.security.SecureRandom()
+        return buildString { repeat(22) { append(alphabet[random.nextInt(alphabet.length)]) } }
+    }
+
     companion object {
         const val CHANNEL = "dsh/account_profiles"
         const val LOGIN_VIEW_TYPE = "dsh/account_login_webview"
         private const val COOKIE_KEY_ALIAS = "account_agents_cookie_key_v1"
+        private const val CUE_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 }
 
