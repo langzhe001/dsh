@@ -176,4 +176,30 @@ abstract final class AccountProfileStoreBridge {
     await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', 'native-captured:$mask');
     return mask;
   }
+
+  /// Hark 协议请求(cookie 安全路径):cookie 只在原生侧解密并注入
+  /// 请求头,Dart 永不接触真值;原生只许 app.hark.com 白名单路径。
+  /// 返回 (status, body)。门关/非 hark 直接抛,不发请求。
+  static Future<(int, String)> harkRequest(
+    AccountRecord account, {
+    required String method,
+    required String path,
+    Map<String, String> query = const {},
+    String? body,
+  }) async {
+    if (account.channel != AccountChannel.hark) throw StateError('HARK_ONLY');
+    _requireValidIds(account);
+    AccountChannelGate.require(AccountChannel.hark);
+    final r = await _channel.invokeMapMethod<String, Object?>('harkRequest', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': 'hark',
+      'method': method,
+      'path': path,
+      'query': query,
+      'body': body,
+    });
+    if (r == null) throw StateError('HARK_NATIVE_NO_RESPONSE');
+    return ((r['status'] as num).toInt(), (r['body'] as String?) ?? '');
+  }
 }

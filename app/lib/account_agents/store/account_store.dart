@@ -22,6 +22,11 @@ part 'account_deletion.dart';
 
 const _unset = Object();
 
+/// 认证来源(H2/M1 标注):verified=cookie 捕获非空掩码核实;
+/// userAttested=用户点确认自证(dot/instinct/grok/custom 无捕获步),
+/// 未经核实,UI 必须区分显示,协议发送只认 verified。
+enum AuthSource { none, userAttested, verified }
+
 class AccountRecord {
   AccountRecord({
     required this.id,
@@ -35,6 +40,7 @@ class AccountRecord {
     this.customSiteOrigin,
     this.enabled = false,
     bool authenticated = false,
+    AuthSource authSource = AuthSource.none,
     this.needsAuth = false,
     this.busyUntilMs = 0,
     int? quotaUsedPercent,
@@ -43,7 +49,8 @@ class AccountRecord {
     this.riskAcknowledgedMs = 0,
     required this.createdMs,
   }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100),
-       authenticated = needsAuth ? false : authenticated;
+       authenticated = needsAuth ? false : authenticated,
+       authSource = (needsAuth || !authenticated) ? AuthSource.none : authSource;
 
   final String id;
   final AccountChannel channel;
@@ -66,6 +73,7 @@ class AccountRecord {
 
   /// 登录态是否已确认有效;未认证不得进入自动化流程。
   final bool authenticated;
+  final AuthSource authSource;
 
   /// 封号/风控后置位:禁用且须重新登录确认,不得自动化(NeedsAuth)。
   final bool needsAuth;
@@ -93,6 +101,7 @@ class AccountRecord {
     Object? customSiteOrigin = _unset,
     bool? enabled,
     bool? authenticated,
+    AuthSource? authSource,
     bool? needsAuth,
     int? busyUntilMs,
     Object? quotaUsedPercent = _unset,
@@ -111,6 +120,7 @@ class AccountRecord {
     customSiteOrigin: identical(customSiteOrigin, _unset) ? this.customSiteOrigin : customSiteOrigin as String?,
     enabled: enabled ?? this.enabled,
     authenticated: (needsAuth ?? this.needsAuth) ? false : (authenticated ?? this.authenticated),
+    authSource: authSource ?? this.authSource,
     needsAuth: needsAuth ?? this.needsAuth,
     busyUntilMs: busyUntilMs ?? this.busyUntilMs,
     quotaUsedPercent: identical(quotaUsedPercent, _unset) ? this.quotaUsedPercent : quotaUsedPercent as int?,
@@ -132,6 +142,7 @@ class AccountRecord {
     'customSiteOrigin': customSiteOrigin,
     'enabled': enabled,
     'authenticated': authenticated,
+    'authSource': authSource.name,
     'needsAuth': needsAuth,
     'busyUntilMs': busyUntilMs,
     'quotaUsedPercent': quotaUsedPercent,
@@ -153,6 +164,10 @@ class AccountRecord {
     customSiteOrigin: j['customSiteOrigin'] as String?,
     enabled: j['enabled'] as bool? ?? false,
     authenticated: (j['needsAuth'] as bool? ?? false) ? false : (j['authenticated'] as bool? ?? false),
+    // 旧记录无来源字段:已认证一律降 userAttested,不冒充已验证。
+    authSource:
+        AuthSource.values.where((e) => e.name == j['authSource']).firstOrNull ??
+        ((j['authenticated'] as bool? ?? false) ? AuthSource.userAttested : AuthSource.none),
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
@@ -366,12 +381,17 @@ final class AccountStore {
       if (record.enabled && !(record.authenticated && !record.needsAuth && record.riskAcknowledgedMs > 0)) {
         throw StateError('ACCOUNT_ENABLE_GUARD');
       }
-      if (old == null && (record.enabled || record.authenticated || record.riskAcknowledgedMs > 0)) {
+      if (old == null &&
+          (record.enabled ||
+              record.authenticated ||
+              record.authSource != AuthSource.none ||
+              record.riskAcknowledgedMs > 0)) {
         throw StateError('ACCOUNT_TRANSITION_GUARD');
       }
       if (old != null &&
           ((old.needsAuth && !record.needsAuth) ||
               (!old.authenticated && record.authenticated) ||
+              (record.authSource != old.authSource) ||
               (record.riskAcknowledgedMs != old.riskAcknowledgedMs))) {
         throw StateError('ACCOUNT_TRANSITION_GUARD');
       }
@@ -535,7 +555,11 @@ final class AccountStore {
   });
 
   /// needsAuth 恢复:仅人工重新登录确认后;恢复后仍停用,须手动启用。
-  Future<AccountRecord> recoverAuth(AccountRecord record, {required bool loginConfirmed}) => _serialized(() async {
+  Future<AccountRecord> recoverAuth(
+    AccountRecord record, {
+    required bool loginConfirmed,
+    AuthSource source = AuthSource.userAttested,
+  }) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_RECOVERY_NOT_CONFIRMED');
     _requireNotDeleting(record.id);
     AccountChannelGate.require(record.channel);
@@ -546,6 +570,7 @@ final class AccountStore {
       stored.copyWith(
         enabled: false,
         authenticated: true,
+        authSource: source,
         needsAuth: false,
         busyUntilMs: 0,
         cooldownUntilMs: 0,
@@ -568,7 +593,11 @@ final class AccountStore {
   });
 
   /// 首认证生产者:登录确认后未认证->已认证(仍停用),解启用死锁。
-  Future<AccountRecord> confirmFirstAuth(AccountRecord record, {required bool loginConfirmed}) => _serialized(() async {
+  Future<AccountRecord> confirmFirstAuth(
+    AccountRecord record, {
+    required bool loginConfirmed,
+    AuthSource source = AuthSource.userAttested,
+  }) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_NOT_CONFIRMED');
     _requireNotDeleting(record.id);
     AccountChannelGate.require(record.channel);
@@ -578,7 +607,13 @@ final class AccountStore {
     final stored = await _bound(record);
     if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
     return _upsert(
-      stored.copyWith(authenticated: true, enabled: false, proxyUrl: null, hasProxy: stored.hasProxy),
+      stored.copyWith(
+        authenticated: true,
+        authSource: source,
+        enabled: false,
+        proxyUrl: null,
+        hasProxy: stored.hasProxy,
+      ),
       trustedTransition: true,
     );
   });
@@ -626,7 +661,12 @@ final class AccountStore {
     final ids = {for (final a in all) a.id};
     final profiles = {for (final a in all) a.profileId};
     for (final r in records) {
-      if (r.enabled || r.authenticated || r.needsAuth || r.riskAcknowledgedMs != 0 || r.hasProxy) {
+      if (r.enabled ||
+          r.authenticated ||
+          r.authSource != AuthSource.none ||
+          r.needsAuth ||
+          r.riskAcknowledgedMs != 0 ||
+          r.hasProxy) {
         throw StateError('IMPORT_RECORD_NOT_FRESH');
       }
       if (!isValidAccountId(r.id) || !isValidAccountId(r.profileId)) {

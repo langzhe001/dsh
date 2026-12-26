@@ -1,5 +1,5 @@
 // 设置 › 账号渠道:门控(默认全关)+账号 CRUD/启用(抗封确认)+
-// 隔离 profile 登录面+额度板+口令加密导出/导入入口。
+// 隔离 profile 登录面+额度板+密码加密导出/导入入口。
 // 凭据只进 vault/原生加密存储,本页不显示任何秘密真值。
 import 'dart:async';
 import 'dart:math';
@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../account_agents/channels/channel_adapter.dart';
+import '../../account_agents/channels/hark_sender.dart';
 import '../../account_agents/gate/account_channel_gate.dart';
 import '../../account_agents/store/account_store.dart';
 import '../../account_agents/store/quota_and_export.dart';
@@ -58,6 +59,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
   Future<void> _reload() async {
     try {
       final accounts = await _store.list();
+      registerHarkExecutors(_store, accounts);
       final supported = await AccountProfileStoreBridge.isSupported();
       if (mounted) {
         setState(() {
@@ -150,7 +152,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                 TextField(
                   controller: proxy,
                   obscureText: true,
-                  decoration: const InputDecoration(labelText: '代理(可选,加密存 vault)'),
+                  decoration: const InputDecoration(labelText: '代理(可选,加密存 vault;发送未接线,配代理账号拒绝发送)'),
                 ),
               ],
             ),
@@ -212,7 +214,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         content: TextField(
           controller: controller,
           obscureText: true,
-          decoration: const InputDecoration(labelText: '口令(至少 8 位)'),
+          decoration: const InputDecoration(labelText: '密码(至少 8 位)'),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
@@ -248,7 +250,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       ),
     );
     if (pasted == null || pasted.trim().isEmpty) return;
-    final password = await _passwordDialog('导入口令');
+    final password = await _passwordDialog('导入密码');
     if (password == null || password.isEmpty) return;
     final preview = await EncryptedExport.previewImport(pasted.trim(), password);
     if (!mounted) return;
@@ -280,8 +282,8 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('协议发送尚未接线:本页仅做账号登录与管理(隔离 profile 登录、启用开关、额度缓存、加密导出)。启用账号不代表可发送消息,发送接通前请勿当作可用渠道。'),
-          children: [ListTile(title: Text('仅登录 / 管理,发送未接线'))],
+          footer: Text('Hark 协议发送已接线(未真机联调,实验性);其余渠道仅登录/管理,启用不代表可发送。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          children: [ListTile(title: Text('Hark 发送实验性未联调;其余仅登录/管理'))],
         ),
         if (_error != null)
           SettingsSection(
@@ -343,16 +345,20 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   '${_accounts[i].needsAuth
                       ? '需重新登录'
                       : _accounts[i].authenticated
-                      ? '已登录'
+                      ? (_accounts[i].authSource == AuthSource.verified ? '已登录(已验证)' : '已登录(用户自证,未验证)')
                       : '未登录'} · '
                   '额度已用 ${quota[i] == null ? '未知/门关' : '${quota[i]!.usedPercent}%(缓存)'}'
-                  '${_accounts[i].hasProxy ? ' · 代理已配' : ''}',
+                  '${_accounts[i].hasProxy ? ' · 代理已配(未接线,拒绝发送防直连)' : ' · 直连出口'}',
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    TextButton(onPressed: () => unawaited(_login(_accounts[i])), child: const Text('登录')),
-                    Switch(value: _accounts[i].enabled, onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v))),
+                    if (_accounts[i].channel == AccountChannel.gemini)
+                      const Text('仅手动浏览')
+                    else ...[
+                      TextButton(onPressed: () => unawaited(_login(_accounts[i])), child: const Text('登录')),
+                      Switch(value: _accounts[i].enabled, onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v))),
+                    ],
                     IconButton(icon: const Icon(AppIcons.delete), onPressed: () => unawaited(_delete(_accounts[i]))),
                   ],
                 ),
@@ -378,7 +384,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         ),
         SettingsSection(
           title: '加密导出 / 导入',
-          footer: const Text('默认关。导出不含任何凭据,口令加密;导入后须重新登录并确认风险。'),
+          footer: const Text('默认关。导出不含任何凭据,密码加密;导入后须重新登录并确认风险。'),
           children: [
             SettingsSwitchTile(
               icon: AppIcons.share,
@@ -454,10 +460,20 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
         );
         if (mask.isEmpty) throw StateError('未捕获到登录 cookie,请完成登录后再确认');
       }
+      // 捕获渠道非空掩码=verified;无捕获步渠道=用户自证未验证。
+      final source =
+          const {
+            AccountChannel.muse,
+            AccountChannel.hark,
+            AccountChannel.cue,
+            AccountChannel.xiaodou,
+          }.contains(widget.account.channel)
+          ? AuthSource.verified
+          : AuthSource.userAttested;
       if (widget.account.needsAuth) {
-        await _store.recoverAuth(widget.account, loginConfirmed: true);
+        await _store.recoverAuth(widget.account, loginConfirmed: true, source: source);
       } else {
-        await _store.confirmFirstAuth(widget.account, loginConfirmed: true);
+        await _store.confirmFirstAuth(widget.account, loginConfirmed: true, source: source);
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录态已确认(仍停用,回列表手动启用)')));
@@ -490,7 +506,10 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: [
-                const MaterialBanner(content: Text('仅登录管理:协议发送尚未接线,确认登录态不代表可发送。'), actions: [SizedBox.shrink()]),
+                const MaterialBanner(
+                  content: Text('Hark 发送实验性未联调;其余渠道仅登录管理,确认登录态不代表可发送。'),
+                  actions: [SizedBox.shrink()],
+                ),
                 Expanded(
                   child: AndroidView(
                     viewType: AccountProfileStoreBridge.loginViewType,

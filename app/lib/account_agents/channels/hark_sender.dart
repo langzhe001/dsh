@@ -1,0 +1,333 @@
+// Hark 渠道协议发送(逐渠道第一项,手写对照原版 protocol_hark.rs
+// send_and_poll_reply 逻辑,借方法不抄代码):
+//   主会话 GET /api/conversations/main?timezone
+//   -> 预轮询 GET /api/sync/poll 记基线消息 id
+//   -> POST /api/messages/send?cid (idempotencyKey+responseMessageId)
+//   -> 轮询 sync/poll frames(snapshot/patches)取新 assistant 回复,
+//      稳定 3 轮才算完成。
+// cookie 安全路径:只在原生侧解密注入请求头(AccountProfileStoreBridge
+// .harkRequest),Dart 永不接触 cookie 真值;vault 只存捕获标记。
+// 抗封:发送前 pickAndReserve 选号(冷却停轮/间隔/并发1/粘性),
+// markUsed 持预留 token 落盘,错误经 ChannelFlow.recordError 生产者
+// 冷却/NeedsAuth/协议变更;代理未接线时配代理账号拒绝发送,
+// 绝不直连泄漏出口。TurnOutcome 三态:明确拒绝码=notSubmitted
+// (才许 DOM 回退),POST 网络失败=unknown(不重发),成功=submitted。
+// 诚实标注:未真机联调,实验性;附件/审批/媒体未接。
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import '../executors/member_executors.dart';
+import '../gate/account_channel_gate.dart';
+import '../registry/account_registry.dart' show MemberKind;
+import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
+import '../webview/account_profiles.dart';
+import 'channel_adapter.dart';
+
+typedef HarkTransport = Future<(int, String)> Function(
+  AccountRecord account, {
+  required String method,
+  required String path,
+  Map<String, String> query,
+  String? body,
+});
+
+class HarkSendException implements Exception {
+  HarkSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  final String message;
+  final TurnOutcome outcome;
+  final ChannelErrorKind kind;
+  @override
+  String toString() => 'HarkSendException($outcome,$kind): $message';
+}
+
+String _uuid() {
+  final r = Random.secure();
+  final b = List.generate(16, (_) => r.nextInt(256));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  final h = b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+  return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
+}
+
+class _Msg {
+  _Msg(this.role, this.content, this.streaming);
+  String role;
+  String content;
+  bool streaming;
+}
+
+abstract final class HarkSender {
+  static const _api = '/api';
+
+  /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
+  static Future<String> sendOnce(
+    AccountRecord account,
+    String prompt, {
+    HarkTransport? transport,
+    Duration pollDeadline = const Duration(seconds: 120),
+    Duration pollInterval = const Duration(milliseconds: 450),
+  }) async {
+    final t = transport ?? AccountProfileStoreBridge.harkRequest;
+    final tz = (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone!;
+    // 1) 主会话
+    final (mainStatus, mainBody) = await _get(t, account, '$_api/conversations/main', {'timezone': tz});
+    _throwIfAuth(mainStatus);
+    if (mainStatus < 200 || mainStatus >= 300) {
+      throw HarkSendException(
+        'Hark 主会话 HTTP $mainStatus',
+        outcome: TurnOutcome.notSubmitted,
+        kind: ChannelFlow.classify(mainStatus, mainBody),
+      );
+    }
+    final mainJson = _json(mainBody);
+    final cid = (mainJson['conversationId'] ?? mainJson['id'])?.toString().trim() ?? '';
+    if (cid.isEmpty) {
+      throw HarkSendException('Hark 主会话缺少 conversationId', outcome: TurnOutcome.notSubmitted);
+    }
+    final managerId = _uuid();
+    final messages = <String, _Msg>{};
+    // 2) 预轮询基线(原版 2 次尝试)
+    for (var i = 0; i < 2; i++) {
+      if (await _poll(t, account, cid, managerId, messages)) break;
+    }
+    final beforeIds = messages.keys.toSet();
+    final beforeText = {for (final e in messages.entries) e.key: e.value.content};
+    // 3) 发送(幂等键+响应 id,对照原版)
+    final responseId = _uuid();
+    final body = jsonEncode({
+      'timezone': tz,
+      'conversationId': cid,
+      'message': prompt,
+      'idempotencyKey': _uuid(),
+      'responseMessageId': responseId,
+    });
+    int sendStatus;
+    String sendBody;
+    try {
+      (sendStatus, sendBody) = await t(
+        account,
+        method: 'POST',
+        path: '$_api/messages/send',
+        query: {'cid': cid},
+        body: body,
+      );
+    } catch (e) {
+      // POST 已发出但结果未知:按已提交对待,禁止重发/DOM 回退。
+      throw HarkSendException('Hark 发送请求失败: $e', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+    }
+    if (sendStatus < 200 || sendStatus >= 300) {
+      // 明确拒绝码=确认未提交(原版 checkpoint(false) 同集);
+      // 5xx 可能已受理=unknown。
+      final definite = const {400, 401, 403, 404, 422, 429}.contains(sendStatus);
+      throw HarkSendException(
+        'Hark 发送 HTTP $sendStatus',
+        outcome: definite ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
+        kind: ChannelFlow.classify(sendStatus, sendBody),
+      );
+    }
+    // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮。
+    final deadline = DateTime.now().add(pollDeadline);
+    var settled = 0;
+    var lastText = '';
+    while (DateTime.now().isBefore(deadline)) {
+      await _poll(t, account, cid, managerId, messages);
+      final text = _replyText(messages, beforeIds, beforeText, responseId);
+      if (text.isNotEmpty && text == lastText) {
+        if (++settled >= 3) return text;
+      } else {
+        settled = 0;
+        lastText = text;
+      }
+      await Future<void>.delayed(pollInterval);
+    }
+    throw HarkSendException('Hark 回复轮询超时(已提交,不重发)', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+  }
+
+  static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
+    try {
+      return await t(a, method: 'GET', path: path, query: query);
+    } catch (e) {
+      throw HarkSendException('Hark 请求失败: $e', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+    }
+  }
+
+  static void _throwIfAuth(int status) {
+    if (status == 401 || status == 403) {
+      throw HarkSendException('Hark 登录已过期', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+    }
+  }
+
+  static Map<String, dynamic> _json(String body) {
+    try {
+      final v = jsonDecode(body);
+      return v is Map ? v.cast<String, dynamic>() : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// 一次 sync/poll 并应用 frames;401/403 抛 auth,其余失败返回 false。
+  static Future<bool> _poll(
+    HarkTransport t,
+    AccountRecord a,
+    String cid,
+    String managerId,
+    Map<String, _Msg> messages,
+  ) async {
+    final (status, body) = await _get(t, a, '$_api/sync/poll', {
+      'conversationId': cid,
+      'manager': managerId,
+      'v': '2',
+      'mode': 'in_tab',
+      'dial': 'initial',
+      'first': '1',
+    });
+    _throwIfAuth(status);
+    if (status < 200 || status >= 300) return false;
+    final frames = _json(body)['frames'];
+    if (frames is List) {
+      for (final fr in frames) {
+        final v = fr is String ? _json(fr) : (fr is Map ? fr.cast<String, dynamic>() : null);
+        if (v != null) _applyFrame(v, messages);
+      }
+    }
+    return true;
+  }
+
+  static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m) {
+    final mid = (m['id']?.toString() ?? id ?? '').trim();
+    if (mid.isEmpty) return;
+    messages[mid] = _Msg(
+      m['role']?.toString() ?? '',
+      (m['content'] ?? m['text'] ?? m['message'] ?? '').toString(),
+      m['isStreaming'] == true,
+    );
+  }
+
+  static void _applyFrame(Map<String, dynamic> frame, Map<String, _Msg> messages) {
+    switch (frame['type']) {
+      case 'snapshot':
+        final data = frame['data'] is Map ? (frame['data'] as Map).cast<String, dynamic>() : frame;
+        final msgs = data['messages'];
+        if (msgs is List) {
+          for (final m in msgs) {
+            if (m is Map) _upsert(messages, null, m.cast<String, dynamic>());
+          }
+        } else if (msgs is Map) {
+          for (final e in msgs.entries) {
+            if (e.value is Map) _upsert(messages, e.key.toString(), (e.value as Map).cast<String, dynamic>());
+          }
+        }
+      case 'patches':
+        final patches = frame['data'] is List ? frame['data'] as List : (frame['patches'] as List? ?? const []);
+        for (final p in patches) {
+          if (p is! Map) continue;
+          final patch = p.cast<String, dynamic>();
+          final id = (patch['id'] ?? patch['messageId'])?.toString();
+          switch (patch['op']) {
+            case 'entry_add' || 'message_add':
+              final v = patch['value'] ?? patch['message'];
+              if (v is Map) _upsert(messages, id, v.cast<String, dynamic>());
+            case 'message_update':
+              final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
+              final existing = id == null ? null : messages[id];
+              if (existing != null) {
+                final c = fields['content'] ?? fields['text'] ?? fields['message'];
+                if (c is String) existing.content = c;
+                if (fields['delta'] is String) existing.content += fields['delta'] as String;
+                if (fields['isStreaming'] is bool) existing.streaming = fields['isStreaming'] as bool;
+              }
+          }
+        }
+    }
+  }
+
+  static String _replyText(
+    Map<String, _Msg> messages,
+    Set<String> beforeIds,
+    Map<String, String> beforeText,
+    String responseId,
+  ) {
+    // 优先本轮 responseMessageId,其次新 assistant 消息。
+    final direct = messages[responseId];
+    if (direct != null && direct.content.trim().isNotEmpty && !direct.streaming) {
+      return direct.content.trim();
+    }
+    for (final e in messages.entries) {
+      final m = e.value;
+      if (m.role != 'assistant' || m.streaming || m.content.trim().isEmpty) continue;
+      if (!beforeIds.contains(e.key) || beforeText[e.key] != m.content) return m.content.trim();
+    }
+    return '';
+  }
+
+  /// 完整一轮:门/健康/已验证/代理未接线拒绝 -> 抗封选号预留 ->
+  /// markUsed 落盘 -> 协议发送 -> 错误生产者落盘停号/冷却。
+  static Future<String> sendWithAntiBan(
+    AccountStore store,
+    String accountId,
+    String prompt, {
+    HarkTransport? transport,
+    int? nowMs,
+  }) async {
+    AccountChannelGate.require(AccountChannel.hark);
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final accounts = await store.list();
+    final picked = AntiBanPolicy.pickAndReserve(
+      accounts,
+      now,
+      channel: AccountChannel.hark,
+      stickyId: accountId,
+      eligibleIds: {accountId},
+    );
+    if (picked == null) {
+      throw HarkSendException('Hark 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
+    }
+    final (account, reservation) = picked;
+    try {
+      if (account.authSource != AuthSource.verified) {
+        throw HarkSendException('Hark 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
+      }
+      if (account.hasProxy) {
+        throw HarkSendException('代理尚未接线:拒绝直连发送防出口泄漏', outcome: TurnOutcome.notSubmitted);
+      }
+      final block = ChannelFlow.startBlock(account, now);
+      if (block != null) {
+        throw HarkSendException('Hark 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
+      }
+      await store.markUsed(account, now, reservationToken: reservation.token);
+      return await sendOnce(account, prompt, transport: transport);
+    } on HarkSendException catch (e) {
+      // 错误生产者:auth/banned->NeedsAuth,429/风控->冷却,协议->停用。
+      final errNow = DateTime.now().millisecondsSinceEpoch;
+      await (switch (e.kind) {
+        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
+        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
+        ChannelErrorKind.rateLimited ||
+        ChannelErrorKind.captcha ||
+        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
+        _ => Future.value(account),
+      }).catchError((_) => account);
+      rethrow;
+    } finally {
+      AntiBanPolicy.releaseReservation(reservation.token);
+    }
+  }
+}
+
+/// 注册全部 hark 账号执行器(selectable 唯一就绪事实源)。
+/// 未联调实验性:注册不等于已验证可达,发送失败三态如实抛。
+void registerHarkExecutors(AccountStore store, List<AccountRecord> accounts) {
+  for (final a in accounts) {
+    if (a.channel != AccountChannel.hark) continue;
+    MemberExecutorRegistry.register(
+      MemberExecutor(
+        id: a.id,
+        kind: MemberKind.accountChannel,
+        send: (prompt) => HarkSender.sendWithAntiBan(store, a.id, prompt),
+      ),
+    );
+  }
+}

@@ -28,6 +28,10 @@ import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+import kotlin.concurrent.thread
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -140,6 +144,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "isSupported" -> result.success(supported)
+            "harkRequest" -> harkRequest(call, result)
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
@@ -308,6 +313,87 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
             }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun decryptCookie(profileId: String): String? {
+        val stored = cookieVault().getString(profileId, null) ?: return null
+        val parts = stored.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE, cookieKey(),
+            GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)),
+        )
+        return String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+    }
+
+    /**
+     * Hark 协议请求:cookie 只在此解密注入请求头,永不回 Dart。
+     * 只许 app.hark.com 白名单路径,绑定 account+channel=hark 核实,
+     * 不跟随重定向,响应体封顶。代理未接线由 Dart 侧拒绝发送。
+     */
+    private fun harkRequest(call: MethodCall, result: MethodChannel.Result) {
+        val profileId = call.argument<String>("profileId")
+        val accountId = call.argument<String>("accountId")
+        val method = call.argument<String>("method")
+        val path = call.argument<String>("path")
+        @Suppress("UNCHECKED_CAST")
+        val query = call.argument<Map<String, String>>("query") ?: emptyMap()
+        val body = call.argument<String>("body")
+        val allowedPaths = setOf(
+            "/api/auth/get-session", "/api/conversations/main",
+            "/api/sync/poll", "/api/messages/send", "/api/billing/summary",
+        )
+        val bound = if (profileId == null) null else decodeBinding(bindings().getString(profileId, null))
+        if (!validId(profileId) || !validId(accountId) || bound == null ||
+            bound.accountId != accountId || bound.channel != "hark" ||
+            bound.domains != listOf("app.hark.com") ||
+            method !in setOf("GET", "POST") || path !in allowedPaths ||
+            (body != null && body.length > 65536) || query.size > 16 ||
+            query.any { (k, v) -> k.length > 64 || v.length > 512 }
+        ) {
+            result.error("HARK_REQUEST_REJECTED", path, null)
+            return
+        }
+        val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
+        if (cookie.isNullOrEmpty()) {
+            result.error("HARK_COOKIE_MISSING", null, null)
+            return
+        }
+        thread {
+            try {
+                val qs = query.entries.joinToString("&") { (k, v) ->
+                    URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
+                }
+                val url = URL("https://app.hark.com" + path + if (qs.isEmpty()) "" else "?$qs")
+                val conn = url.openConnection() as HttpsURLConnection
+                conn.requestMethod = method
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15000
+                conn.readTimeout = 35000
+                conn.setRequestProperty("Cookie", cookie)
+                conn.setRequestProperty("Origin", "https://app.hark.com")
+                conn.setRequestProperty("Referer", "https://app.hark.com/")
+                conn.setRequestProperty("Accept", "application/json")
+                if (method == "POST") {
+                    conn.doOutput = true
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.outputStream.use { it.write((body ?: "{}").toByteArray(Charsets.UTF_8)) }
+                }
+                val status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.readBytes()?.take(2 * 1024 * 1024)
+                    ?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+                conn.disconnect()
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.success(mapOf("status" to status, "body" to text))
+                }
+            } catch (e: Exception) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.error("HARK_NETWORK", e.javaClass.simpleName, null)
+                }
+            }
         }
     }
 
