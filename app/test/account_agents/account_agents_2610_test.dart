@@ -1,7 +1,6 @@
 import 'package:dsh_app/account_agents/channels/channel_adapter.dart';
 import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
-import 'package:dsh_app/account_agents/store/account_deletion.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
 import 'package:dsh_app/account_agents/store/quota_and_export.dart';
@@ -141,8 +140,9 @@ void main() {
     expect(() => store.upsert(seeded.copyWith(quotaUsedPercent: 0)), throwsStateError);
     final quota = await store.recordQuota(seeded, 42);
     expect(quota.quotaUsedPercent, 42);
-    final used = await store.markUsed(quota, now);
-    expect(used.lastUsedMs, now);
+    final reservation = AntiBanPolicy.reserve(quota, now + 10000)!;
+    final used = await store.markUsed(quota, now + 10000, reservationToken: reservation.token);
+    expect(used.lastUsedMs, now + 10000);
     final vault = AccountVault(prefs: prefs);
     expect(() => vault.deleteAccount('a\u0000b'), throwsArgumentError);
     expect(() => vault.hasAny(''), throwsArgumentError);
@@ -175,8 +175,19 @@ void main() {
 
   test('negative: export preview commit binding', () async {
     SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final store = AccountStore(prefs: prefs);
+    await store.seedForTest(rec('z'));
     await EncryptedExport.setExportConsent(true);
     final exported = await EncryptedExport.exportAccounts([rec('z')], 'long-password-123');
+    final svc = AccountDeletionService(
+      store: store,
+      vault: AccountVault(prefs: prefs),
+      profileExists: (_) async => ProfileExistence.absent,
+      profileDeleter: (_, _) async => true,
+      mediaApplicable: false,
+    );
+    expect((await svc.delete(rec('z'))).complete, isTrue);
     final preview = await EncryptedExport.previewImport(exported, 'long-password-123');
     expect(preview.records.single.profileId, isEmpty);
     final committed = await EncryptedExport.commitImport(preview, newProfileId: (r) => 'p-new-${r.id}');

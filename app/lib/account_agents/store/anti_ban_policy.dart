@@ -29,7 +29,6 @@ abstract final class AntiBanPolicy {
   static const maxJitterMs = 1500;
   static const maxConcurrentPerAccount = 1;
   static final _reservations = <String, AccountReservation>{};
-  static var _reservationSeq = 0;
 
   static void _pruneReservations(int nowMs) => _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
 
@@ -42,10 +41,16 @@ abstract final class AntiBanPolicy {
   static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 300000}) {
     _pruneReservations(nowMs);
     if (_reservations.containsKey(a.id) || !usable(a, nowMs)) return null;
-    final token = '${a.id}:$nowMs:${_reservationSeq++}';
+    final r0 = Random.secure();
+    final token = List.generate(16, (_) => r0.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
     final r = AccountReservation(a.id, token, nowMs + ttlMs);
     _reservations[a.id] = r;
     return r;
+  }
+
+  static bool ownsReservation(String accountId, String token, int nowMs) {
+    _pruneReservations(nowMs);
+    return _reservations[accountId]?.token == token;
   }
 
   static bool releaseReservation(String token) {
@@ -70,7 +75,7 @@ abstract final class AntiBanPolicy {
 
   static int _jitterMs(AccountRecord a) => a.lastUsedMs == 0 ? 0 : (a.id.hashCode ^ a.lastUsedMs) % maxJitterMs;
   static bool intervalOk(AccountRecord a, int nowMs) =>
-      a.lastUsedMs == 0 || nowMs >= a.lastUsedMs + minRequestIntervalMs + _jitterMs(a);
+      a.lastUsedMs == 0 || (nowMs >= a.lastUsedMs && nowMs >= a.lastUsedMs + minRequestIntervalMs + _jitterMs(a));
 
   static bool usable(AccountRecord a, int nowMs) {
     final h = health(a, nowMs);
@@ -115,7 +120,7 @@ abstract final class AntiBanPolicy {
     ];
     // 冲突组也停轮:任一同渠道记录冷却/NeedsAuth 整轮停选,
     // 不得靠重复冲突藏起封号账号绕停轮。
-    if (channelAccounts.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
+    if (channelAccounts.any((a) => a.cooldownUntilMs > nowMs || (a.needsAuth && a.enabled))) return null;
     // 去重:同 id 或同 profile 冲突整组排除,完全相同只留一份。
     final byId = <String, List<AccountRecord>>{};
     for (final a in channelAccounts) {
@@ -131,7 +136,7 @@ abstract final class AntiBanPolicy {
       }
     }
     final profileCounts = <String, int>{};
-    for (final a in pool) {
+    for (final a in accounts) {
       profileCounts[a.profileId] = (profileCounts[a.profileId] ?? 0) + 1;
     }
     pool.removeWhere((a) => (profileCounts[a.profileId] ?? 0) > 1);
@@ -147,6 +152,7 @@ abstract final class AntiBanPolicy {
         if (usable(a, nowMs) && eligible(a) && stickyOk(a) && intervalOk(a, nowMs)) {
           return a;
         }
+        if (usable(a, nowMs) && eligible(a) && stickyOk(a) && !intervalOk(a, nowMs)) return null;
         if (health(a, nowMs) == AccountHealth.exhausted) break;
         if (_reservations.containsKey(a.id)) return null;
         if (excludedIds.contains(a.id)) break;

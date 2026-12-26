@@ -3,10 +3,25 @@ import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/quota_and_export.dart';
+import 'package:dsh_app/account_agents/vault/account_vault.dart';
+import 'package:dsh_app/account_agents/webview/account_profiles.dart';
+import 'package:dsh_app/secrets/secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+class _FakeSecureStorage extends AppSecureStorage {
+  final map = <String, String>{};
+  @override
+  Future<String?> read({required String key}) async => map[key];
+  @override
+  Future<void> write({required String key, required String? value}) async =>
+      value == null ? map.remove(key) : map[key] = value;
+  @override
+  Future<void> delete({required String key}) async => map.remove(key);
+}
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   test('approval binding anti-replay, never auto approve', () async {
     final q = ApprovalQueue();
     final r = ApprovalRequest(
@@ -76,7 +91,19 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await SharedPreferences.getInstance();
     await EncryptedExport.setExportConsent(true);
+    final prefs = await SharedPreferences.getInstance();
+    final vault = AccountVault(storage: _FakeSecureStorage(), prefs: prefs);
+    final store = AccountStore(prefs: prefs, vault: vault);
+    await store.seedForTest(account);
     final exported = await EncryptedExport.exportAccounts([account], 'long-password-123');
+    final svc = AccountDeletionService(
+      store: store,
+      vault: vault,
+      profileExists: (_) async => ProfileExistence.absent,
+      profileDeleter: (_, _) async => true,
+      mediaApplicable: false,
+    );
+    expect((await svc.delete(account)).complete, isTrue);
     final preview = await EncryptedExport.previewImport(exported, 'long-password-123');
     expect(preview.records.single.id, 'a');
     expect(preview.records.single.enabled, isFalse);

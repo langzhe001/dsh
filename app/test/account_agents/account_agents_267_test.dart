@@ -4,7 +4,6 @@ import 'package:dsh_app/account_agents/channels/channel_adapter.dart';
 import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/registry/account_registry.dart';
-import 'package:dsh_app/account_agents/store/account_deletion.dart';
 import 'package:dsh_app/account_agents/webview/account_profiles.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
@@ -131,11 +130,11 @@ void main() {
       ], 'long-password-123'),
       throwsArgumentError,
     );
-    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123');
     await AccountStore(
       prefs: prefs,
       vault: AccountVault(storage: _FakeSecureStorage(), prefs: prefs),
     ).seedForTest(rec('a'));
+    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123');
     expect(() => EncryptedExport.previewImport(exported, 'long-password-123'), throwsFormatException);
   });
 
@@ -163,8 +162,14 @@ void main() {
 
   test('fallback steps consistent + CVM exact token', () {
     for (final ch in AccountChannel.values) {
-      AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: {ch}, loaded: true));
-      final hasStep = ChannelFlow.steps(ch).contains(ChannelFlowStep.domFallback);
+      AccountChannelGate.rememberForTest(
+        AccountChannelSwitches(
+          master: true,
+          channels: {ch},
+          customOrigins: const {'https://example.com'},
+          loaded: true,
+        ),
+      );
       final account = AccountRecord(
         id: 'a',
         channel: ch,
@@ -176,16 +181,7 @@ void main() {
         riskAcknowledgedMs: 1,
         createdMs: 0,
       );
-      if (ch == AccountChannel.custom) {
-        AccountChannelGate.rememberForTest(
-          const AccountChannelSwitches(
-            master: true,
-            channels: {AccountChannel.custom},
-            customOrigins: {'https://example.com'},
-            loaded: true,
-          ),
-        );
-      }
+      final hasStep = ChannelFlow.steps(ch, account: account).contains(ChannelFlowStep.domFallback);
       final allowed =
           ChannelFlow.fallbackStep(
             ch,

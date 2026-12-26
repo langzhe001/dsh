@@ -22,7 +22,8 @@ import 'account_store.dart';
 class QuotaWindow {
   QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds})
     : usedPercent = usedPercent.clamp(0, 100) {
-    if ((resetAtMs != null && (resetAtMs! < 0 || resetAtMs! > 4102444800000)) ||
+    if ((resetAtMs != null &&
+            (resetAtMs! <= DateTime.now().millisecondsSinceEpoch || resetAtMs! > 4102444800000)) ||
         (windowSeconds != null && (windowSeconds! <= 0 || windowSeconds! > 31536000))) {
       throw ArgumentError('QUOTA_WINDOW_INVALID');
     }
@@ -54,11 +55,12 @@ abstract final class QuotaBoard {
 }
 
 class ImportPreview {
-  ImportPreview._({required List<AccountRecord> records, required this.warnings, required this.issuedMs})
+  ImportPreview._({required List<AccountRecord> records, required this.warnings, required this.issuedMs, required this.consentSeq})
     : records = List.unmodifiable(records);
   final List<AccountRecord> records;
   final List<String> warnings;
   final int issuedMs;
+  final int consentSeq;
 }
 
 abstract final class EncryptedExport {
@@ -139,6 +141,14 @@ abstract final class EncryptedExport {
           ? !AccountStore.validCustomOrigin(a.customSiteOrigin)
           : a.customSiteOrigin != null) {
         throw ArgumentError('EXPORT_CUSTOM_SITE_INVALID');
+      }
+    }
+    // exportable 绑定落盘记录:伪造账号不得导出。
+    final stored = {for (final a in await AccountStore().list()) a.id: a};
+    for (final a in accounts) {
+      final st = stored[a.id];
+      if (st == null || st.channel != a.channel || st.profileId != a.profileId) {
+        throw StateError('EXPORT_ACCOUNT_NOT_BOUND');
       }
     }
     final random = Random.secure();
@@ -269,6 +279,7 @@ abstract final class EncryptedExport {
       records: records,
       warnings: const ['导入不含任何凭据,每账号须重新登录', '导入账号默认停用,须重建隔离 profile 并重新确认封号风险'],
       issuedMs: DateTime.now().millisecondsSinceEpoch,
+      consentSeq: consentSeq,
     );
     _issuedPreviews.add(preview);
     return preview;
@@ -284,30 +295,29 @@ abstract final class EncryptedExport {
     if (DateTime.now().millisecondsSinceEpoch - preview.issuedMs > 600000) {
       throw StateError('IMPORT_PREVIEW_EXPIRED');
     }
-    await _requireConsent();
+    // 同意序号绑定预览:中途撤销/变更后提交拒绝。
+    await _recheckConsent(preview.consentSeq);
     final store = AccountStore();
     final existing = await store.list();
     if (preview.records.any((r) => existing.any((a) => a.id == r.id))) {
       throw const FormatException('EXPORT_ID_COLLISION');
     }
-    final out = <AccountRecord>[];
-    for (final r in preview.records) {
-      out.add(
-        await store.upsert(
-          AccountRecord(
-            id: r.id,
-            channel: r.channel,
-            label: r.label,
-            profileId: newProfileId(r),
-            timezone: r.timezone,
-            userAgent: r.userAgent,
-            customSiteOrigin: r.customSiteOrigin,
-            createdMs: DateTime.now().millisecondsSinceEpoch,
-          ),
+    // 原子批量落盘:预生成 profile 并全校验,无半导入。
+    final records = [
+      for (final r in preview.records)
+        AccountRecord(
+          id: r.id,
+          channel: r.channel,
+          label: r.label,
+          profileId: newProfileId(r),
+          timezone: r.timezone,
+          userAgent: r.userAgent,
+          customSiteOrigin: r.customSiteOrigin,
+          createdMs: DateTime.now().millisecondsSinceEpoch,
         ),
-      );
-    }
-    return out;
+    ];
+    await _recheckConsent(preview.consentSeq);
+    return store.batchImport(records);
   }
 }
 

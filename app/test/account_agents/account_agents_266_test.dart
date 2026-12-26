@@ -2,7 +2,6 @@ import 'package:dsh_app/account_agents/channels/channel_adapter.dart';
 import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/registry/account_registry.dart';
-import 'package:dsh_app/account_agents/store/account_deletion.dart';
 import 'package:dsh_app/account_agents/webview/account_profiles.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
@@ -149,6 +148,7 @@ void main() {
     await SharedPreferences.getInstance();
     expect(() => EncryptedExport.exportAccounts([rec('a')], 'long-password-123'), throwsStateError);
     await EncryptedExport.setExportConsent(true);
+    await AccountStore(prefs: await SharedPreferences.getInstance()).seedForTest(rec('a'));
     final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123');
     expect(exported, contains('"iterations":600000'));
     await EncryptedExport.setExportConsent(false);

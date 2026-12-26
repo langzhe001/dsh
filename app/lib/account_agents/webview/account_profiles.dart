@@ -50,6 +50,7 @@ abstract final class AccountProfileStoreBridge {
   /// 列表门控:只列本账号绑定 profile,门关不列,不暴露全部 profile 名。
   static Future<List<String>> list(AccountRecord account) async {
     AccountChannelGate.require(account.channel);
+    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     return (await _channel.invokeListMethod<String>('listProfiles', {
           'profileId': account.profileId,
           'accountId': account.id,
@@ -103,7 +104,7 @@ abstract final class AccountProfileStoreBridge {
     }
     final uri = Uri.tryParse(url);
     final host = uri?.host.toLowerCase() ?? '';
-    final inDomain = descriptor.cookieDomains.any((d) => host == d || host.endsWith('.$d'));
+    final inDomain = descriptor.cookieDomains.any((d) => host == d); // 精确主机,子域通配不认
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.userInfo.isNotEmpty ||

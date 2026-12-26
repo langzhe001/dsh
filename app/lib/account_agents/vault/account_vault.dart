@@ -69,13 +69,36 @@ final class AccountVault {
   }
 
   Future<Map<String, String>> _records() async {
-    final raw = (await _prefs).getString(_recordsKey);
+    final prefs = await _prefs;
+    final raw = prefs.getString(_recordsKey);
     if (raw == null || raw.isEmpty) return {};
     final decoded = jsonDecode(raw);
     if (decoded is! Map || decoded.values.any((v) => v is! String)) {
       throw const FormatException('VAULT_RECORDS_CORRUPT');
     }
-    return decoded.cast<String, String>();
+    final records = decoded.cast<String, String>();
+    // 旧键迁移:2.6.5 前 recordId='$id\u0000$kind',不迁移旧密文
+    // 不可见、删除报已清而凭据永久残留。迁移后回读核实才供数。
+    var migrated = false;
+    for (final key in records.keys.toList()) {
+      if (!key.contains('\u0000')) continue;
+      final parts = key.split('\u0000');
+      if (parts.length != 2 || parts.any((x) => x.isEmpty)) {
+        throw const FormatException('VAULT_RECORDS_CORRUPT');
+      }
+      final newKey = _recordId(parts[0], parts[1]);
+      if (records.containsKey(newKey) && records[newKey] != records[key]) {
+        throw StateError('VAULT_LEGACY_KEY_COLLISION');
+      }
+      records[newKey] = records.remove(key)!;
+      migrated = true;
+    }
+    if (migrated) {
+      await _saveRecords(records);
+      final verify = prefs.getString(_recordsKey);
+      if (verify == null || verify.contains('\\u0000')) throw StateError('VAULT_LEGACY_MIGRATION_FAILED');
+    }
+    return records;
   }
 
   Future<void> _saveRecords(Map<String, String> records) async {
@@ -95,6 +118,7 @@ final class AccountVault {
   }
 
   static bool _belongs(String recordId, String accountId) {
+    if (recordId.contains('\u0000')) return recordId.split('\u0000').first == accountId;
     try {
       final d = jsonDecode(recordId);
       return d is List && d.length == 2 && d[0] == accountId;

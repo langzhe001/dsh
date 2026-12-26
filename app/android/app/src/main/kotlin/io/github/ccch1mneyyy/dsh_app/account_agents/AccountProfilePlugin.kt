@@ -59,7 +59,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val h = host.lowercase().removeSuffix(".")
         if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
             h.endsWith(".internal") || h.endsWith(".lan") || h.endsWith(".home") ||
-            h.endsWith(".corp") || h.endsWith(".invalid") || h.endsWith(".test")
+            h.endsWith(".corp") || h.endsWith(".invalid") || h.endsWith(".test") ||
+            h.endsWith(".home.arpa") || h.endsWith(".onion") || h.endsWith(".alt") || h.contains("xn--")
         ) return true
         val labels = h.split(".")
         // 数字/八进制/十六进制标签全组=IP 伪装(含 127.1、0177.0.0.1)
@@ -151,9 +152,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 .map { it.lowercase().trim() }.distinct().sorted()
                             val idPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
                             val channels = setOf("muse", "hark", "cue", "xiaodou", "dot", "custom", "instinct", "grok")
+                            // 渠道↔域精确主机绑定:muse+evil.com 之类伪造拒绝,
+                            // custom 仅用户声明的单一公开主机。
+                            val expectedDomains = mapOf(
+                                "muse" to setOf("muse.ai"),
+                                "hark" to setOf("app.hark.com"),
+                                "cue" to setOf("cue.im"),
+                                "xiaodou" to setOf("www.doubao.com"),
+                                "dot" to setOf("chatgpt.com"),
+                                "instinct" to setOf("app.instinct.com"),
+                                "grok" to setOf("x.com"),
+                            )
                             if (channel !in channels || !idPattern.matches(name) || !idPattern.matches(accountId) ||
                                 domains.isEmpty() || domains.size > 8 ||
-                                domains.any { !domainPattern.matches(it) || isPrivateHost(it) }
+                                domains.any { !domainPattern.matches(it) || isPrivateHost(it) } ||
+                                (channel != "custom" && domains.toSet() != expectedDomains[channel]) ||
+                                (channel == "custom" && domains.size != 1)
                             ) {
                                 return result.error("CHANNEL_BLOCKED", channel, null)
                             }
@@ -240,7 +254,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             val uri = try { URI(url) } catch (e: Exception) { return result.error("BAD_URL", null, null) }
                             val host = uri.host?.lowercase() ?: return result.error("BAD_URL", null, null)
-                            if (uri.scheme != "https" || uri.userInfo != null || isPrivateHost(host) || (uri.port != -1 && uri.port != 443) || bound.domains.none { host == it || host.endsWith(".$it") }) {
+                            if (uri.scheme != "https" || uri.userInfo != null || isPrivateHost(host) || (uri.port != -1 && uri.port != 443) || bound.domains.none { host == it }) {
                                 return result.error("COOKIE_DOMAIN_MISMATCH", host, null)
                             }
                             val profile = store.getProfile(name)

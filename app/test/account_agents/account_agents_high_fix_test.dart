@@ -4,7 +4,6 @@ import 'package:dsh_app/account_agents/channels/channel_adapter.dart';
 import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/registry/account_registry.dart';
-import 'package:dsh_app/account_agents/store/account_deletion.dart';
 import 'package:dsh_app/account_agents/webview/account_profiles.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
@@ -221,10 +220,12 @@ void main() {
       vault: vault,
       profileExists: (_) async => ProfileExistence.bound,
       profileDeleter: (_, _) async => true,
+      mediaDeleter: (_) async => true,
+      mediaExists: (_) async => false,
     );
     final r1 = await blocked.delete(account);
     expect(r1.complete, isFalse);
-    expect(r1.mediaStatus, MediaCleanupStatus.notConfigured);
+    expect(r1.mediaStatus, MediaCleanupStatus.deleted);
     expect(r1.vaultCleared, isTrue);
     expect(r1.recordRemoved, isFalse);
     expect((await store.list()).single.enabled, isFalse);
@@ -236,6 +237,7 @@ void main() {
       profileExists: (_) async => ProfileExistence.absent,
       profileDeleter: (_, _) async => true,
       mediaDeleter: (_) async => true,
+      mediaExists: (_) async => false,
     );
     final r2 = await full.delete((await store.list()).single);
     expect(r2.complete, isTrue);

@@ -93,7 +93,11 @@ bool isValidCustomOrigin(String? origin) {
       host.endsWith('.home') ||
       host.endsWith('.corp') ||
       host.endsWith('.invalid') ||
-      host.endsWith('.test')) {
+      host.endsWith('.test') ||
+      host.endsWith('.home.arpa') ||
+      host.endsWith('.onion') ||
+      host.endsWith('.alt') ||
+      host.contains('xn--')) {
     return false;
   }
   final labels = host.split('.');
@@ -158,6 +162,9 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       throw const FormatException('GATE_STATE_CORRUPT');
     }
     // 未确认写(两阶段提交中断):按全关供数,防回滚失败后重启复活开态。
+    if (j.containsKey('confirmed') && j['confirmed'] is! bool) {
+      throw const FormatException('GATE_STATE_CORRUPT');
+    }
     if (j['confirmed'] == false) {
       return AccountChannelSwitches(loaded: true, epoch: j['epoch'] as int);
     }
@@ -170,7 +177,9 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     );
   }
 
-  Future<void> _load() async {
+  Future<void> _load() => _serialized(_loadLocked);
+
+  Future<void> _loadLocked() async {
     final legacyKeys = [_masterKey, _epochKey, for (final c in AccountChannel.values) _key(c)];
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -188,8 +197,12 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
           await prefs.remove(k);
         }
         final closed = AccountChannelSwitches(loaded: true, epoch: legacyEpoch + 1);
-        await prefs.setString(_stateKey, _encode(closed));
-        AccountChannelGate._remember(closed);
+        if (!await prefs.setString(_stateKey, _encode(closed)) ||
+            prefs.getString(_stateKey) != _encode(closed) ||
+            legacyKeys.any(prefs.containsKey)) {
+          throw StateError('GATE_CORRUPT_PURGE_FAILED');
+        }
+        AccountChannelGate._remember(closed, authoritative: true);
         if (ref.mounted) state = closed;
         return;
       }
@@ -214,8 +227,20 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       if (legacyKeys.any(prefs.containsKey)) {
         throw StateError('GATE_LEGACY_KEY_RESIDUAL');
       }
-      AccountChannelGate._remember(loaded);
-      if (ref.mounted) state = loaded;
+      // 双控制器:本实例态与全局记忆交集,过期开态不得覆盖已关。
+      final mem = AccountChannelGate._memory;
+      if (ref.mounted) {
+        state = mem == null
+            ? loaded
+            : AccountChannelSwitches(
+                master: loaded.master && mem.master,
+                channels: loaded.channels.intersection(mem.channels),
+                customOrigins: loaded.customOrigins.intersection(mem.customOrigins),
+                loaded: loaded.loaded && mem.loaded,
+                epoch: loaded.epoch > mem.epoch ? loaded.epoch : mem.epoch,
+              );
+      }
+      AccountChannelGate._remember(state, authoritative: true);
     } catch (_) {
       // 失败一律全关;尽力清旧键防下次启动复活。
       try {
@@ -225,7 +250,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         }
       } catch (_) {}
       final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch);
-      AccountChannelGate._remember(closed);
+      AccountChannelGate._remember(closed, authoritative: true);
       if (ref.mounted) state = closed;
     }
   }
@@ -242,7 +267,14 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     try {
       disk = _decode(prefs.getString(_stateKey));
     } catch (_) {
-      disk = null;
+      // 磁盘损坏:写全关墓碑并抛错,绝不用过期内存开态继续供数。
+      final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch + 1);
+      try {
+        await prefs.setString(_stateKey, _encode(closed));
+      } catch (_) {}
+      if (ref.mounted) state = closed;
+      AccountChannelGate._remember(closed, authoritative: true);
+      throw StateError('GATE_STATE_CORRUPT');
     }
     final prev = disk == null
         ? state
@@ -281,21 +313,29 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       try {
         rollbackPersisted =
             await prefs.setString(_stateKey, _encode(rolledBack)) && prefs.getString(_stateKey) == _encode(rolledBack);
+        if (!rollbackPersisted) {
+          // 回滚写失败:退而写未确认全关(加载按全关)或删键,防重启复活开态。
+          final tomb = _encode(AccountChannelSwitches(loaded: true, epoch: rolledBack.epoch), confirmed: false);
+          rollbackPersisted = await prefs.setString(_stateKey, tomb) && prefs.getString(_stateKey) == tomb;
+          if (!rollbackPersisted) {
+            rollbackPersisted = await prefs.remove(_stateKey) && !prefs.containsKey(_stateKey);
+          }
+        }
       } catch (_) {}
       final effective = rollbackPersisted ? rolledBack : AccountChannelSwitches(loaded: true, epoch: rolledBack.epoch);
       if (ref.mounted) state = effective;
-      AccountChannelGate._remember(effective);
+      AccountChannelGate._remember(effective, authoritative: true);
       throw StateError('GATE_PERSIST_FAILED: $e');
     }
     if (ref.mounted) state = target;
-    AccountChannelGate._remember(target);
+    AccountChannelGate._remember(target, authoritative: true);
   });
 
   Future<void> setMaster(bool v) => _save((s) => s.copyWith(master: v));
   Future<void> setChannel(AccountChannel c, bool v) =>
       _save((s) => s.copyWith(channels: v ? {...s.channels, c} : ({...s.channels}..remove(c))));
   Future<void> setCustomOrigin(String origin, bool v) {
-    if (v && !isValidCustomOrigin(origin)) throw ArgumentError('CUSTOM_ORIGIN_INVALID');
+    if (!isValidCustomOrigin(origin)) throw ArgumentError('CUSTOM_ORIGIN_INVALID');
     return _save(
       (s) => s.copyWith(customOrigins: v ? {...s.customOrigins, origin} : ({...s.customOrigins}..remove(origin))),
     );
@@ -311,7 +351,11 @@ abstract final class AccountChannelGate {
   static AccountChannelSwitches? _memory;
 
   /// 仅控制器可写内存态;代际单调合并,旧态不得覆盖新代际。
-  static void _remember(AccountChannelSwitches s) {
+  static void _remember(AccountChannelSwitches s, {bool authoritative = false}) {
+    if (authoritative) {
+      _memory = s;
+      return;
+    }
     final cur = _memory;
     // 等代际也交集:同 epoch 两份不同开态不得后写覆盖先写。
     _memory = (cur != null && s.epoch <= cur.epoch)

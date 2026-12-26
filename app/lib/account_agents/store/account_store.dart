@@ -6,12 +6,19 @@
 // 额度百分比、冷却截止、粘性选择、风险确认、认证态、忙碌截止。
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../gate/account_channel_gate.dart';
+import 'anti_ban_policy.dart';
 import '../vault/account_vault.dart';
+import '../webview/account_profiles.dart';
+
+part 'account_deletion.dart';
 
 const _unset = Object();
 
@@ -195,12 +202,32 @@ final class AccountStore {
       entries.add(e.cast<String, dynamic>());
     }
     bool validId(Object? v) => v is String && v.isNotEmpty && v.length <= 128 && !v.contains('\u0000');
-    bool known(Map<String, dynamic> e) =>
-        AccountChannel.values.any((c) => c.name == e['channel']) &&
-        validId(e['id']) &&
-        validId(e['profileId']) &&
-        e['label'] is String &&
-        (e['label'] as String).length <= 512;
+    bool known(Map<String, dynamic> e) {
+      bool optStr(String k, int max) => e[k] == null || (e[k] is String && (e[k] as String).length <= max);
+      bool optBool(String k) => e[k] == null || e[k] is bool;
+      bool optInt(String k) => e[k] == null || e[k] is int;
+      final channel = AccountChannel.values.where((c) => c.name == e['channel']).firstOrNull;
+      return channel != null &&
+          validId(e['id']) &&
+          validId(e['profileId']) &&
+          e['label'] is String &&
+          (e['label'] as String).length <= 512 &&
+          optStr('timezone', 64) &&
+          optStr('userAgent', 512) &&
+          optBool('hasProxy') &&
+          optBool('enabled') &&
+          optBool('authenticated') &&
+          optBool('needsAuth') &&
+          optInt('busyUntilMs') &&
+          optInt('cooldownUntilMs') &&
+          optInt('lastUsedMs') &&
+          optInt('riskAcknowledgedMs') &&
+          optInt('createdMs') &&
+          (e['quotaUsedPercent'] == null || e['quotaUsedPercent'] is num) &&
+          (channel == AccountChannel.custom
+              ? validCustomOrigin(e['customSiteOrigin'] as String?)
+              : e['customSiteOrigin'] == null);
+    }
     // 隔离项进全部碰撞检查:未知/畸形条目的 id/profile 与已知碰撞也拒绝。
     final ids = [
       for (final e in entries)
@@ -219,6 +246,14 @@ final class AccountStore {
       if (!e.containsKey('proxyUrl')) continue;
       final legacy = e['proxyUrl'] as String?;
       if (known(e) && legacy != null && legacy.isNotEmpty) {
+        final existing = await _vault.get(e['id'] as String, proxyKind);
+        if (existing != null && existing.isNotEmpty) {
+          // 过期明文不得覆盖 vault 新代理:抹明文,hasProxy 以 vault 为准。
+          e['hasProxy'] = true;
+          e.remove('proxyUrl');
+          migrated = true;
+          continue;
+        }
         await _vault.put(e['id'] as String, proxyKind, legacy);
         // 迁移回读核实后才抹明文。
         if (await _vault.get(e['id'] as String, proxyKind) != legacy) {
@@ -277,14 +312,16 @@ final class AccountStore {
 
   /// 删除互斥:删除进行中 upsert 一律拒绝,防复活/重新启用。
   static final _deleting = <String, String>{};
-  static var _deletionSeq = 0;
-  static String beginDeletion(String id) {
-    final token = 'del-${_deletionSeq++}-${DateTime.now().microsecondsSinceEpoch}';
+  // 私有化:仅同库 AccountDeletionService 可签发删除许可,
+  // 外部 beginDeletion+remove 绕完整删除的路封死。
+  static String _beginDeletion(String id) {
+    final r = Random.secure();
+    final token = 'del-${List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
     _deleting[id] = token;
     return token;
   }
 
-  static void endDeletion(String id, String token) {
+  static void _endDeletion(String id, String token) {
     if (_deleting[id] == token) _deleting.remove(id);
   }
 
@@ -412,6 +449,7 @@ final class AccountStore {
   Future<String?> resolveProxyUrl(AccountRecord record) => _serialized(() async {
     final stored = await _bound(record);
     AccountChannelGate.require(stored.channel);
+    if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     final proxy = await _vault.get(stored.id, proxyKind);
     if (stored.hasProxy && (proxy == null || proxy.isEmpty)) {
       throw StateError('PROXY_MISSING_IN_VAULT');
@@ -426,6 +464,7 @@ final class AccountStore {
   Future<String?> maskedProxy(AccountRecord record) => _serialized(() async {
     final stored = await _bound(record);
     AccountChannelGate.require(stored.channel);
+    if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     final proxy = await _vault.get(stored.id, proxyKind);
     if (stored.hasProxy && (proxy == null || proxy.isEmpty)) {
       throw StateError('PROXY_MISSING_IN_VAULT');
@@ -462,9 +501,19 @@ final class AccountStore {
   });
 
   /// 使用生产者:最近使用+忙碌截止落盘(间隔/并发依据)。
-  Future<AccountRecord> markUsed(AccountRecord record, int nowMs, {int busyMs = 300000}) => _serialized(() async {
+  Future<AccountRecord> markUsed(
+    AccountRecord record,
+    int nowMs, {
+    int busyMs = 300000,
+    required String reservationToken,
+  }) => _serialized(() async {
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
+    // 忙所有权:须持本账号预留 token,任意调用方不得占忙。
+    if (!AntiBanPolicy.ownsReservation(stored.id, reservationToken, nowMs)) {
+      throw StateError('RESERVATION_TOKEN_MISMATCH');
+    }
+    if (nowMs < stored.lastUsedMs) throw StateError('CLOCK_ROLLBACK');
     return _upsert(
       stored.copyWith(lastUsedMs: nowMs, busyUntilMs: nowMs + busyMs, proxyUrl: null, hasProxy: stored.hasProxy),
       trustedTransition: true,
@@ -493,6 +542,7 @@ final class AccountStore {
     if (!loginConfirmed) throw StateError('AUTH_RECOVERY_NOT_CONFIRMED');
     _requireNotDeleting(record.id);
     AccountChannelGate.require(record.channel);
+    if (record.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
     final stored = await _bound(record);
     if (!stored.needsAuth) throw StateError('AUTH_RECOVERY_NOT_NEEDED');
     return _upsert(
@@ -520,6 +570,81 @@ final class AccountStore {
     );
   });
 
+  /// 首认证生产者:登录确认后未认证->已认证(仍停用),解启用死锁。
+  Future<AccountRecord> confirmFirstAuth(AccountRecord record, {required bool loginConfirmed}) =>
+      _serialized(() async {
+        if (!loginConfirmed) throw StateError('AUTH_NOT_CONFIRMED');
+        _requireNotDeleting(record.id);
+        AccountChannelGate.require(record.channel);
+        if (record.channel == AccountChannel.custom) {
+          AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
+        }
+        final stored = await _bound(record);
+        if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
+        return _upsert(
+          stored.copyWith(authenticated: true, enabled: false, proxyUrl: null, hasProxy: stored.hasProxy),
+          trustedTransition: true,
+        );
+      });
+
+  /// 启用生产者:启用须已认证+风险确认+门开;停用随时可。
+  Future<AccountRecord> setEnabled(AccountRecord record, bool enabled) => _serialized(() async {
+    _requireNotDeleting(record.id);
+    final stored = await _bound(record);
+    if (enabled) {
+      AccountChannelGate.require(stored.channel);
+      if (stored.channel == AccountChannel.custom) {
+        AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
+      }
+      if (!stored.authenticated || stored.needsAuth || stored.riskAcknowledgedMs <= 0) {
+        throw StateError('ACCOUNT_ENABLE_GUARD');
+      }
+    }
+    return _upsert(
+      stored.copyWith(enabled: enabled, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
+
+  /// 协议变更生产者:停用+NeedsAuth+冷却,不自动重试撞新协议。
+  Future<AccountRecord> markProtocolChanged(AccountRecord record, int nowMs) => _serialized(() async {
+    _requireNotDeleting(record.id);
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(
+        enabled: false,
+        authenticated: false,
+        needsAuth: true,
+        busyUntilMs: 0,
+        cooldownUntilMs: nowMs + 120000,
+        proxyUrl: null,
+        hasProxy: stored.hasProxy,
+      ),
+      trustedTransition: true,
+    );
+  });
+
+  /// 批量导入原子落盘:全校验后一次保存,无半导入。
+  Future<List<AccountRecord>> batchImport(List<AccountRecord> records) => _serialized(() async {
+    final all = await _list();
+    final ids = {for (final a in all) a.id};
+    final profiles = {for (final a in all) a.profileId};
+    for (final r in records) {
+      if (r.enabled || r.authenticated || r.needsAuth || r.riskAcknowledgedMs != 0 || r.hasProxy) {
+        throw StateError('IMPORT_RECORD_NOT_FRESH');
+      }
+      if (!ids.add(r.id) || !profiles.add(r.profileId)) throw StateError('IMPORT_COLLISION');
+      if (r.channel == AccountChannel.custom
+          ? !validCustomOrigin(r.customSiteOrigin)
+          : r.customSiteOrigin != null) {
+        throw StateError('IMPORT_CUSTOM_SITE_INVALID');
+      }
+    }
+    final next = [...all, ...records];
+    await _save(next);
+    return records;
+  });
+
   /// 删除停用生产者(删除互斥内唯一允许的写)。
   Future<AccountRecord> disableForDeletion(AccountRecord record) => _serialized(() async {
     final stored = await _bound(record);
@@ -531,15 +656,11 @@ final class AccountStore {
 
   /// 删除元数据记录,返回是否原本存在;落盘失败抛错、记录保留。
   /// 完整删除(vault/profile/媒体)走 AccountDeletionService,勿直接调此。
-  Future<bool> remove(String id) => _serialized(() async {
-    // 删除互斥内仅删除服务可删元数据:beginDeletion 持有时 remove 放行,
-    // 其余路径与删除并发时由删除服务串行锁保证;此处拒绝无互斥的裸删
-    // 已启用账号,防绕过 vault/profile 清理。
+  /// 元数据删除仅删除服务持许可可为(同库私有许可),裸删一律拒绝,
+  /// 禁用账号也不例外,防 vault/profile/媒体孤儿。
+  Future<bool> _removeWithPermit(String id, String permit) => _serialized(() async {
+    if (_deleting[id] != permit) throw StateError('ACCOUNT_REMOVE_REQUIRES_DELETION_SERVICE');
     final all = await _list();
-    final target = all.where((a) => a.id == id).firstOrNull;
-    if (target != null && target.enabled && !_deleting.containsKey(id)) {
-      throw StateError('ACCOUNT_REMOVE_REQUIRES_DELETION_SERVICE');
-    }
     if (!all.any((a) => a.id == id)) return false;
     await _save([
       for (final a in all)

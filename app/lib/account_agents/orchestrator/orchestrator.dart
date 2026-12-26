@@ -87,6 +87,14 @@ class ApprovalRequest {
   }
 
   static String _segmentAlias(String n) {
+    final flat = n.replaceAll('_', '');
+    if (flat.contains('wiretransfer') || flat.contains('deletefile') || flat.contains('execcommand')) {
+      return flat.contains('wiretransfer')
+          ? 'payment'
+          : flat.contains('deletefile')
+          ? 'file_delete'
+          : 'command_exec';
+    }
     final seg = n.split('_').toSet();
     if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge'}).isNotEmpty) return 'payment';
     if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy'}).isNotEmpty) return 'file_delete';
@@ -163,10 +171,14 @@ final class ApprovalQueue {
   }
 
   Future<bool> _consentOk() async {
-    if (!auditOptIn) return false;
-    if (kDebugMode && _prefsOverride != null) return true;
-    final p = _prefsOverride ?? await SharedPreferences.getInstance();
-    return p.getBool(_consentKey) == true;
+    // 持久同意为唯一权威:跨实例 auditOptIn=false 不得无审计批准。
+    if (kDebugMode && _prefsOverride != null && auditOptIn) return true;
+    try {
+      final p = _prefsOverride ?? await SharedPreferences.getInstance();
+      return p.getBool(_consentKey) == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   // 跨实例单例状态:多队列实例共享 pending/decided/audit。
@@ -217,8 +229,9 @@ final class ApprovalQueue {
   }
 
   Future<void> _loadAuditLocked() async {
-    if (!await _consentOk()) return;
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+    if (prefs.getBool(_corruptKey) == true) _corruptBlocked = true;
+    if (!await _consentOk()) return;
     // 逐键隔离:一键损坏只隔离该键并阻断决策,另一键历史保留不重放。
     try {
       await _loadPending(prefs);
@@ -235,10 +248,13 @@ final class ApprovalQueue {
     }
   }
 
+  static const _corruptKey = 'account_agents.approval_corrupt_blocked.v1';
   Future<void> _quarantine(SharedPreferences prefs, String key) async {
     final raw = prefs.getString(key);
     if (raw != null) await prefs.setString('$key.corrupt', raw);
     await prefs.remove(key);
+    // 损坏隔离持久化:重启仍阻断,不重放已决/待批。
+    await prefs.setBool(_corruptKey, true);
   }
 
   Future<void> _loadPending(SharedPreferences prefs) async {
@@ -328,7 +344,7 @@ final class ApprovalQueue {
     final run = _lock.then((_) async {
       if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
       if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
-      if (auditOptIn) {
+      if (await _consentOk()) {
         try {
           jsonEncode(r.args);
         } catch (_) {
@@ -336,7 +352,7 @@ final class ApprovalQueue {
         }
       }
       _pending[r.id] = r;
-      if (auditOptIn) await _persistPending();
+      if (await _consentOk()) await _persistPending();
       return true;
     });
     _lock = run.then((_) {}, onError: (_) {});
@@ -373,6 +389,7 @@ final class ApprovalQueue {
   }) async {
     // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
+    if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
     if (_corruptBlocked) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
@@ -383,6 +400,8 @@ final class ApprovalQueue {
     if (r.accountId != accountId || r.toolId != ApprovalRequest.canonicalToolId(toolId) || r.argsHash != argsHash) {
       return ApprovalOutcome.invalid;
     }
+    // 脱敏恢复的 pending 参数不可见:只许拒绝,批准 invalid 不消费。
+    if (approved && r.argsRedacted) return ApprovalOutcome.invalid;
     final outcome = approved ? ApprovalOutcome.approved : ApprovalOutcome.rejected;
     // 先消费后 await:并发 decide 第二个必见已决策,防双批。
     // 审计落盘失败抛错且决策已消费(fail-closed,不重放)。
@@ -402,12 +421,13 @@ final class ApprovalQueue {
 
   Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs}) async {
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
+    if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
     if (_corruptBlocked) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.neverAutoApprove ||
         !r.autoApproveAllowed ||
-        !_autoApproveRegistry.contains(r.toolId) ||
+        !_autoRegistered(r.toolId, nowMs) ||
         r.argsRedacted ||
         r.expiryMs <= nowMs) {
       return ApprovalOutcome.invalid;
@@ -418,13 +438,21 @@ final class ApprovalQueue {
     return ApprovalOutcome.approved;
   }
 
-  static final _autoApproveRegistry = <String>{};
+  static final _autoApproveRegistry = <String, int>{};
 
-  /// 自动批准 opt-in 注册表:设置页显式注册工具,请求自称不作数。
-  static void registerAutoApproveTool(String toolId) =>
-      _autoApproveRegistry.add(ApprovalRequest.canonicalToolId(toolId));
+  /// 自动批准 opt-in 注册表:设置页显式注册,24h 过期,
+  /// neverAutoApprove 工具注册直接拒绝。
+  static void registerAutoApproveTool(String toolId) {
+    final id = ApprovalRequest.canonicalToolId(toolId);
+    if (const {'payment', 'send_to_recipient', 'file_delete', 'command_exec', 'credential_fill'}.contains(id)) {
+      throw StateError('NEVER_AUTO_APPROVE_TOOL');
+    }
+    _autoApproveRegistry[id] = DateTime.now().millisecondsSinceEpoch + 86400000;
+  }
+
   static void unregisterAutoApproveTool(String toolId) =>
       _autoApproveRegistry.remove(ApprovalRequest.canonicalToolId(toolId));
+  static bool _autoRegistered(String toolId, int nowMs) => (_autoApproveRegistry[toolId] ?? 0) > nowMs;
 
   ApprovalOutcome? outcomeOf(String id) => _decided[id];
   List<ApprovalRequest> get pending => List.unmodifiable(_pending.values);
@@ -442,6 +470,19 @@ abstract final class Orchestrator {
   /// 轮次目标解析:账号成员按渠道经 AntiBanPolicy.pick 选号
   /// (渠道门关/同渠道冷却整轮停选、粘性 <85、五元排序),
   /// 每渠道至多一个自动目标;门关不改道未授权目标。
+  /// 外部成员不静默丢弃:报告明示未接执行器而排除。
+  static ({List<ResolvedTarget> targets, List<String> dropped}) resolveTargetsReport(
+    List<RegistryMember> members,
+    int nowMs, {
+    Map<AccountChannel, String> stickyByChannel = const {},
+  }) {
+    final dropped = [
+      for (final m in members)
+        if (m.kind != MemberKind.accountChannel) '${m.id}:${m.kind.name}:executor_not_wired',
+    ];
+    return (targets: resolveTargets(members, nowMs, stickyByChannel: stickyByChannel), dropped: dropped);
+  }
+
   static List<ResolvedTarget> resolveTargets(
     List<RegistryMember> members,
     int nowMs, {

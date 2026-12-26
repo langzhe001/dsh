@@ -157,8 +157,14 @@ abstract final class ChannelFlow {
 
   /// 基本流程顺序(不含条件回退):任一步门关即停。
   /// gemini/dot 默认不走协议:手动浏览/custom 回退。
-  static List<ChannelFlowStep> steps(AccountChannel channel) {
+  static List<ChannelFlowStep> steps(AccountChannel channel, {AccountRecord? account}) {
     AccountChannelGate.require(channel);
+    if (channel == AccountChannel.custom) {
+      // custom 逐 origin:无账号/站点未 opt-in 不得承诺流程步。
+      if (account == null || account.channel != channel) throw StateError('CUSTOM_ACCOUNT_REQUIRED');
+      AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+      if (descriptorForAccount(account) == null) throw StateError('CUSTOM_SITE_MISSING');
+    }
     // 与 fallbackAllowed 一致:含 domFallback 步的渠道才许回退
     // (muse 为条件步,仅 CVM+未提交时实际执行)。
     return switch (channel) {
@@ -192,7 +198,7 @@ abstract final class ChannelFlow {
     }
     final block = startBlock(account, nowMs);
     if (block != null) throw StateError('CHANNEL_START_BLOCKED:${block.name}');
-    return steps(channel);
+    return steps(channel, account: account);
   }
 
   /// 分渠道 DOM 回退(原 group_execution):cue/小豆/dot/gemini
@@ -230,6 +236,12 @@ abstract final class ChannelFlow {
     if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated')) {
       return ChannelErrorKind.banned;
     }
+    if (hint.contains('protocol') ||
+        hint.contains('unsupported version') ||
+        hint.contains('upgrade required') ||
+        statusCode == 426) {
+      return ChannelErrorKind.protocolChanged;
+    }
     if (hint.contains('captcha') || hint.contains('verify you are human')) return ChannelErrorKind.captcha;
     if (hint.contains('risk') || hint.contains('suspended')) return ChannelErrorKind.riskControl;
     if (statusCode == 429) return ChannelErrorKind.rateLimited;
@@ -247,6 +259,26 @@ abstract final class ChannelFlow {
     ChannelErrorKind.auth => AntiBanPolicy.applyNeedsAuth(a, nowMs),
     _ => a,
   };
+
+  /// 错误生产者:分类后落盘停号/冷却/NeedsAuth/协议变更,
+  /// 不靠调用方记得持久化 applyError 纯函数结果。
+  static Future<AccountRecord> recordError(
+    AccountStore store,
+    AccountRecord account,
+    int? statusCode,
+    String bodyHint,
+    int nowMs,
+  ) async {
+    final kind = classify(statusCode, bodyHint);
+    return switch (kind) {
+      ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, nowMs),
+      ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, nowMs),
+      ChannelErrorKind.rateLimited ||
+      ChannelErrorKind.captcha ||
+      ChannelErrorKind.riskControl => store.recordRiskHit(account, nowMs),
+      _ => account,
+    };
+  }
 
   static bool shouldCooldown(ChannelErrorKind kind) =>
       kind == ChannelErrorKind.rateLimited ||
