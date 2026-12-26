@@ -65,6 +65,10 @@ class AccountWebViewScope {
   /// 也不以空 origin 冒充已销毁。
   final String? origin;
 
+  AccountWebViewScope withEpoch(int epoch) => AccountWebViewScope(
+      kind: kind, channel: channel, accountId: accountId,
+      profileId: profileId, gateEpoch: epoch, origin: origin);
+
   bool sameAs(AccountWebViewScope other) =>
       kind == other.kind &&
       channel == other.channel &&
@@ -95,11 +99,19 @@ abstract final class AccountProfileStoreBridge {
 
   static Future<bool> _trackDestroy(AccountWebViewScope scope) {
     _failedDestroys.remove(scope);
-    final fut = _destroyNative(scope).then((ok) {
+    final fut = () async {
+      var ok = await _destroyNative(scope);
+      // epoch 不符结算:翻转重开后旧 epoch 墓碑/待结算与 Dart
+      // scope epoch 对不上时,重捕获当前 epoch 再重试结算一次
+      // (原生据此销毁旧代际活面或认旧墓碑),不永久死锁新 scope;
+      // 仍失败保留 failed 登记可再重试,不冒充已销毁。
+      if (!ok && scope.gateEpoch != AccountChannelGate.epoch) {
+        ok = await _destroyNative(scope.withEpoch(AccountChannelGate.epoch));
+      }
       _pendingDestroys.remove(scope);
       if (!ok) _failedDestroys.add(scope);
       return ok;
-    });
+    }();
     _pendingDestroys[scope] = fut;
     return fut;
   }
@@ -174,6 +186,13 @@ abstract final class AccountProfileStoreBridge {
             !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
       throw StateError('GATE_CLOSED');
     }
+    // scope epoch 须与原生登记 epoch 同源(dom 原生用 zone 冻结
+    // epoch):zone epoch 与当前门 epoch 不符说明发送途中已翻转
+    // 重开,登记新 epoch scope 会与原生旧 epoch 墓碑/待结算错位
+    // 永久死锁;fail-closed 拒登记不建孤儿 scope,DOM 按未提交抛。
+    if (_gateEpoch != AccountChannelGate.epoch) {
+      throw StateError(kind == 'dom' ? 'PRE_GATE_CLOSED' : 'GATE_CLOSED');
+    }
     _ensureFlipListener();
     // 同账号旧面销毁未确认:新登记不得覆盖旧登记冒充干净,
     // fail-closed 拒登记;拒登记同时触发结算重试(原生墓碑后到/
@@ -198,7 +217,7 @@ abstract final class AccountProfileStoreBridge {
     }
     final scope = AccountWebViewScope(
       kind: kind, channel: account.channel, accountId: account.id,
-      profileId: account.profileId, gateEpoch: AccountChannelGate.epoch,
+      profileId: account.profileId, gateEpoch: _gateEpoch,
       origin: origin);
     final existing = _scopes[_scopeKey(kind, account.id)];
     if (existing != null) {
@@ -680,6 +699,56 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('POST_DOM_GATE_FLIPPED_UNKNOWN');
     }
     if (r == null) throw StateError('DOM_NATIVE_NO_RESPONSE');
+    // 裸 WAF/验证码墙面不当成功:短文本恰为墙面词/弱 WAF 短语,
+    // 或整段 JSON/标量结构停号(cf_ray:null、"request blocked"
+    // 标量等),按已提交停号抛,不当回复供数。长回复正文谈及
+    // 不误杀(仅 <300 字整段墙面/整段 JSON 分类)。
+    final trimmed = r.trim();
+    if (trimmed.length < 300) {
+      final low = trimmed.toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ');
+      final bare = low.replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (const {'captcha','need verify','needs verify','verification required','human verification','verify you are human'}.contains(bare) ||
+          trimmed.contains('请完成验证码') || trimmed.contains('人机验证')) {
+        throw StateError('POST_DOM_CAPTCHA');
+      }
+      if (const {'waf','blocked','challenge','firewall','cloudflare','cf ray','ray id','just a moment','just moment','attention required','challenge platform','request blocked','blocked by','security check','web application firewall'}.contains(bare) ||
+          low.contains('just a moment') || low.contains('just moment') ||
+          low.contains('attention required') || low.contains('challenge platform') ||
+          low.contains('cf ray') || low.contains('request blocked') ||
+          low.contains('blocked by') || low.contains('security check') ||
+          low.contains('web application firewall')) {
+        throw StateError('POST_DOM_WAF_BLOCKED');
+      }
+      if (const {'quota','quota exceeded','quota exhausted','quota not done','insufficient quota'}.contains(bare)) {
+        throw StateError('POST_DOM_QUOTA_EXCEEDED');
+      }
+      if (const {'login required','needs auth','needs login','sign in required','captcha not solved','quota not done'}.contains(bare)) {
+        throw StateError(bare.contains('quota')
+            ? 'POST_DOM_QUOTA_EXCEEDED'
+            : bare.contains('captcha')
+                ? 'POST_DOM_CAPTCHA'
+                : 'POST_DOM_LOGIN_WALL');
+      }
+    }
+    try {
+      jsonDecode(trimmed);
+      final kind = ChannelFlow.classifyResponse(200, trimmed);
+      if (kind != ChannelErrorKind.unknown &&
+          kind != ChannelErrorKind.network) {
+        throw StateError(switch (kind) {
+          ChannelErrorKind.captcha => 'POST_DOM_CAPTCHA',
+          ChannelErrorKind.riskControl => 'POST_DOM_WAF_BLOCKED',
+          ChannelErrorKind.quotaExhausted => 'POST_DOM_QUOTA_EXCEEDED',
+          ChannelErrorKind.rateLimited => 'POST_DOM_HTTP_429',
+          ChannelErrorKind.banned => 'POST_DOM_BANNED',
+          ChannelErrorKind.auth => 'POST_DOM_LOGIN_WALL',
+          _ => 'POST_DOM_PROTOCOL',
+        });
+      }
+    } on StateError {
+      rethrow;
+    } catch (_) {}
     return r;
   }
 

@@ -72,8 +72,14 @@ class XiaodouSseAccumulator {
   String? _fullQid;
   // 待槽:带 qid 全文在成对 ACK 冻结前、以及无 id 全文在 ACK/END
   // 证据前一律挂起,不覆 preACK 补丁;无回滚问题靠不先应用解决。
-  // qid 为 null 表示无 id 全文。槽内只留最长一份。
-  ({String text, List<dynamic>? blocks, String? qid})? _pendingFull;
+  // 按 qid 分槽(无 id 独立槽):异 qid 全文互不抢占、最长文本
+  // 不得捏造/继承 qid 丢弃真回复;同 qid 槽内只留最长一份。
+  final _pendingFulls =
+      <String?, ({String text, List<dynamic>? blocks, String? qid})>{};
+  // 裸 END 释放待槽后的封印:post-END 冲突 qid 全文不得覆写
+  // 已释放的 preACK 补丁/全文。
+  bool _sealedAtEnd = false;
+  String? _sealedQid;
 
   String? _boundQid(Map<String, dynamic> m) {
     for (final k in const ['reply_id', 'question_id', 'questionId', 'query_id', 'parent_id']) {
@@ -92,13 +98,10 @@ class XiaodouSseAccumulator {
       text.trim() == prompt!.trim();
 
   void _holdPending(String? qid, String text, List<dynamic>? blocks) {
-    final old = _pendingFull;
-    if (old != null && old.qid != null && qid != null && old.qid != qid &&
-        old.text.trim().length >= text.trim().length) {
-      return;
-    }
+    // 只与同 qid 槽比长短;无 id 不继承他人 qid,异 qid 不互逐。
+    final old = _pendingFulls[qid];
     if (old == null || text.trim().length >= old.text.trim().length) {
-      _pendingFull = (text: text, blocks: blocks, qid: qid ?? old?.qid);
+      _pendingFulls[qid] = (text: text, blocks: blocks, qid: qid);
     }
   }
 
@@ -114,6 +117,20 @@ class XiaodouSseAccumulator {
     }
     if (boundQid != null && _fullQid != null && boundQid != _fullQid) {
       return false; // 已绑定本轮 qid 的全文不被异 qid 全文覆盖
+    }
+    if (finished && _sealedAtEnd) {
+      // 裸 END 已释放待槽封印:post-END 冲突 qid 全文不覆写
+      // preACK 补丁;无 id 全文与已封印文本冲突(非延伸)同样拒。
+      if (boundQid != null && boundQid != _sealedQid && boundQid != known) {
+        return false;
+      }
+      if (boundQid == null &&
+          text.trim().isNotEmpty &&
+          _fullText.trim().isNotEmpty &&
+          !text.trim().startsWith(_fullText.trim()) &&
+          !_fullText.trim().contains(text.trim())) {
+        return false;
+      }
     }
     if (!finished && known == null) {
       _holdPending(boundQid, text, blocks);
@@ -131,23 +148,39 @@ class XiaodouSseAccumulator {
   /// END 收尾(atEnd)时无矛盾证据(半对 qid 不冲突)也应用——
   /// 裸 END/无 ACK 流的待全文不因缺 ACK 整段丢失。
   void _flushPendingFull({bool atEnd = false}) {
-    final p = _pendingFull;
-    if (p == null) return;
-    final known = questionId;
-    final bool ok;
-    if (known != null) {
-      ok = p.qid == null || p.qid == known;
-    } else if (atEnd) {
-      ok = p.qid == null || pendingQuestionId == null || p.qid == pendingQuestionId;
-    } else {
+    if (_pendingFulls.isEmpty) return;
+    if (!atEnd && questionId == null) return;
+    // 选槽只认配对证据:成对 ACK qid > 半对 qid(END 时)>
+    // 唯一槽;无 id 槽仅在无配对 qid 槽时兜底。多异 qid 槽
+    // 且无配对证据=冲突,整批不应用并记协议停,不取最长冒充。
+    final target = questionId ?? (atEnd ? pendingQuestionId : null);
+    ({String text, List<dynamic>? blocks, String? qid})? p;
+    if (target != null) {
+      p = _pendingFulls[target] ?? _pendingFulls[null];
+    } else if (_pendingFulls.length == 1) {
+      p = _pendingFulls.values.single;
+    }
+    final hadConflict = p == null &&
+        _pendingFulls.keys.where((k) => k != null).length > 1;
+    _pendingFulls.clear();
+    if (p == null) {
+      if (hadConflict) {
+        structuredKind = structuredKind == null
+            ? ChannelErrorKind.protocolChanged
+            : ChannelFlow.mergeKind(
+                structuredKind!, ChannelErrorKind.protocolChanged);
+        errorMsg ??= '小豆待槽多 qid 冲突无配对证据';
+      }
       return;
     }
-    _pendingFull = null;
-    if (!ok) return;
     if (p.qid != null) _fullQid = p.qid;
     if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
     if (p.blocks != null) {
       _applyBlocks(p.blocks!, overwrite: true, prefixReplace: true);
+    }
+    if (atEnd) {
+      _sealedAtEnd = true;
+      _sealedQid = p.qid ?? target;
     }
   }
   // 半对 ACK 的 qid 只作轮询 reply_id 精确匹配证据,不与后到
@@ -416,6 +449,11 @@ class XiaodouSseAccumulator {
           }
         } catch (_) {}
       }
+      // END 自带最终文本同样封印:post-END 冲突帧不覆写。
+      if (_fullText.trim().isNotEmpty || _blocks.isNotEmpty) {
+        _sealedAtEnd = true;
+        _sealedQid = _fullQid ?? questionId ?? pendingQuestionId;
+      }
       _flushPendingFull(atEnd: true);
       return;
     }
@@ -431,7 +469,23 @@ class XiaodouSseAccumulator {
       }
       return;
     }
-    if (decoded is! Map) return;
+    if (decoded is! Map) {
+      // 裸形 ACK(标量/列表裹标量等)不崩不静默:列表首元素为
+      // 对象才展开,其余畸形记协议停 fail-closed。
+      if (ev == 'SSE_ACK') {
+        final inner = decoded is List && decoded.isNotEmpty ? decoded.first : null;
+        if (inner is Map) {
+          pushEvent(ev, jsonEncode(inner));
+        } else {
+          structuredKind = structuredKind == null
+              ? ChannelErrorKind.protocolChanged
+              : ChannelFlow.mergeKind(
+                  structuredKind!, ChannelErrorKind.protocolChanged);
+          errorMsg ??= '小豆裸形 ACK 畸形';
+        }
+      }
+      return;
+    }
     final val = decoded.cast<String, dynamic>();
     final earlyUserType = strictUserType(val['message'] is Map ? (val['message'] as Map)['user_type'] : null) ?? strictUserType(val['user_type']);
     // 自己消息回显先过滤;ACK 只豁免良性字段,顶层错误仍停。
@@ -448,25 +502,66 @@ class XiaodouSseAccumulator {
       // 本轮半对拼成错轮配对,轮询回退认错轮。冻结后后到 ACK
       // 一律不改写;END 后迟到成对 ACK 仍可首冻。
       if (questionId == null && conversationId == null) {
-        final q = (val['query_list'] as List?)?.firstOrNull;
-        final qid = (q is Map ? q['question_id'] ?? q['questionId'] : null)?.toString().trim() ??
-            val['question_id']?.toString().trim();
-        final meta = val['ack_client_meta'] is Map ? val['ack_client_meta'] as Map : null;
-        final cid = (meta?['conversation_id'] ?? meta?['conversationId'] ??
-                val['conversation_id'] ?? val['conversationId'])
-            ?.toString()
-            .trim();
-        if (qid != null && qid.isNotEmpty && cid != null && cid.isNotEmpty) {
+        // 畸形 ACK 安全提取:query_list 非列表/容器型 id/meta
+        // 非对象一律不强转崩溃,记协议停 fail-closed;id 只认
+        // 字符串/整数标量,容器 toString 不捏造 qid/cid。
+        var malformed = false;
+        String? scalarId(Object? v) {
+          if (v == null) return null;
+          if (v is String) return v.trim().isEmpty ? null : v.trim();
+          if (v is num && v == v.roundToDouble()) return '${v.toInt()}';
+          malformed = true;
+          return null;
+        }
+
+        Map<dynamic, dynamic>? q;
+        final qRaw = val['query_list'] ?? val['queryList'];
+        if (qRaw is List) {
+          final first = qRaw.firstOrNull;
+          if (first is Map) {
+            q = first;
+          } else if (first != null) {
+            malformed = true;
+          }
+        } else if (qRaw is Map) {
+          q = qRaw;
+        } else if (qRaw != null) {
+          malformed = true;
+        }
+        final qid = scalarId(q?['question_id'] ?? q?['questionId'] ??
+            val['question_id'] ?? val['questionId']);
+        final metaRaw = val['ack_client_meta'];
+        if (metaRaw != null && metaRaw is! Map) malformed = true;
+        final meta = metaRaw is Map ? metaRaw : null;
+        final cid = scalarId(meta?['conversation_id'] ??
+            meta?['conversationId'] ??
+            val['conversation_id'] ??
+            val['conversationId']);
+        if (malformed) {
+          structuredKind = structuredKind == null
+              ? ChannelErrorKind.protocolChanged
+              : ChannelFlow.mergeKind(
+                  structuredKind!, ChannelErrorKind.protocolChanged);
+          errorMsg ??= '小豆 ACK 畸形';
+        }
+        // END 封印后迟到 ACK 与封印 qid 冲突:不冻结授权冲突
+        // 全文,记协议停;同 qid 迟到成对 ACK 仍可首冻。
+        final sealConflict =
+            _sealedAtEnd && qid != null && _sealedQid != null && qid != _sealedQid;
+        if (sealConflict) {
+          structuredKind = structuredKind == null
+              ? ChannelErrorKind.protocolChanged
+              : ChannelFlow.mergeKind(
+                  structuredKind!, ChannelErrorKind.protocolChanged);
+          errorMsg ??= '小豆 ACK 与 END 封印 qid 冲突';
+        } else if (qid != null && cid != null) {
           questionId = qid;
           conversationId = cid;
           pendingQuestionId = null;
-        } else if (qid != null && qid.isNotEmpty) {
+        } else if (qid != null) {
           // 半对不首锁:后到半对 qid 覆盖先到(先到可能是他轮
-          // 残帧锁错);待槽全文与新半对冲突则丢弃防错轮释放。
-          if (pendingQuestionId != qid &&
-              _pendingFull?.qid != null && _pendingFull!.qid != qid) {
-            _pendingFull = null;
-          }
+          // 残帧锁错);待槽按 qid 分槽保留,释放时只认配对槽,
+          // 不再整槽丢弃真回复。
           pendingQuestionId = qid;
         }
         _flushPendingFull();
@@ -541,7 +636,13 @@ class XiaodouSseAccumulator {
       final msg = val['message'];
       final msgUt = msg is Map ? strictUserType(msg['user_type']) : null;
       bool authorized(String? bound) =>
-          finished || (questionId != null && (bound == null || bound == questionId));
+          // END 封印后 generic 通道同门:冲突 qid 不绕槽覆写补丁。
+          !(finished &&
+              _sealedAtEnd &&
+              bound != null &&
+              bound != _sealedQid &&
+              bound != questionId) &&
+          (finished || (questionId != null && (bound == null || bound == questionId)));
       if (msg is Map && (msgUt == 2 || msgUt == null)) {
         final m = msg.cast<String, dynamic>();
         final bound = _boundQid(m) ?? _boundQid(val);

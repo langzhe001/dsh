@@ -90,6 +90,11 @@ String mergeHarkPlaceholder(String base, String pending) {
   // 短串一律按 delta 拼接语义 base+pending 如实保留。
   if (base.length >= 8 && pending.contains(base)) return pending;
   if (pending.length >= 8 && base.contains(pending)) return base;
+  // 终截合并重复吸:pending 已是 base 的尾段(终态全文已含
+  // 该 delta 尾)/base 已是 pending 尾段且长度足够指纹(>=4),
+  // 不再 base+pending 把同一文本吸两遍;短串(目的+的)仍拼接。
+  if (pending.length >= 4 && base.endsWith(pending)) return base;
+  if (base.length >= 4 && pending.endsWith(base)) return pending;
   for (var k = pending.length - 1; k >= 8; k--) {
     if (base.endsWith(pending.substring(0, k))) {
       return base + pending.substring(k);
@@ -230,10 +235,10 @@ abstract final class HarkSender {
         if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
           // 提交后 PRE/auth 不吞不降:轮询阶段一律 submitted 落盘。
           throw HarkSendException(e.message, outcome: TurnOutcome.submitted, kind: e.kind,
-              partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId, beforeText));
+              partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId, beforeText, prompt));
         }
       }
-      final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId);
+      final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId, prompt);
       // 稳定终态:终态/未知标记稳定 3 轮;streaming=true 标记卡死时
       // 文本稳定 6 轮也收尾,不等到超时把完整回复降 partial。
       final needStable = streaming == false ? 3 : 6; // 未知标记同流式:稳定截断不冒充完整
@@ -248,7 +253,7 @@ abstract final class HarkSender {
       await Future<void>.delayed(pollInterval);
     }
     throw HarkSendException('Hark 回复轮询超时(已提交,不重发)',
-        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId, beforeText));
+        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId, beforeText, prompt));
   }
 
   static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
@@ -638,9 +643,18 @@ abstract final class HarkSender {
                 if (fields['delta'] is String && c == null) {
                   final d = fields['delta'] as String;
                   // 终态 delta 重放去重;流式合法重复 delta 照常拼接。
-                  final terminalReplay = fields['isStreaming'] == false &&
-                      existing.streaming == false && existing.content.isNotEmpty &&
-                      existing.content.endsWith(d);
+                  // 基线/终截全文已含该 delta(长指纹尾段或整文
+                  // 重放)时不重复吸收同一文本,哪怕 existing
+                  // 终态标记未到。
+                  final terminalReplay = existing.content.isNotEmpty &&
+                      d.isNotEmpty &&
+                      ((fields['isStreaming'] == false &&
+                              existing.streaming == false &&
+                              existing.content.endsWith(d)) ||
+                          (d.length >= 8 &&
+                              fields['isStreaming'] == false &&
+                              existing.content.endsWith(d)) ||
+                          (d.length >= 8 && d == existing.content));
                   if (d.isNotEmpty && !terminalReplay) {
                     if (existing.placeholder) {
                       existing.pendingDeltas += d;
@@ -694,11 +708,18 @@ abstract final class HarkSender {
       (beforeText[id]?.trim().isEmpty ?? true);
 
   static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId,
-      [Map<String, String> beforeText = const {}]) {
+      [Map<String, String> beforeText = const {}, String prompt = '']) {
     final d = messages[responseId];
-    if (d != null && d.role != 'user' && d.content.trim().isNotEmpty) return d.content.trim();
+    // direct 占位 partial 同候选门:prompt 回声/基线原文不冒充。
+    if (d != null && d.role != 'user' && d.content.trim().isNotEmpty &&
+        d.content.trim() != prompt.trim() &&
+        (!d.placeholder || d.isFinal || d.role == 'assistant' ||
+            !_isBaselineLongText(d.content.trim(), beforeText))) {
+      return d.content.trim();
+    }
     for (final e in messages.entries) {
       if (e.value.role == 'assistant' && e.value.content.trim().isNotEmpty &&
+          e.value.content.trim() != prompt.trim() &&
           (!beforeIds.contains(e.key) || _emptyBaseline(e.key, beforeIds, beforeText, responseId)) &&
           !_isBaselineLongText(e.value.content.trim(), beforeText)) {
         return e.value.content.trim();
@@ -713,10 +734,14 @@ abstract final class HarkSender {
     Map<String, _Msg> messages,
     Set<String> beforeIds,
     Map<String, String> beforeText,
-    String responseId,
-  ) {
+    String responseId, [
+    String prompt = '',
+  ]) {
     final direct = messages[responseId];
+    // 无回声不变式:direct 文本与 prompt 原文相同是用户回声,
+    // 哪怕占位/assistant 标注也不认作新回复。
     if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty &&
+        direct.content.trim() != prompt.trim() &&
         (!direct.placeholder || direct.isFinal || direct.role == 'assistant')) {
       return (direct.content.trim(), direct.streaming);
     }
@@ -737,6 +762,7 @@ abstract final class HarkSender {
       // 不以最长文本冒充本轮。
       if (beforeIds.contains(e.key) && !_emptyBaseline(e.key, beforeIds, beforeText, responseId)) continue;
       if (_isBaselineLongText(m.content.trim(), beforeText)) continue;
+      if (m.content.trim() == prompt.trim()) continue; // 候选回声不认
       final eligible = m.role == 'assistant' || ((m.placeholder || m.deltaOrigin) && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
       if (!eligible) continue;
       final cand = (m.content.trim(), m.streaming);
@@ -753,7 +779,12 @@ abstract final class HarkSender {
     }
     if (finalCandidate != null) return finalCandidate;
     if (streamingCandidate != null) return streamingCandidate;
-    if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty) {
+    // direct 占位落候选兜底同门:未终态无角色占位携带基线
+    // 原文/prompt 回声不得冒充无回声新回复;真 delta 占位
+    // (非基线非回声)仍可认,终态由稳定轮数定。
+    if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty &&
+        direct.content.trim() != prompt.trim() &&
+        !_isBaselineLongText(direct.content.trim(), beforeText)) {
       return (direct.content.trim(), direct.streaming);
     }
     return ('', null);

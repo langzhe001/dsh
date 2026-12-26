@@ -259,6 +259,75 @@ abstract final class ChannelFlow {
     return _fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
   }
 
+  // 精确否定表(Dart/Kotlin 同表):只有精确已解决形态
+  // (captcha_solved/quota_done/human_verified/not_required 等)
+  // 才良性;solved/passed/verified/done 后缀本身不豁免——
+  // captcha_not_solved/quota_not_done/unsolved/failed 等
+  // 否定之否定必须停号。已解决键假值(captcha_solved:false)
+  // 同样停号,裸 done/success 假值是正常状态不误杀。
+  static const _resolvedTokens = {'solved','passed','verified','done','completed','complete','success','successful','finished','met'};
+  static const _subjectHints = {
+    'captcha': 'captcha', 'verification': 'captcha', 'verify': 'captcha',
+    'human': 'captcha', 'challenge': 'security check',
+    'quota': 'quota exceeded', 'auth': 'login required',
+    'login': 'login required', 'session': 'login required',
+    'token': 'login required', 'waf': 'security check',
+    'firewall': 'security check', 'security': 'security check',
+    'risk': 'risk control', 'rate': 'rate limit',
+  };
+  static List<String> _normTokens(String t) =>
+      t.split(' ').where((e) => e.isNotEmpty).toList();
+  static String? _subjectHintOf(List<String> toks) {
+    for (final t in toks) {
+      final h = _subjectHints[t];
+      if (h != null) return h;
+    }
+    return null;
+  }
+  /// 否定之否定提示:主体+not/no/never+已解决词,或
+  /// unsolved/unverified/failed 等否定形态;无则 null。
+  static String? _negatedResolvedHint(String normalized) {
+    final toks = _normTokens(normalized);
+    final subject = _subjectHintOf(toks);
+    if (subject == null) return null;
+    const hardNeg = {'unsolved','unverified','unpassed','incomplete','unfinished','failed','failure','failing','unmet'};
+    if (toks.any(hardNeg.contains)) return subject;
+    for (var i = 0; i < toks.length; i++) {
+      if (!const {'not','no','never'}.contains(toks[i])) continue;
+      // not_required 是真良性(无需验证),不在此停。
+      final rest = toks.sublist(i + 1);
+      if (rest.any(_resolvedTokens.contains)) return subject;
+    }
+    return null;
+  }
+  /// 精确已解决键的主体提示:形态恰为
+  /// [主体词...](is|has|been)?已解决词(at|time|timestamp|date)?
+  /// 或 [主体词...]not required;裸已解决词回 ''(良性无主体),
+  /// 非精确形态回 null(走原停号词判定,不靠后缀豁免)。
+  static String? _exactResolvedSubjectHint(String normalized) {
+    var toks = _normTokens(normalized);
+    if (toks.isNotEmpty &&
+        const {'at','time','timestamp','date'}.contains(toks.last)) {
+      toks = toks.sublist(0, toks.length - 1);
+    }
+    if (toks.length >= 2 && toks[toks.length - 2] == 'not' &&
+        toks.last == 'required') {
+      final head = toks.sublist(0, toks.length - 2);
+      if (head.every(_subjectHints.containsKey)) {
+        return _subjectHintOf(head) ?? '';
+      }
+      return null;
+    }
+    if (toks.isEmpty || !_resolvedTokens.contains(toks.last)) return null;
+    var head = toks.sublist(0, toks.length - 1);
+    if (head.isNotEmpty &&
+        const {'is','has','been'}.contains(head.last)) {
+      head = head.sublist(0, head.length - 1);
+    }
+    if (!head.every(_subjectHints.containsKey)) return null;
+    return _subjectHintOf(head) ?? '';
+  }
+
   /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
     // 下划线/连字符形态归一:account_disabled/rate_limited/
@@ -269,7 +338,7 @@ abstract final class ChannelFlow {
     if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁') || hint.contains('账号已禁用') || hint.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
-    if (hint.contains('captcha') || hint.contains('verify you are human') || hint.contains('need verify') || hint.contains('needs verify') || hint.contains('verification required') || hint.contains('human verification') || hint.contains('验证码') || hint.contains('人机验证') || hint.contains('滑块验证')) {
+    if (hint.contains('captcha') || hint.contains('verification failed') || hint.contains('human not verified') || hint.contains('verification not done') || hint.contains('challenge unsolved') || hint.contains('challenge not solved') || hint.contains('verify you are human') || hint.contains('need verify') || hint.contains('needs verify') || hint.contains('verification required') || hint.contains('human verification') || hint.contains('验证码') || hint.contains('人机验证') || hint.contains('滑块验证')) {
       return ChannelErrorKind.captcha;
     }
     if (statusCode == 429 ||
@@ -281,7 +350,8 @@ abstract final class ChannelFlow {
     }
     // WAF 一分类器:词界判定,子串误杀(wafers/随机串含 waf)不算;
     // 挑战页特征(cf-ray/challenge-platform/attention required)同判风控。
-    if (hint.contains('just a moment') || hint.contains('attention required') ||
+    if (hint.contains('just a moment') || hint.contains('just moment') || hint.contains('attention required') || hint.contains('ray id') ||
+        const {'waf','blocked','challenge','firewall','cloudflare','cf ray'}.contains(hint.trim()) ||
         hint.contains('challenge platform') || hint.contains('cf ray') ||
         hint.contains('web application firewall') || hint.contains('request blocked') ||
         hint.contains('blocked by') || hint.contains('security check') ||
@@ -290,12 +360,12 @@ abstract final class ChannelFlow {
         hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
-    if (hint.trim() == 'quota' || hint.contains('quota exceeded') || hint.contains('insufficient quota') || hint.contains('quota exhausted') ||
+    if (hint.trim() == 'quota' || hint.contains('quota not done') || hint.contains('quota failed') || hint.contains('quota incomplete') || hint.contains('quota not met') || hint.contains('quota exceeded') || hint.contains('insufficient quota') || hint.contains('quota exhausted') ||
         hint.contains('额度不足') || hint.contains('用量已达上限') || hint.contains('额度已用尽')) {
       return ChannelErrorKind.quotaExhausted;
     }
     if (hint.contains('unauthorized') || hint.contains('unauthenticated') || hint.contains('permission denied') || hint.contains('session expired') || hint.contains('forbidden') ||
-        hint.contains('needs auth') || hint.contains('needs login') || hint.contains('login required') ||
+        hint.contains('needs auth') || hint.contains('needs login') || hint.contains('login required') || hint.contains('auth not verified') || hint.contains('login not verified') ||
         hint.contains('login wall') || hint.contains('sign in required') || hint.contains('not authenticated') ||
         hint.contains('authentication required') || hint.contains('access denied') || hint.contains('token expired') ||
         hint.contains('session invalid') || hint.contains('invalid session') || hint.contains('invalid token') ||
@@ -426,9 +496,15 @@ abstract final class ChannelFlow {
       if (v is List) {
         // 顶层列表广度帽:超量不逐项全扫挂死,协议错误 fail-closed。
         if (v.length > 512) bodyKind = ChannelErrorKind.protocolChanged;
+        var firstElement = true;
         for (final e in v.take(512)) {
           if (e is Map) {
-            final k = structuredErrorKind(e.cast<String, dynamic>(), sourceBytes: utf8.encode(body).length);
+            // 顶层列表全元素共享一份预算:逐元素按整 body 重置
+            // 预算会被列表放大绕过(512 元素 x 整包预算)。
+            final k = structuredErrorKind(e.cast<String, dynamic>(),
+                sourceBytes: utf8.encode(body).length,
+                resetBudget: firstElement);
+            firstElement = false;
             final bk = bodyKind; if (k != null) bodyKind = bk == null ? k : mergeKind(bk, k);
           } else {
             noteScalar(e);
@@ -447,8 +523,11 @@ abstract final class ChannelFlow {
     // request blocked/blocked by/security check/cloudflare+挑战
     // 同样停风控,不落 unknown 当成功(DOM/hark 墙面)。
     final strongWaf = !decodedJson &&
-        (low.contains('just a moment') || low.contains('challenge platform') ||
-         low.contains('cf ray') || low.contains('attention required') ||
+        (low.contains('just a moment') || low.contains('just moment') ||
+         low.contains('challenge platform') ||
+         low.contains('cf ray') || low.contains('ray id') ||
+         low.contains('attention required') ||
+         const {'captcha','waf','blocked','challenge','firewall','cloudflare','quota'}.contains(low.trim()) ||
          low.contains('web application firewall') ||
          low.contains('request blocked') || low.contains('blocked by') ||
          low.contains('security check') ||
@@ -466,9 +545,9 @@ abstract final class ChannelFlow {
   // 重入时 addField depth 会重置,靠此计数封顶防栈溢(fail-closed)。
   static int _structuredDepth = 0;
 
-  static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body, {bool errorContext = false, int? sourceBytes}) {
+  static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body, {bool errorContext = false, int? sourceBytes, bool resetBudget = true}) {
     if (_structuredDepth > 16) return ChannelErrorKind.protocolChanged;
-    if (_structuredDepth == 0) {
+    if (_structuredDepth == 0 && resetBudget) {
       // 无源字节数时迭代估算(封顶),不 jsonEncode 指数嵌套结构。
       var bytes = sourceBytes ?? 0;
       if (sourceBytes == null) {
@@ -491,7 +570,7 @@ abstract final class ChannelFlow {
           }
         }
       }
-      _structuredBudget = 8192 + bytes;
+      _structuredBudget = 8192 + 8 * bytes;
     }
     if (!_spendBudget()) return ChannelErrorKind.protocolChanged;
     _structuredDepth++;
@@ -553,8 +632,15 @@ abstract final class ChannelFlow {
     const contentKeys = {'text','content','answer','reply','output','delta','completion','summary','title','choices','message_text','response_text'};
     String? unknownScalarHint(Object? v) {
       if (v is! String) return null;
+      // 标量逐项扣预算:未知键列表 512 标量不靠单次入场费放大。
+      if (!_spendBudget()) return 'protocol budget';
       final t = _normBenign(v);
       if (t.isEmpty || t.length > 80) return null;
+      final negHint = _negatedResolvedHint(t);
+      if (negHint != null) return negHint;
+      if (const {'cloudflare','cf ray','ray id','just moment','just a moment','attention required','challenge platform','request blocked','blocked by','web application firewall'}.contains(t)) {
+        return 'security check';
+      }
       final kind = classify(null, v);
       if (kind != ChannelErrorKind.unknown &&
           kind != ChannelErrorKind.network &&
@@ -578,16 +664,26 @@ abstract final class ChannelFlow {
       return null;
     }
     String? unknownKeyHint(String key, Object? v) {
-      // 值明确为假/空:停号标志未触发(captcha_required:false/off/0),
-      // 与 Kotlin truthy 同表;已解决类键名(captcha_solved 等)不误杀。
-      if (v == null || v == false || v == 0) return null;
-      if (v is String && const {'','false','0','0.0','no','none','null','off'}.contains(_normBenign(v))) return null;
-      if ((v is List && v.isEmpty) || (v is Map && v.isEmpty)) return null;
       final k = _normBenign(key);
-      if (const ['solved','passed','verified','success','completed','done']
-          .any((s) => k.endsWith(s))) {
-        return null;
+      // WAF 字段本身即证据:cf_ray/ray_id/challenge_platform
+      // 值 null/false 亦停(与 Kotlin 同表),不因假值放行。
+      if (const {'cf ray','ray id','challenge platform'}.contains(k)) {
+        return 'security check';
       }
+      final falsy = v == null || v == false || v == 0 ||
+          (v is String && const {'','false','0','0.0','no','none','null','off'}.contains(_normBenign(v))) ||
+          (v is List && v.isEmpty) || (v is Map && v.isEmpty);
+      // 否定之否定真值停号(captcha_not_solved/quota_not_done);
+      // 假值即已解决,不停。精确已解决键真值良性、假值停号
+      // (captcha_solved:false);裸 done/success 假值正常。
+      final negHint = _negatedResolvedHint(k);
+      if (negHint != null) return falsy ? null : negHint;
+      final exactSubject = _exactResolvedSubjectHint(k);
+      if (exactSubject != null) {
+        return falsy && exactSubject.isNotEmpty ? exactSubject : null;
+      }
+      // 值明确为假/空:停号标志未触发(captcha_required:false/off/0)。
+      if (falsy) return null;
       // 裸键与 Kotlin 同表:captcha/need_verify 真值即停;waf/quota
       // 只认裸键整名(quota_remaining/wafers 等正常键不误停)。
       if (k == 'waf') return 'security check';
@@ -596,6 +692,8 @@ abstract final class ChannelFlow {
         'captcha','need verify','needs verify','verification required',
         'challenge required','waf blocked','request blocked','account banned',
         'human verification','verify human','security check',
+        'just a moment','just moment','attention required',
+        'web application firewall','cloudflare challenge','blocked by',
         'needs auth','auth required','login required','risk control',
         'rate limit','account disabled','quota exceeded','quota exhausted',
         'session expired','token expired','unauthorized','unauthenticated',
@@ -697,7 +795,8 @@ abstract final class ChannelFlow {
                   });
                 }
               } else if (sv is List) {
-                for (final e in sv) { noteSuccessKind(e, d + 1); }
+                if (sv.length > 512) hints.add('protocol breadth');
+                for (final e in sv.take(512)) { noteSuccessKind(e, d + 1); }
               } else if (!_successBenign(sv)) {
                 // success 标量失败带原文定类(与原生 successCheck
                 // 同表):success:"captcha" 判验证码、success:429
@@ -745,7 +844,15 @@ abstract final class ChannelFlow {
         }
         return;
       }
-      if (v is List) { for (final e in v) { addField(e, errorContext: errorContext, depth: depth + 1); } return; }
+      if (v is List) {
+        // 大列表逐项扣预算;预算耗尽即停扫并已标协议错误
+        // (fail-closed),不继续迭代放大 hints/耗时。
+        for (final e in v) {
+          addField(e, errorContext: errorContext, depth: depth + 1);
+          if (_structuredBudget < 0) break;
+        }
+        return;
+      }
       if (v is bool) { if (errorContext && v) hasError = true; return; }
       if (statusField ? _benignValue(v) : (errorContext ? errBenign.contains(_normBenign(v)) || (v is num && _benignValue(v)) : _benignValue(v))) return;
       final text = '$v'.trim();
@@ -858,7 +965,7 @@ abstract final class ChannelFlow {
         raw.contains('封禁') || raw.contains('账号已禁用') || raw.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
-    if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN') || s.contains('NEED VERIFY') || s.contains('NEEDS VERIFY') || s.contains('VERIFICATION REQUIRED') || raw.contains('验证码') || raw.contains('人机验证') || raw.contains('滑块验证')) {
+    if (s.contains('CAPTCHA') || s.contains('CAPTCHA NOT SOLVED') || s.contains('HUMAN NOT VERIFIED') || s.contains('VERIFICATION FAILED') || s.contains('VERIFY YOU ARE HUMAN') || s.contains('NEED VERIFY') || s.contains('NEEDS VERIFY') || s.contains('VERIFICATION REQUIRED') || raw.contains('验证码') || raw.contains('人机验证') || raw.contains('滑块验证')) {
       return ChannelErrorKind.captcha;
     }
     if (RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(s) ||
@@ -875,10 +982,10 @@ abstract final class ChannelFlow {
         s.contains('ATTENTION REQUIRED') || s.contains('CF RAY') || s.contains('RAY ID') ||
         s.contains('REQUEST BLOCKED') || s.contains('BLOCKED BY') || s.contains('SECURITY CHECK') ||
         (s.contains('CLOUDFLARE') && (s.contains('CHALLENGE') || s.contains('BLOCKED') || s.contains('RAY') || s.contains('DENIED'))) ||
-        s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
+        s.contains('JUST A MOMENT') || s.contains('JUST MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
-    if (s.contains('QUOTA EXCEEDED') || s.contains('INSUFFICIENT QUOTA') || s.contains('QUOTA EXHAUSTED') ||
+    if (s.contains('QUOTA EXCEEDED') || s.contains('INSUFFICIENT QUOTA') || s.contains('QUOTA EXHAUSTED') || s.contains('QUOTA NOT DONE') || s.contains('QUOTA FAILED') || s.contains('QUOTA INCOMPLETE') ||
         raw.contains('额度不足') || raw.contains('用量已达上限') || raw.contains('额度已用尽')) {
       return ChannelErrorKind.quotaExhausted;
     }

@@ -1278,6 +1278,52 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // denied/expired 不良性(权限拒/会话过期须停);loading/ack 良性。
         val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","dismissed","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","loading","loaded","ack","acknowledged","heartbeat","connected","connecting","reconnecting","syncing","fetching","typing","received","seen","unread","draft","online","normal","default","alive","ping","pong","subscribed","trial","")
         fun norm(v: Any?): String = v.toString().trim().lowercase().replace(Regex("[_\\-]+"), " ").replace(Regex("\\s+"), " ")
+        // 精确否定表(与 Dart 同表):只有精确已解决形态
+        // (captcha_solved/quota_done/not_required)才良性;
+        // captcha_not_solved/quota_not_done/unsolved/failed
+        // 否定之否定必须停,已解决键假值同样停。
+        val resolvedTokens = setOf("solved", "passed", "verified", "done", "completed", "complete", "success", "successful", "finished", "met")
+        val subjectHints = mapOf(
+            "captcha" to "captcha", "verification" to "captcha",
+            "verify" to "captcha", "human" to "captcha",
+            "challenge" to "security check", "quota" to "quota exceeded",
+            "auth" to "login required", "login" to "login required",
+            "session" to "login required", "token" to "login required",
+            "waf" to "security check", "firewall" to "security check",
+            "security" to "security check", "risk" to "risk control",
+            "rate" to "rate limit",
+        )
+        fun subjectHintOf(toks: List<String>): String? =
+            toks.firstNotNullOfOrNull { subjectHints[it] }
+        fun negatedResolvedHint(normalized: String): String? {
+            val toks = normalized.split(" ").filter { it.isNotEmpty() }
+            val subject = subjectHintOf(toks) ?: return null
+            val hardNeg = setOf("unsolved", "unverified", "unpassed", "incomplete", "unfinished", "failed", "failure", "failing", "unmet")
+            if (toks.any { it in hardNeg }) return subject
+            for (i in toks.indices) {
+                if (toks[i] !in setOf("not", "no", "never")) continue
+                if (toks.drop(i + 1).any { it in resolvedTokens }) return subject
+            }
+            return null
+        }
+        // 精确已解决形态回主体提示(裸已解决回 ""),非精确回 null。
+        fun exactResolvedSubjectHint(normalized: String): String? {
+            var toks = normalized.split(" ").filter { it.isNotEmpty() }
+            if (toks.isNotEmpty() && toks.last() in setOf("at", "time", "timestamp", "date")) {
+                toks = toks.dropLast(1)
+            }
+            if (toks.size >= 2 && toks[toks.size - 2] == "not" && toks.last() == "required") {
+                val head = toks.dropLast(2)
+                return if (head.all { it in subjectHints }) subjectHintOf(head) ?: "" else null
+            }
+            if (toks.isEmpty() || toks.last() !in resolvedTokens) return null
+            var head = toks.dropLast(1)
+            if (head.isNotEmpty() && head.last() in setOf("is", "has", "been")) {
+                head = head.dropLast(1)
+            }
+            if (!head.all { it in subjectHints }) return null
+            return subjectHintOf(head) ?: ""
+        }
         // 与 Dart 同表:数值良性码 0/1/10000/2xx 且须整数形态;
         // type/code/status/success 数值非整数(200.5/429.5)一律
         // 非良性判 protocolChanged,不冒充具体码定类。
@@ -1719,6 +1765,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (!spendText(v)) return "protocol budget"
                 val t = norm(v)
                 if (t.isEmpty() || t.length > 80) return null
+                negatedResolvedHint(t)?.let { return it }
+                if (t in setOf(
+                        "cloudflare", "cf ray", "ray id", "just moment",
+                        "just a moment", "attention required",
+                        "challenge platform", "request blocked",
+                        "blocked by", "web application firewall", "blocked",
+                    )
+                ) return "security check"
                 val toks = t.split(" ").filter { it.isNotEmpty() }.toSet()
                 return when {
                     "captcha" in toks || t.contains("验证码") ||
@@ -1732,6 +1786,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         t.contains("限流") -> "rate limit"
                     t == "quota" || t.contains("quota exceeded") ||
                         t.contains("quota exhausted") ||
+                        t.contains("quota not done") ||
+                        t.contains("quota failed") ||
+                        t.contains("quota incomplete") ||
                         t.contains("insufficient quota") -> "quota exceeded"
                     toks.intersect(setOf("challenge", "waf", "firewall")).isNotEmpty() ||
                         t.contains("security check") || t.contains("安全验证") ||
@@ -1762,6 +1819,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             "quota exceeded", "quota exhausted", "account banned",
                             "account disabled", "risk control", "waf blocked",
                             "request blocked", "needs auth", "auth required",
+                            "just a moment", "just moment", "attention required",
+                            "web application firewall", "cloudflare challenge",
+                            "blocked by",
                             "login required", "session expired", "token expired",
                             "unauthorized", "unauthenticated", "banned",
                             "验证码", "人机验证", "滑块验证",
@@ -1774,32 +1834,39 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val child = v.opt(k)
                             if (k !in known) {
                                 val nk = norm(k)
-                                val solved = listOf(
-                                    "solved", "passed", "verified", "success",
-                                    "completed", "done",
-                                ).any { nk.endsWith(it) }
                                 val truthy = when (child) {
                                     null, org.json.JSONObject.NULL, false -> false
                                     is Number -> child.toDouble() != 0.0
                                     is org.json.JSONObject -> child.length() > 0
                                     is org.json.JSONArray -> child.length() > 0
                                     else -> norm(child) !in setOf(
-                                        "", "false", "no", "0", "none", "null", "off",
+                                        "", "false", "0", "0.0", "no", "none", "null", "off",
                                     )
                                 }
-                                // 裸键 waf/quota 只认整名(quota_remaining
-                                // 等正常键不误停),与 Dart 同表定类。
-                                if (!solved && truthy &&
-                                    (nk == "waf" || nk == "quota" ||
-                                        stopWords.any { nk.contains(it) })
-                                ) {
-                                    mark(
-                                        when (nk) {
-                                            "waf" -> "security check"
-                                            "quota" -> "quota exceeded"
-                                            else -> nk
-                                        },
-                                    )
+                                // WAF 字段本身即证据:cf_ray/ray_id/
+                                // challenge_platform 值 null 亦停。
+                                // 否定之否定真值停;精确已解决真值
+                                // 良性、假值停(captcha_solved:false);
+                                // 后缀 solved/done 不再无条件豁免。
+                                val negHint = negatedResolvedHint(nk)
+                                val exactSubject = exactResolvedSubjectHint(nk)
+                                when {
+                                    nk in setOf("cf ray", "ray id", "challenge platform") ->
+                                        mark("security check")
+                                    negHint != null -> if (truthy) mark(negHint)
+                                    exactSubject != null ->
+                                        if (!truthy && exactSubject.isNotEmpty()) mark(exactSubject)
+                                    // 裸键 waf/quota 只认整名
+                                    // (quota_remaining 等不误停)。
+                                    truthy && (nk == "waf" || nk == "quota" ||
+                                        stopWords.any { nk.contains(it) }) ->
+                                        mark(
+                                            when (nk) {
+                                                "waf" -> "security check"
+                                                "quota" -> "quota exceeded"
+                                                else -> nk
+                                            },
+                                        )
                                 }
                                 // 未知键下嵌套结构字段递归核查。
                                 if (child is org.json.JSONObject &&
@@ -1872,7 +1939,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             .replace(Regex("[_\\-]+"), " ")
         val num = Regex("(^|[^0-9])(401|403|426|429)([^0-9]|$)").find(low)?.groupValues?.get(2)?.toIntOrNull()
         val waf = Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
-            low.contains("web application firewall") || low.contains("just a moment") ||
+            low.contains("web application firewall") || low.contains("just a moment") || low.contains("just moment") || low.contains("ray id") ||
+            low.trim() in setOf("waf", "blocked", "challenge", "firewall", "cloudflare", "cf ray") ||
             low.contains("attention required") || low.contains("challenge platform") ||
             low.contains("cf ray") || low.contains("request blocked") ||
             low.contains("blocked by") || low.contains("security check") ||
@@ -1881,11 +1949,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return when {
             low.contains("account disabled") || low.contains("banned") || low.contains("封禁") || low.contains("deactivated") || low.contains("账号已禁用") || low.contains("账户已停用") -> "PRE_${prefix}_BANNED"
             low.contains("risk control captcha") -> "PRE_${prefix}_RISK_CONTROL"
-            low.contains("captcha") || low.contains("verify you are human") || low.contains("need verify") || low.contains("needs verify") || low.contains("verification required") || low.contains("human verification") || low.contains("验证码") || low.contains("人机验证") || low.contains("滑块验证") -> "PRE_${prefix}_CAPTCHA"
+            low.contains("captcha") || low.contains("verification failed") || low.contains("human not verified") || low.contains("verification not done") || low.contains("challenge unsolved") || low.contains("challenge not solved") || low.contains("verify you are human") || low.contains("need verify") || low.contains("needs verify") || low.contains("verification required") || low.contains("human verification") || low.contains("验证码") || low.contains("人机验证") || low.contains("滑块验证") -> "PRE_${prefix}_CAPTCHA"
             status == 429 || num == 429 || low.contains("rate limit") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") || low.contains("限流") || low.contains("稍后再试") -> "PRE_${prefix}_HTTP_429"
             waf || low.contains("risk") || low.contains("风控") || low.contains("风险控制") || low.contains("安全验证") || low.contains("suspended") || low.contains("异常访问") -> "PRE_${prefix}_RISK_CONTROL"
-            low.trim() == "quota" || low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("用量已达上限") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
-            status == 401 || status == 403 || status in 300..399 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("access denied") || Regex("(^|[^a-z])(denied|expired)([^a-z]|$)").containsMatchIn(low) || low.contains("unauthorized") || low.contains("session expired") || low.contains("needs auth") || low.contains("needs login") || low.contains("login required") || low.contains("login wall") || low.contains("sign in required") || low.contains("not authenticated") || low.contains("authentication required") || low.contains("token expired") || low.contains("session invalid") || low.contains("invalid session") || low.contains("invalid token") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("登录已过期") || low.contains("未登录") || low.contains("身份验证失败") || low.contains("请先登录") || low.contains("需要登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
+            low.trim() == "quota" || low.contains("quota not done") || low.contains("quota failed") || low.contains("quota incomplete") || low.contains("quota not met") || low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("用量已达上限") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
+            status == 401 || status == 403 || status in 300..399 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("access denied") || Regex("(^|[^a-z])(denied|expired)([^a-z]|$)").containsMatchIn(low) || low.contains("unauthorized") || low.contains("session expired") || low.contains("needs auth") || low.contains("needs login") || low.contains("login required") || low.contains("auth not verified") || low.contains("login not verified") || low.contains("login wall") || low.contains("sign in required") || low.contains("not authenticated") || low.contains("authentication required") || low.contains("token expired") || low.contains("session invalid") || low.contains("invalid session") || low.contains("invalid token") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("登录已过期") || low.contains("未登录") || low.contains("身份验证失败") || low.contains("请先登录") || low.contains("需要登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
             status == 426 || num == 426 || low.contains("protocol") || low.contains("unsupported version") || low.contains("upgrade required") -> "PRE_${prefix}_PROTOCOL"
             status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
             else -> "PRE_${prefix}_PROTOCOL"
@@ -3190,7 +3258,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     },
                 )
             } catch (e: Exception) {
-                finish(null, "PRE_DOM_DESTROY_UNCONFIRMED"); return@post
+                // 注册被拒且 teardown 失败:孤儿面保留句柄登记,
+                // destroyMatching 可重试真销毁,不留无条活面与
+                // 待结算永久死锁;teardown 成功已条件墓碑结算。
+                if (!finish(null, "PRE_DOM_DESTROY_UNCONFIRMED")) {
+                    scopeKey = WebViewScopeRegistry.registerOrphan(
+                        WebViewScopeRegistry.Entry(
+                            "dom", bound.second.channel,
+                            call.argument<String>("accountId") ?: "",
+                            profileId, gate.epoch,
+                            origin = originOf(loginUrl),
+                        ) {
+                            finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+                        },
+                    )
+                }
+                return@post
             }
             try {
                 WebViewCompat.setProfile(wv, profileId)
@@ -4169,13 +4252,46 @@ private object WebViewScopeRegistry {
     private fun tombKey(base: String, channel: String, origin: String?) =
         base + "|" + effectiveOrigin(channel, origin)
 
+    // 墓碑键分组:同 kind:channel:account:profile+origin 为一组,
+    // epoch 为变体。上限逐出只逐同组已被更新 epoch 变体取代的
+    // 旧墓碑;关键变体(同组最新/唯一)与待结算项永不逐出——
+    // 逐掉会让已确认销毁重变待结算永久死锁,或放行待结算新面。
+    // 无可逐出时宁可超帽保留(条目只源于真实 scope 销毁)。
+    private fun tombGroup(key: String): String {
+        val base = key.substringBefore("|")
+        val origin = key.substringAfter("|", "")
+        return base.substringBeforeLast(":") + "|" + origin
+    }
+
+    private fun tombEpoch(key: String): Long =
+        key.substringBefore("|").substringAfterLast(":").toLongOrNull() ?: -1L
+
     private fun addTombstoneKey(key: String) {
         synchronized(entries) {
             destroyedKeys.add(key)
-            while (destroyedKeys.size > TOMBSTONE_CAP) {
-                destroyedKeys.remove(destroyedKeys.first())
+            if (destroyedKeys.size > TOMBSTONE_CAP) {
+                // 一次算同组最大 epoch,只逐已被更新变体取代者。
+                val maxEpochByGroup = mutableMapOf<String, Long>()
+                for (k in destroyedKeys) {
+                    val g = tombGroup(k)
+                    val e = tombEpoch(k)
+                    if (e > (maxEpochByGroup[g] ?: Long.MIN_VALUE)) {
+                        maxEpochByGroup[g] = e
+                    }
+                }
+                val it = destroyedKeys.iterator()
+                while (it.hasNext() && destroyedKeys.size > TOMBSTONE_CAP) {
+                    val cand = it.next()
+                    if (cand != key &&
+                        tombEpoch(cand) < (maxEpochByGroup[tombGroup(cand)] ?: Long.MIN_VALUE)
+                    ) {
+                        it.remove()
+                    }
+                }
             }
-            pendingDestroys.remove(key)
+            // 同组跨 epoch 待结算一并结算:旧 epoch 墓碑证明该面
+            // 已真销毁,重捕获新 epoch 的待结算不得永久死锁。
+            pendingDestroys.keys.removeAll { tombGroup(it) == tombGroup(key) }
         }
     }
 
@@ -4217,15 +4333,36 @@ private object WebViewScopeRegistry {
             ) {
                 throw IllegalStateException("WEBVIEW_DESTROY_UNCONFIRMED")
             }
-            // 待结算销毁同 base:销毁请求先于创建到达,新面不得
-            // 加载后靠后续重试才毁;拒绝登记,条件墓碑结算后重试。
-            if (pendingDestroys.keys.any { it.startsWith(baseKey(entry) + "|") }) {
+            // 待结算销毁同 base 或同组更新 epoch(重捕获结算请求
+            // 先于旧 epoch 创建到达):新面不得加载后靠后续重试才
+            // 毁;拒绝登记,条件墓碑结算后重试。旧 epoch 待结算不
+            // 堵新代际登记(旧创建会被门 epoch 复查拒绝并记墓碑)。
+            val entryGroup = tombGroup(tombKey(baseKey(entry), entry.channel, entry.origin))
+            if (pendingDestroys.keys.any {
+                    tombGroup(it) == entryGroup && tombEpoch(it) >= entry.epoch
+                }
+            ) {
                 throw IllegalStateException("WEBVIEW_DESTROY_PENDING")
             }
             val holder = Holder(baseKey(entry) + "#" + (++seq), entry)
             entries[holder.id] = holder
             // 同 base 墓碑随新登记清除。
             destroyedKeys.removeAll { it.startsWith(baseKey(entry) + "|") }
+            return holder.id
+        }
+    }
+
+    /** 注册被拒后 teardown 失败的孤儿面保留句柄:强制登记可经
+     *  destroyMatching/register 旧面销毁重试,不留无条活面与
+     *  待结算永久死锁;同 base 待结算随活句柄登记清除。 */
+    fun registerOrphan(entry: Entry): String {
+        synchronized(entries) {
+            val holder = Holder(baseKey(entry) + "#" + (++seq), entry)
+            entries[holder.id] = holder
+            pendingDestroys.keys.removeAll {
+                tombGroup(it) ==
+                    tombGroup(tombKey(baseKey(entry), entry.channel, entry.origin))
+            }
             return holder.id
         }
     }
@@ -4249,7 +4386,12 @@ private object WebViewScopeRegistry {
         } else {
             val base = id.substringBefore("#")
             val channel = base.split(":").getOrNull(1) ?: ""
-            addTombstoneKey(tombKey(base, channel, origin))
+            // 陈旧句柄 id 的墓碑不得掩盖同 base 新活面:同 base
+            // 仍有登记时不记墓碑,销毁须走 destroyMatching 真毁。
+            val liveSameBase = synchronized(entries) {
+                entries.values.any { baseKey(it.entry) == base }
+            }
+            if (!liveSameBase) addTombstoneKey(tombKey(base, channel, origin))
         }
     }
 
@@ -4277,9 +4419,9 @@ private object WebViewScopeRegistry {
     ): Boolean {
         val wantBase = baseKey(kind, channel, accountId, profileId, epoch)
         val wantKey = tombKey(wantBase, channel, origin)
-        val mine: List<Holder>
+        var toDestroy: List<Holder> = emptyList()
         synchronized(entries) {
-            mine = entries.values.filter {
+            toDestroy = entries.values.filter {
                 it.entry.kind == kind && it.entry.channel == channel &&
                     it.entry.accountId == accountId && it.entry.profileId == profileId &&
                     it.entry.epoch == epoch &&
@@ -4288,28 +4430,57 @@ private object WebViewScopeRegistry {
                     (origin == null || it.entry.origin == origin ||
                         (channel != "custom" && it.entry.origin == null))
             }
-            if (mine.isEmpty()) {
-                // 同 base 仍有活面(custom 异 origin)不得冒充已销毁。
-                if (entries.values.any { baseKey(it.entry) == wantBase }) return false
+            if (toDestroy.isEmpty()) {
+                // 精确墓碑先认:旧 epoch 已确认销毁、现已有新代际
+                // 活面时,迟到重试回 true 且不误毁新面。
                 if (destroyedKeys.contains(wantKey)) return true
-                // 旧墓碑键 base|(origin 缺省年代)与非 custom 任一
-                // origin 墓碑同认,墓碑键统一后不再假死锁。
                 if (destroyedKeys.contains(wantBase + "|")) return true
                 if (channel != "custom" &&
                     destroyedKeys.any { it.startsWith(wantBase + "|") }
                 ) return true
-                // 无活面无墓碑:记待结算回 false(fail-closed 防
-                // 登记竞态),永不靠过期回 true;条件墓碑
-                // (markDestroyedBase/teardown 确认)才结算。
-                pendingDestroys.getOrPut(wantKey) { System.currentTimeMillis() }
-                while (pendingDestroys.size > TOMBSTONE_CAP) {
-                    pendingDestroys.remove(pendingDestroys.keys.first())
+                // 同组旧代际活面(epoch 更小):重捕获当前 epoch 的
+                // 结算请求真销毁旧面后回结果,不留待结算死锁;
+                // 跨 epoch 墓碑认账前必须先排除活面,防旧墓碑
+                // 掩盖更新代际活面假结算。
+                toDestroy = entries.values.filter {
+                    it.entry.kind == kind && it.entry.channel == channel &&
+                        it.entry.accountId == accountId &&
+                        it.entry.profileId == profileId &&
+                        it.entry.epoch < epoch &&
+                        (origin == null || it.entry.origin == origin ||
+                            (channel != "custom" && it.entry.origin == null))
                 }
-                return false
+                if (toDestroy.isEmpty()) {
+                    // 同 epoch 异 origin/更新代际活面不得冒充已销毁。
+                    if (entries.values.any {
+                            it.entry.kind == kind && it.entry.channel == channel &&
+                                it.entry.accountId == accountId &&
+                                it.entry.profileId == profileId
+                        }
+                    ) return false
+                    // 跨 epoch 墓碑同组认账:epoch 不符结算(翻转
+                    // 重开 Dart 新 scope/原生旧 epoch 墓碑)不
+                    // 永久死锁;墓碑只在真销毁确认后记。
+                    val wantGroup = tombGroup(wantKey)
+                    if (destroyedKeys.any { tombGroup(it) == wantGroup }) {
+                        pendingDestroys.keys.removeAll { tombGroup(it) == wantGroup }
+                        return true
+                    }
+                    // 无活面无墓碑:记待结算回 false(fail-closed
+                    // 防登记竞态),永不靠过期回 true;条件墓碑
+                    // (markDestroyedBase/teardown 确认)才结算。
+                    // 待结算永不因上限逐出(逐出即放行竞态新面)。
+                    pendingDestroys.getOrPut(wantKey) { System.currentTimeMillis() }
+                    return false
+                }
             }
         }
+        return destroyHolders(toDestroy)
+    }
+
+    private fun destroyHolders(holders: List<Holder>): Boolean {
         var ok = true
-        for (holder in mine) if (!destroyHolder(holder)) ok = false
+        for (holder in holders) if (!destroyHolder(holder)) ok = false
         return ok
     }
 
@@ -6050,10 +6221,16 @@ private object ServiceWorkerGuard {
                     }
                 })
             } catch (e: Exception) {
-                // 安装失败不留半状态:恢复原客户端后上抛,调用方
-                // fail-closed 不加载页面。
-                try { controller.setServiceWorkerClient(null) } catch (_: Exception) { }
-                installed = false
+                // 安装失败恢复原客户端后上抛,调用方 fail-closed
+                // 不加载页面;恢复亦失败时保留 installed 状态
+                // (守卫表空=全拦),下次 install 复用本客户端,
+                // 不假报已卸载丢句柄。
+                try {
+                    controller.setServiceWorkerClient(null)
+                    installed = false
+                } catch (_: Exception) {
+                    installed = true
+                }
                 throw e
             }
             installed = true
@@ -6113,6 +6290,9 @@ private class AccountLoginView(
     }
     private var loginDestroyed = false
     private var swUninstalled = false
+    // 建面半成品销毁失败保留句柄,teardown 重试;未确认销毁前
+    // 不记墓碑假结算。
+    private val orphanedWebViews = mutableListOf<WebView>()
     private var gateMessageShown = false
 
     // 销毁可重试:任一步失败保留 WebView/子窗/SW 句柄与登记,
@@ -6126,6 +6306,18 @@ private class AccountLoginView(
                 uninstallSw?.invoke()
                 swUninstalled = true
                 uninstallSw = null
+            } catch (_: Exception) { ok = false }
+        }
+        for (c in orphanedWebViews.toList()) {
+            try {
+                c.evaluateJavascript(
+                    "try{window.__dshCloseLive&&window.__dshCloseLive()}catch(e){}",
+                    null,
+                )
+            } catch (_: Exception) { }
+            try {
+                c.stopLoading(); container.removeView(c); c.destroy()
+                orphanedWebViews.remove(c)
             } catch (_: Exception) { ok = false }
         }
         for (c in children.toList()) {
@@ -6152,7 +6344,7 @@ private class AccountLoginView(
                 webView = null
             } catch (_: Exception) { ok = false }
         }
-        if (ok && webView == null && children.isEmpty()) {
+        if (ok && webView == null && children.isEmpty() && orphanedWebViews.isEmpty()) {
             loginDestroyed = true
             WebViewScopeRegistry.markDestroyed(scopeKey, gateOrigin)
             if (showMessage && !gateMessageShown) {
@@ -6330,9 +6522,11 @@ private class AccountLoginView(
                     handler.postDelayed(gateWatchdog, 250)
                 } catch (e: Exception) {
                     // 旧面未确认/待结算拒绝新面,或建面失败:teardown
-                    // 本面后条件墓碑结算,不与活旧面并发加载。
-                    teardownLogin(false)
-                    if (scopeKey == null) markLoginDestroyedBase()
+                    // 确认后才条件墓碑结算;teardown 失败(SW/孤儿
+                    // 面未确认)不记墓碑假结算,句柄保留 dispose/
+                    // destroyMatching 重试,不与活旧面并发加载。
+                    val tornDown = teardownLogin(false)
+                    if (scopeKey == null && tornDown) markLoginDestroyedBase()
                     container.addView(TextView(context).apply {
                         text = "隔离登录不可用:旧登录页销毁未确认或创建失败。已拒绝加载,不会使用共享 profile。"
                         setPadding(48, 48, 48, 48)
@@ -6357,8 +6551,13 @@ private class AccountLoginView(
             )
             WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
         } catch (e: Exception) {
-            // 建面半成品销毁后才抛,不留无登记活面冒充已销毁。
-            try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
+            // 建面半成品销毁后才抛;销毁失败保留孤儿句柄待
+            // teardown 重试,不留无登记活面冒充已销毁。
+            try {
+                wv.stopLoading(); wv.destroy()
+            } catch (_: Exception) {
+                orphanedWebViews.add(wv)
+            }
             throw e
         }
         wv.settings.apply {

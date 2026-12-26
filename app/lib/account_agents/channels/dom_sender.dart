@@ -102,7 +102,13 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
       ? TurnOutcome.notSubmitted
       : TurnOutcome.unknown;
   var kind = ChannelFlow.classifyNativeError('$code $message');
-  if (tokens.any((t) => t.contains('CAPTCHA'))) {
+  if (tokens.any((t) =>
+      t.contains('CAPTCHA') ||
+      t.contains('VERIFY') ||
+      t.contains('VERIFICATION') ||
+      t.contains('HUMAN') ||
+      t.contains('SLIDER') ||
+      t.contains('CHALLENGE'))) {
     kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.captcha); // iframe/隐藏验证码墙停号冷却
   } else if (tokens.any((t) => t.contains('NO_COMPOSER') || t.contains('COMPOSER_TIMEOUT') || t.contains('PROFILE_BIND'))) {
     // 站点改版/选择器失效:协议变更停号待人工,不反复撞。
@@ -111,6 +117,22 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
   if (tokens.any((t) => t.contains('LOGIN') || t.contains('NEEDS_AUTH') || t.contains('GUEST'))) {
     // 登录墙/游客墙/登录模态截断:auth 停号,不落 network 反复撞墙。
     kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.auth);
+  }
+  if (tokens.any((t) =>
+      t.contains('OCCLUD') ||
+      t.contains('CLIP') ||
+      t.contains('POINTER') ||
+      t.contains('NOT_SHOWN') ||
+      t.contains('HIDDEN') ||
+      t.contains('BASELINE') ||
+      t.contains('STALE') ||
+      t.contains('SAME_TEXT') ||
+      t.contains('WALL'))) {
+    // 遮挡采样(pointer-events:none 子/clip 裁剪)判未 shown、
+    // 基线 shown 窗相同文本、超时宽限墙面:协议停号带部分
+    // 文本,不落 network/unknown 当成功或反复重试。guest/
+    // captcha token 已在上方定更高类,合并只升不降。
+    kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.protocolChanged);
   }
   if (tokens.any((t) => t.contains('TRUNCATED'))) {
     // 截断标记诚实:宽限窗重载/上限截断不冒充完整回复,
@@ -168,7 +190,37 @@ abstract final class DomSender {
     }
     // 验证码/游客墙文本:整段短文本是墙面文案(小验证码/纯文本
     // 挑战/游客上限墙)按 captcha/auth 停号,不当回复成功;
-    // 长回复正文谈及验证码/登录不误杀。
+    // 长回复正文谈及验证码/登录不误杀。超时/墙宽限下墙面常
+    // 拼在基线 shown 窗文本头/尾:长文本只扫头尾窗的强祈使
+    // 墙面短语,正文中段谈及不误杀。
+    if (trimmed.length >= 300) {
+      final head = trimmed.substring(0, 300).toLowerCase();
+      final tail = trimmed.substring(trimmed.length - 300).toLowerCase();
+      bool wallIn(List<String> phrases) =>
+          phrases.any((p) => head.contains(p) || tail.contains(p));
+      if (wallIn(const [
+        'complete the captcha', 'captcha required',
+        'verify you are human', 'verify you are not a robot',
+        'human verification required', 'verification required',
+        'drag the slider', '请完成验证码', '完成人机验证', '拖动滑块完成验证',
+      ])) {
+        throw DomSendException('DOM 验证码墙(头尾窗)',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.captcha,
+            partialText: trimmed);
+      }
+      if (wallIn(const [
+        'continue as guest', 'guest mode', 'guest limit',
+        'log in to continue', 'sign in to continue',
+        'login required to continue', '游客模式', '访客模式',
+        '登录后继续', '游客上限', '访客上限', '请先登录后继续',
+      ])) {
+        throw DomSendException('DOM 登录/游客墙(头尾窗)',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.auth,
+            partialText: trimmed);
+      }
+    }
     if (trimmed.length < 300) {
       final low = trimmed.toLowerCase();
       if (low.contains('complete the captcha') ||
@@ -178,10 +230,17 @@ abstract final class DomSender {
           low.contains('needs verify') ||
           low.contains('verification required') ||
           low.contains('drag the slider') ||
+          low.contains('verify you are not a robot') ||
+          low.contains('are you human') ||
+          low.contains('human verification') ||
+          low.contains('complete verification') ||
+          low.contains('security verification') ||
           trimmed.contains('请完成验证码') ||
           trimmed.contains('人机验证') ||
           trimmed.contains('滑块验证') ||
-          trimmed.contains('拖动滑块')) {
+          trimmed.contains('拖动滑块') ||
+          trimmed.contains('请完成验证') ||
+          trimmed.contains('完成安全验证')) {
         throw DomSendException('DOM 验证码墙',
             outcome: TurnOutcome.submitted,
             kind: ChannelErrorKind.captcha,
@@ -222,12 +281,17 @@ abstract final class DomSender {
           low.contains('sign in to continue') ||
           low.contains('please log in') ||
           low.contains('please sign in') ||
+          low.contains('guest limit') ||
+          low.contains('login required') ||
+          low.contains('sign in required') ||
           trimmed.contains('游客模式') ||
           trimmed.contains('访客模式') ||
           trimmed.contains('登录后继续') ||
           trimmed.contains('请先登录') ||
           trimmed.contains('游客上限') ||
-          trimmed.contains('访客上限')) {
+          trimmed.contains('访客上限') ||
+          trimmed.contains('登录后使用') ||
+          trimmed.contains('游客次数')) {
         throw DomSendException('DOM 登录/游客墙',
             outcome: TurnOutcome.submitted,
             kind: ChannelErrorKind.auth,

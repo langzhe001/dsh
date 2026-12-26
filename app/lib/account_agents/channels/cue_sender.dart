@@ -106,13 +106,17 @@ class CueStreamAccumulator {
       // 逐出真成功帧必记截断协议错误,不静默截成功。终态/停号
       // 帧永不被逐;新帧被丢同样记其结构分类(验证码不丢停)。
       bool disposable(({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq}) e) {
+        // 一次性不变式:结构停号/终态帧永不算可逐帧——哪怕它
+        // 伪装成指向用户消息的 delta/非 assistant 增量/无 sid
+        // 终态,逐出即静默丢停号证据冒充成功。停号帧只能靠
+        // 重放/finish 定类,或在无处可逐时由新帧丢弃记分类。
+        if (_isStopEv(e.ev, e.outer) || _isTerminalEv(e.ev)) return false;
         final t = e.ev['type']?.toString() ?? '';
         if (t == 'chatDelta' &&
             (e.ev['targetEventId']?.toString() == expectedUserMsgId ||
                 (e.ev['sender']?.toString() ?? e.ev['role']?.toString() ?? 'assistant') != 'assistant')) {
           return true;
         }
-        if (_isTerminalEv(e.ev) && !e.sidVerified) return true;
         return false;
       }
       var idx = _preAck.indexWhere(disposable);
@@ -123,6 +127,11 @@ class CueStreamAccumulator {
         final dropped = _preAck.removeAt(idx);
         if (!disposable(dropped)) {
           _noteDroppedPreAck(dropped.ev, dropped.outer);
+        } else {
+          // 可逐帧被逐也留分类痕:结构字段照记(无结构即无痕),
+          // 不给任何逐出路径留静默吞停号的口子。
+          if (dropped.outer != null) _noteStructured(dropped.outer!);
+          _noteStructured(dropped.ev);
         }
       } else {
         _noteDroppedPreAck(ev, outer);
@@ -134,18 +143,60 @@ class CueStreamAccumulator {
 
   // 历史/重放标记:delta/chat/status/错误/结构帧任一层带标记
   // 不入本轮(notify 历史增量重放防冒充);标记值 true/'true'/1/
-  // 'yes' 同认,不靠布尔形态绕过。
-  static bool _historyMarked(Map<String, dynamic> ev) => const [
-        'noRender', 'no_render', 'userCanceled', 'fromSnapshot',
-        'from_snapshot', 'isHistory', 'is_history', 'history',
-        'historical', 'isHistorical', 'fromHistory', 'replayed',
-        'isReplay', 'is_replay', 'replay', 'historyReplay',
-        'fromCache', 'cached', 'isCached',
-      ].any((k) {
-        final v = ev[k];
-        return v == true || v == 1 ||
-            (v is String && const {'true', 'yes', '1'}.contains(v.trim().toLowerCase()));
-      });
+  // 'yes' 同认,不靠布尔形态绕过。强标记键(history/replay 等)
+  // 的非良性字符串/非空容器/非零数同认(history:{...}、
+  // replay:'<id>' 形不绕过);嵌套父层(parent/meta/source 等)
+  // 里的标记与 type/kind='history' 同认,父历史不因只查本层漏。
+  static bool _historyMarked(Map<String, dynamic> ev, [int depth = 0]) {
+    if (depth > 3) return false;
+    const strong = [
+      'fromSnapshot', 'from_snapshot', 'isSnapshot', 'is_snapshot',
+      'isHistory', 'is_history', 'history', 'historical',
+      'isHistorical', 'is_historical', 'fromHistory', 'from_history',
+      'replayed', 'isReplay', 'is_replay', 'replay', 'historyReplay',
+      'history_replay', 'isHistoryReplay', 'is_history_replay',
+      'historicalReplay', 'replayOf', 'replay_of',
+    ];
+    const weak = [
+      'noRender', 'no_render', 'userCanceled', 'fromCache',
+      'from_cache', 'cached', 'isCached', 'is_cached',
+    ];
+    bool truthy(Object? v) =>
+        v == true ||
+        (v is num && v != 0) ||
+        (v is String &&
+            const {'true', 'yes', '1', 'on', 'y'}.contains(v.trim().toLowerCase()));
+    for (final k in strong) {
+      final v = ev[k];
+      if (truthy(v)) return true;
+      if (v is Map && v.isNotEmpty) return true;
+      if (v is List && v.isNotEmpty) return true;
+      if (v is String &&
+          !const {'', 'false', 'no', '0', 'none', 'off', 'null'}
+              .contains(v.trim().toLowerCase())) {
+        return true;
+      }
+    }
+    if (weak.any((k) => truthy(ev[k]))) return true;
+    for (final k in const [
+      'parent', 'parentEvent', 'parent_event', 'meta', 'metadata',
+      'source', 'origin', 'context', 'envelope', 'wrapper',
+    ]) {
+      final v = ev[k];
+      if (v is Map) {
+        final m = v.cast<String, dynamic>();
+        for (final tk in const ['type', 'kind', 'source', 'origin']) {
+          final tv = m[tk]?.toString().trim().toLowerCase() ?? '';
+          if (const {'history', 'historical', 'replay', 'replayed', 'snapshot', 'cache', 'cached'}
+              .contains(tv)) {
+            return true;
+          }
+        }
+        if (_historyMarked(m, depth + 1)) return true;
+      }
+    }
+    return false;
+  }
   String? errorMsg;
   ChannelErrorKind? structuredKind;
   // 帧数/字节上限在 sid 核实前计数:他会话帧洪泛也计入,超限
@@ -317,6 +368,9 @@ class CueStreamAccumulator {
     // 深度帽在 sid 核实后:超深记协议错误,防畸形帧栈溢出。
     if (depth > 4) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
     if (evMap['type'] == 'eventsNotifyEventsAfter') {
+      // 信封层历史标记:外层 obj 或 notify 事件本身带历史/重放
+      // 标记时整批增量都是历史重放,不逐 item 放行冒充新回复。
+      if (_historyMarked(obj) || _historyMarked(evMap)) return;
       // notify 帧不 note 外层(全嵌套含他会话 item);只在逐 item
       // sid 过滤后由 _pushSingle/递归 note 本会话 inner。
       final arr = evMap['events'] ?? evMap['items'];
@@ -343,6 +397,9 @@ class CueStreamAccumulator {
             if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
             continue;
           }
+          // item 层(含嵌套父层)历史标记先滤:嵌套 notify 递归会
+          // 丢 item 外壳,标记必须在此拦截,不靠 inner 自带。
+          if (_historyMarked(item.cast<String, dynamic>())) continue;
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
           // item/inner 两层别名合并核查:任一层冲突或两层取值不一
           // 判协议,不取 inner 覆盖 item 冒充本会话。
