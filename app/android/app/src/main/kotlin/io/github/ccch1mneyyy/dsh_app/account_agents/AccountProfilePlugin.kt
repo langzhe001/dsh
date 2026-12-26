@@ -437,15 +437,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // cookie 只在此解密注入,永不回 Dart;只回 SSE 事件/会话消息。
     // 错误码带阶段:PRE_=提交前,POST_=已提交,XIAODOU_NEEDS_AUTH=登录失效。
 
-    private fun xiaodouSessionPresent(cookie: String): Boolean {
-        for (target in listOf("sessionid", "sid_tt", "sessionid_ss")) {
-            for (part in cookie.split(";")) {
-                val kv = part.trim().split("=", limit = 2)
-                if (kv.size == 2 && kv[0].trim() == target && kv[1].trim().trim('"').isNotEmpty()) return true
-            }
-        }
-        return false
-    }
+    private fun xiaodouSessionPresent(cookie: String): Boolean =
+        hasSessionCookie("xiaodou", cookie)
 
     private fun xiaodouPost(cookie: String, path: String, body: String, accept: String, readTimeoutMs: Int): Pair<Int, String> {
         val url = URL("https://api-normal.doubao.com$path")
@@ -609,6 +602,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val cookie = bound.second
         thread {
             var submitted = false
+            val events = mutableListOf<List<String>>()
             try {
                 val snap = xiaodouPullRecent(cookie, 10)
                 val convId = snap.optString("conversationId")
@@ -692,7 +686,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     // 4xx 服务端明确拒绝=未提交;5xx 结果未知按已提交。
                     throw IllegalStateException(if (status < 500) "PRE_XIAODOU_HTTP_$status" else "POST_XIAODOU_HTTP_$status")
                 }
-                val events = mutableListOf<List<String>>()
                 var totalBytes = 0
                 var curEvent = ""
                 val curData = mutableListOf<String>()
@@ -731,30 +724,27 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     submitted -> "POST_XIAODOU_FAILED"
                     else -> "PRE_XIAODOU_FAILED"
                 }
+                val partial = events.joinToString("\n") { it.joinToString("\t") }.take(20000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    result.error(code, msg, null)
+                    result.error(code, msg, partial)
                 }
             }
         }
     }
 
     private fun cueToken(cookie: String): String? {
-        for (target in listOf("cue_session_id", "session_id")) {
-            for (part in cookie.split(";")) {
-                val kv = part.trim().split("=", limit = 2)
-                if (kv.size == 2 && kv[0].trim().equals(target, ignoreCase = true)) {
-                    val v = kv[1].trim().trim('"')
-                    if (v.isNotEmpty()) {
-                        return try {
-                            java.net.URLDecoder.decode(v, "UTF-8")
-                        } catch (e: Exception) {
-                            v
-                        }
-                    }
-                }
+        // 与 hasSessionCookie 同解析:精确名 cue_session_id、重复取最后、
+        // 值长>=8 非占位;不回退 session_id/大小写变体。
+        var found: String? = null
+        for (part in cookie.split(";")) {
+            val kv = part.trim().split("=", limit = 2)
+            if (kv.size == 2 && kv[0].trim() == "cue_session_id") {
+                found = kv[1].trim().trim('"')
             }
         }
-        return null
+        val v = found ?: return null
+        if (v.length < 8 || v.lowercase() in setOf("0", "null", "undefined", "deleted", "false", "guest", "anonymous")) return null
+        return try { java.net.URLDecoder.decode(v, "UTF-8") } catch (e: Exception) { v }
     }
 
     private fun cueRpc(cookie: String, token: String?, serviceMethod: String, body: String): Pair<Int, String> {
@@ -926,7 +916,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      */
     // Cue RPC 停判:非2xx/auth/风险 payload 一律停,绝不第二 RPC 续撞。
     private fun cueRpcStop(status: Int, body: String, prefix: String): String? {
-        val low = body.lowercase()
+        // 2xx 只认结构化 error/code 字段,成功体正文含风控/验证码不误停。
+        val low = if (status in 200..299) {
+            try {
+                val o = org.json.JSONObject(body)
+                val err = o.opt("error")
+                when {
+                    err is org.json.JSONObject -> (err.optString("code") + " " + err.optString("type") + " " + err.optString("status")).lowercase()
+                    err is String && err.isNotEmpty() -> err.lowercase()
+                    o.has("code") && o.opt("code").toString() !in setOf("0", "") ->
+                        (o.opt("code").toString() + " " + o.optString("error_code")).lowercase()
+                    else -> return null
+                }
+            } catch (e: Exception) { return null }
+        } else body.lowercase()
         return when {
             status == 429 || low.contains("rate_limit") || low.contains("rate limited") || low.contains("请求过于频繁") -> "PRE_${prefix}_HTTP_429"
             low.contains("captcha") || low.contains("验证码") || low.contains("人机验证") -> "PRE_${prefix}_CAPTCHA"
@@ -963,6 +966,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
         thread {
             var submitted = false
+            val frames = mutableListOf<String>()
             var ws: CueWs? = null
             try {
                 val token = cueToken(cookie) ?: throw IllegalStateException("CUE_NEEDS_AUTH")
@@ -1050,7 +1054,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 submitted = true
                 ws.sendText("42$userMsg")
                 // 4) 收帧:settled 标记后 800ms 宽限;90s 无活动或 600s 上限收尾。
-                val frames = mutableListOf<String>()
                 var totalBytes = 0
                 val totalDeadline = System.currentTimeMillis() + 600000
                 var lastActivity = System.currentTimeMillis()
@@ -1099,8 +1102,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     submitted -> "POST_CUE_FAILED"
                     else -> "PRE_CUE_FAILED"
                 }
+                val partial = frames.joinToString("\n").take(20000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    result.error(code, msg, null)
+                    result.error(code, msg, partial)
                 }
             }
         }
@@ -1496,6 +1500,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         thread {
             var ws: MuseWs? = null
             var submitted = false
+            val lines = mutableListOf<String>()
             try {
                 // 1) auth/check
                 val (authStatus, authBody) = musePost(cookie, "/api/auth/check", "{}", 15000, userAgent)
@@ -1655,7 +1660,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                 }
 
-                val lines = mutableListOf<String>()
                 val lineBuf = StringBuilder()
                 var approvalJson: String? = null
                 var approvalRequested = false
@@ -1780,8 +1784,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     submitted -> "POST_MUSE_FAILED"
                     else -> "PRE_MUSE_FAILED"
                 }
+                val partial = lines.joinToString("\n").take(20000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    result.error(code, msg, null)
+                    result.error(code, msg, partial)
                 }
             }
         }
@@ -1816,7 +1821,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
         val (profileId, binding) = bound
         val cookie = try { decryptCookie(profileId) } catch (e: Exception) { null }
-        if (cookie.isNullOrEmpty()) {
+        if (cookie.isNullOrEmpty() || !hasSessionCookie(binding.channel, cookie)) {
             result.error("QUOTA_NEEDS_AUTH", null, null); return
         }
         thread {
@@ -1899,6 +1904,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("PRE_DOM_REQUEST_REJECTED", null, null); return
         }
         val profileId = bound.first
+        // DOM 发送前精确 cookie 复核:profile 内会话 cookie 须精确名。
+        try {
+            val profile = androidx.webkit.ProfileStore.getInstance().getProfile(profileId)
+            val cookie = profile?.cookieManager?.getCookie(loginUrl)
+            if (cookie.isNullOrEmpty() || !hasSessionCookie(bound.second.channel, cookie)) {
+                result.error("DOM_NEEDS_AUTH", null, null); return
+            }
+        } catch (e: Exception) {
+            result.error("DOM_NEEDS_AUTH", null, null); return
+        }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.post {
             var done = false

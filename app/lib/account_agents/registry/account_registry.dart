@@ -76,6 +76,7 @@ class RegistryMember {
                 (AccountStore.validCustomOrigin(account!.customSiteOrigin) &&
                     AccountChannelGate.allowsCustomOrigin(account!.customSiteOrigin))) &&
             AccountChannelGate.allows(channel!) &&
+            AntiBanPolicy.validQuotaSource(account!) &&
             AntiBanPolicy.usable(account!, nowMs));
 }
 

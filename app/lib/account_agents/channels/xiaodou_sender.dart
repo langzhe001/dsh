@@ -20,6 +20,8 @@
 // 诚实标注:未真机联调,实验性;附件(ImageX/VOD 上传)/媒体/额度未接。
 import 'dart:convert';
 
+import 'package:flutter/services.dart' show PlatformException;
+
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart' show MemberKind;
@@ -314,6 +316,7 @@ abstract final class XiaodouSender {
     Duration pollDelay = const Duration(milliseconds: 1500),
     int? nowMs,
   }) async {
+    ChannelFlow.requireVerifiedSend(account);
     final t = transport ?? AccountProfileStoreBridge.xiaodouSend;
     final startedMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final XiaodouNativeResult result;
@@ -328,13 +331,22 @@ abstract final class XiaodouSender {
         throw XiaodouSendException('小豆登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
       }
       final kind = ChannelFlow.classifyNativeError(s);
+      var partial = '';
+      if (e is PlatformException && e.details is String) {
+        final acc = XiaodouSseAccumulator();
+        for (final line in (e.details as String).split('\n')) {
+          final tab = line.indexOf('\t');
+          if (tab > 0) acc.pushEvent(line.substring(0, tab), line.substring(tab + 1));
+        }
+        partial = acc.combinedText;
+      }
       if (s.contains('PRE_')) {
-        throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind);
+        throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
       }
       if (s.contains('POST_')) {
-        throw XiaodouSendException('小豆已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind);
+        throw XiaodouSendException('小豆已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind, partialText: partial);
       }
-      throw XiaodouSendException('小豆发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind);
+      throw XiaodouSendException('小豆发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind, partialText: partial);
     }
     final acc = XiaodouSseAccumulator();
     for (final (ev, data) in result.events) {
@@ -342,7 +354,8 @@ abstract final class XiaodouSender {
     }
     if (acc.errorCode == 710012001 || acc.errorCode == 710012002) {
       throw XiaodouSendException('小豆登录态已失效 (${acc.errorCode})',
-          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+          outcome: acc.combinedText.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
+          kind: ChannelErrorKind.auth, partialText: acc.combinedText);
     }
     // 部分文本+429/风控错误码:先抛停号类,不当成功掩盖冷却。
     if (acc.errorCode == 429 || acc.errorMsg != null) {
@@ -358,6 +371,7 @@ abstract final class XiaodouSender {
     // 空/未完:recent_conv 轮询回退(原版 6 次×1.5s),不重发。
     if (text.isEmpty || !acc.finished) {
       final poll = pollTransport ?? AccountProfileStoreBridge.xiaodouRecent;
+      var prevFound = '';
       for (var i = 0; i < 6 && (text.isEmpty || !acc.finished); i++) {
         if (pollDelay > Duration.zero) await Future<void>.delayed(pollDelay);
         try {
@@ -368,7 +382,15 @@ abstract final class XiaodouSender {
             conversationId: acc.conversationId ?? result.conversationId,
             startedSec: startedMs ~/ 1000,
           );
-          if (found != null && found.length > text.length) { text = found; pollCompleted = true; }
+          if (found != null && found.isNotEmpty && found == prevFound && found.length >= text.length) {
+            text = found; pollCompleted = true;
+          } else if (found != null && found.length > text.length) {
+            text = found;
+            // 更长文本不等于终态;同文本连续两轮稳定才算收尾,
+            // 生成中途半截持续增长不冒充完整。
+            pollCompleted = acc.finished || found == prevFound;
+            prevFound = found;
+          }
         } catch (e) {
           // 轮询 429/auth/风控不得吞:重抛停号带部分文本。
           final kind = ChannelFlow.classifyNativeError('$e');

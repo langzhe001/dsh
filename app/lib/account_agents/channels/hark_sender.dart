@@ -57,8 +57,8 @@ class _Msg {
   String role;
   String content;
   bool streaming;
-  String lastDelta = '';
-  final seenPatches = <String>{};
+  String pendingDeltas = '';
+  bool placeholder = false;
 }
 
 abstract final class HarkSender {
@@ -72,6 +72,7 @@ abstract final class HarkSender {
     Duration pollDeadline = const Duration(seconds: 120),
     Duration pollInterval = const Duration(milliseconds: 450),
   }) async {
+    ChannelFlow.requireVerifiedSend(account);
     final t = transport ?? AccountProfileStoreBridge.harkRequest;
     final tz = (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone!;
     // 1) 主会话
@@ -85,6 +86,10 @@ abstract final class HarkSender {
       );
     }
     final mainJson = _json(mainBody);
+    final mainErr = ChannelFlow.structuredErrorKind(mainJson);
+    if (mainErr != null) {
+      throw HarkSendException('Hark 主会话错误体', outcome: TurnOutcome.notSubmitted, kind: mainErr);
+    }
     final cid = (mainJson['conversationId'] ?? mainJson['id'])?.toString().trim() ?? '';
     if (cid.isEmpty) {
       throw HarkSendException('Hark 主会话缺少 conversationId',
@@ -143,6 +148,10 @@ abstract final class HarkSender {
         outcome: definite ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
         kind: ChannelFlow.classify(sendStatus, sendBody),
       );
+    }
+    final sendErr = ChannelFlow.structuredErrorKind(_json(sendBody));
+    if (sendErr != null) {
+      throw HarkSendException('Hark 发送错误体', outcome: TurnOutcome.notSubmitted, kind: sendErr);
     }
     // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮。
     final deadline = DateTime.now().add(pollDeadline);
@@ -242,6 +251,11 @@ abstract final class HarkSender {
     // 不算基线成功(假基线会把旧回复认成本轮)。空 frames 合法。
     final decoded = _jsonOrNull(body);
     if (decoded == null) return false;
+    final pollErr = ChannelFlow.structuredErrorKind(decoded);
+    if (pollErr != null && pollErr != ChannelErrorKind.protocolChanged) {
+      throw HarkSendException('Hark 轮询错误体',
+          outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: pollErr);
+    }
     final frames = decoded['frames'];
     if (frames is! List) return false;
     // 先全量校验再应用:畸形帧不得半应用污染基线后重试重复拼接。
@@ -271,8 +285,8 @@ abstract final class HarkSender {
     }
     if (requireSnapshot && !parsed.any((v) => v['type'] == 'snapshot')) return false;
     for (final v in parsed) {
-      // 基线去重按帧指纹:重放帧整帧跳过;合法重复 delta 文本
-      // 在不同帧中照常拼接,不按内容误杀。
+      // 整帧重放去重(snapshot/patches);帧内合法重复 delta 照常拼接,
+      // 不得按单 patch 内容指纹误杀。
       if (seenFrames != null && !seenFrames.add(jsonEncode(v))) continue;
       _applyFrame(v, messages);
     }
@@ -284,18 +298,25 @@ abstract final class HarkSender {
     if (mid.isEmpty) return;
     final incoming = (m['content'] ?? m['text'] ?? m['message'] ?? '').toString();
     final prev = messages[mid];
-    // 单调合并:陈旧 snapshot/entry_add 不回滚已累加内容。
-    final content = (prev != null && prev.content.startsWith(incoming) && prev.content.length > incoming.length)
-        ? prev.content
-        : incoming;
-    final stale = prev != null && prev.content.startsWith(incoming) && prev.content.length > incoming.length;
+    // 乱序合并:占位 delta 先到,entry base 后到合并 base+pending
+    // (incoming 已含 pending 时不重复);陈旧全文不回滚更长内容。
+    var content = incoming;
+    if (prev != null && prev.pendingDeltas.isNotEmpty) {
+      content = incoming.contains(prev.pendingDeltas)
+          ? incoming
+          : incoming + prev.pendingDeltas;
+    } else if (prev != null && prev.content.length > incoming.length &&
+        (prev.content.startsWith(incoming) || incoming.isEmpty)) {
+      content = prev.content;
+    } else if (prev != null && prev.content.isNotEmpty &&
+        incoming.isNotEmpty && !incoming.startsWith(prev.content) &&
+        prev.content.length >= incoming.length && prev.streaming) {
+      content = prev.content; // 流式中陈旧非前缀全文不回滚
+    }
+    final stale = content == prev?.content && incoming != content;
     final roleIn = m['role']?.toString() ?? '';
     final msg = _Msg(roleIn.isNotEmpty ? roleIn : (prev?.role ?? ''), content,
-        stale ? prev.streaming : (m['isStreaming'] == true));
-    if (prev != null) {
-      msg.lastDelta = prev.lastDelta;
-      msg.seenPatches.addAll(prev.seenPatches);
-    }
+        stale ? prev!.streaming : (m['isStreaming'] == true));
     messages[mid] = msg;
   }
 
@@ -327,24 +348,35 @@ abstract final class HarkSender {
               final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
               var existing = id == null ? null : messages[id];
               if (existing == null && id != null) {
-                existing = _Msg('', '', true); // patch 先于 entry_add:占位累加,后到 entry 合并
+                existing = _Msg('', '', true)..placeholder = true;
                 messages[id] = existing;
               }
               if (existing != null) {
-                // patch 指纹去重:同 patch 换帧重放不得 delta 双计。
-                if (!existing.seenPatches.add(jsonEncode(patch))) continue;
                 final c = fields['content'] ?? fields['text'] ?? fields['message'];
                 if (c is String) {
-                  // 单调:陈旧全文不回滚已累加内容。
-                  if (!(existing.content.startsWith(c) && existing.content.length > c.length)) {
+                  if (existing.placeholder) {
+                    existing.content = c.contains(existing.pendingDeltas)
+                        ? c
+                        : c + existing.pendingDeltas;
+                    existing.pendingDeltas = '';
+                    existing.placeholder = false;
+                  } else if (c.length >= existing.content.length ||
+                      c.startsWith(existing.content)) {
                     existing.content = c;
-                  }
-                  // 有全文时同 patch delta 不再追加,防双计。
+                  } // 陈旧短全文不回滚
                 } else if (fields['delta'] is String) {
                   final d = fields['delta'] as String;
-                  if (d.isNotEmpty) {
-                    existing.content += d;
-                    existing.lastDelta = d;
+                  // 终态 delta 重放去重;流式合法重复 delta 照常拼接。
+                  final terminalReplay = fields['isStreaming'] == false &&
+                      !existing.streaming && existing.content.isNotEmpty &&
+                      existing.content.endsWith(d);
+                  if (d.isNotEmpty && !terminalReplay) {
+                    if (existing.placeholder) {
+                      existing.pendingDeltas += d;
+                      existing.content += d;
+                    } else {
+                      existing.content += d;
+                    }
                   }
                 }
                 if (fields['isStreaming'] is bool) existing.streaming = fields['isStreaming'] as bool;
@@ -356,9 +388,12 @@ abstract final class HarkSender {
 
   static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId) {
     final d = messages[responseId];
-    if (d != null && d.content.trim().isNotEmpty) return d.content.trim();
+    if (d != null && d.role != 'user' && d.content.trim().isNotEmpty) return d.content.trim();
     for (final e in messages.entries) {
-      if (!beforeIds.contains(e.key) && e.value.content.trim().isNotEmpty) return e.value.content.trim();
+      if (e.value.role == 'assistant' && e.value.content.trim().isNotEmpty &&
+          !beforeIds.contains(e.key)) {
+        return e.value.content.trim();
+      }
     }
     return '';
   }
@@ -371,7 +406,8 @@ abstract final class HarkSender {
   ) {
     // 优先本轮 responseMessageId,其次新 assistant 消息。
     final direct = messages[responseId];
-    if (direct != null && direct.role == 'assistant') {
+    if (direct != null && direct.role != 'user') {
+      // direct 存在即独占(role 未知占位也等 entry,不认别端回复)。
       // 本轮 responseId 已出现只等它,不 fallback 认别的新消息。
       return (!direct.streaming && direct.content.trim().isNotEmpty) ? direct.content.trim() : '';
     }

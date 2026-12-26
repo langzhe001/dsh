@@ -62,6 +62,7 @@ void openGate() => AccountChannelGate.rememberForTest(
 );
 
 void main() {
+  SharedPreferences.setMockInitialValues({});
   TestWidgetsFlutterBinding.ensureInitialized();
   const now = 1000000;
 

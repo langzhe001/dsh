@@ -21,6 +21,7 @@ class _FakeSecureStorage extends AppSecureStorage {
 }
 
 void main() {
+  SharedPreferences.setMockInitialValues({});
   TestWidgetsFlutterBinding.ensureInitialized();
   test('approval binding anti-replay, never auto approve', () async {
     final q = ApprovalQueue();

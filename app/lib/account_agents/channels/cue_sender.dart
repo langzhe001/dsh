@@ -18,6 +18,8 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/services.dart' show PlatformException;
+
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart' show MemberKind;
@@ -200,6 +202,7 @@ abstract final class CueSender {
     CueTransport? transport,
     int? nowMs,
   }) async {
+    ChannelFlow.requireVerifiedSend(account);
     final t = transport ?? AccountProfileStoreBridge.cueSend;
     final msgId = cueId22();
     final sentAtMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
@@ -215,13 +218,21 @@ abstract final class CueSender {
         throw CueSendException('Cue 登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
       }
       final kind = ChannelFlow.classifyNativeError(s);
+      var partial = '';
+      if (e is PlatformException && e.details is String) {
+        final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
+        for (final frame in (e.details as String).split('\n')) {
+          if (frame.isNotEmpty) acc.pushTextFrame(frame, '');
+        }
+        partial = acc.combinedText;
+      }
       if (s.contains('PRE_')) {
-        throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind);
+        throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
       }
       if (s.contains('POST_')) {
-        throw CueSendException('Cue 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind);
+        throw CueSendException('Cue 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind, partialText: partial);
       }
-      throw CueSendException('Cue 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind);
+      throw CueSendException('Cue 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind, partialText: partial);
     }
     final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
     for (final frame in result.frames) {

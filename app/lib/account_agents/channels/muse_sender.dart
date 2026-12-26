@@ -23,6 +23,8 @@
 // 诚实标注:未真机联调,实验性;附件上传/媒体/额度/旁聊未接。
 import 'dart:convert';
 
+import 'package:flutter/services.dart' show PlatformException;
+
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart' show MemberKind;
@@ -137,33 +139,26 @@ class MuseStreamAccumulator {
     if (sid.isNotEmpty) sessionId = sid;
 
     final hint = _str(payload['approval_id']).isNotEmpty ? _str(payload['approval_id']) : _str(ev['approval_id']);
-    if (isMuseApprovalEvent(low) || hint.isNotEmpty) {
+    if (isMuseApprovalEvent(low)) {
       approvalSignal = true;
       if (hint.isNotEmpty) approvalId = hint;
     }
     // payload 错误码字段(code/error_code/type)同样参与分类:
     // 事件名无 error 时 rate_limited/account_disabled 不得漏判。
     final nested = payload['error'] is Map ? (payload['error'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
+    // 只认结构化 code/status/error 对象;正文 message 文本不分类,
+    // 正常回复谈验证码/封禁不得误停吞回复。
     final errCode = [
       _str(payload['code']), _str(payload['error_code']), _str(payload['errorCode']),
-      _str(ev['code']), _str(ev['error_code']), _str(nested['code']), _str(nested['message']),
-      _str(payload['message']), '${payload['status'] ?? ''}', '${nested['status'] ?? ''}',
+      _str(ev['code']), _str(ev['error_code']), _str(nested['code']),
+      '${payload['status'] ?? ''}', '${nested['status'] ?? ''}',
     ].where((e) => e.isNotEmpty).join(' ');
-    final errHint = '$low ${errCode.toLowerCase()}';
-    if (errHint.contains('error') ||
-        errHint.contains('rate_limit') ||
-        errHint.contains('rate limited') ||
-        errHint.contains('429') ||
-        errHint.contains('captcha') ||
-        errHint.contains('banned') ||
-        errHint.contains('account_disabled') ||
-        errHint.contains('risk') ||
-        errCode.contains('风控') || errCode.contains('验证码') || errCode.contains('封禁') ||
-        _str(payload['message']).contains('风控') || _str(payload['message']).contains('验证码') ||
-        _str(payload['message']).contains('封禁') || _str(payload['message']).contains('请求过于频繁') ||
-        _str(payload['message']).contains('登录失效')) {
-      final msg = _str(payload['message']).isNotEmpty ? _str(payload['message']) : name;
-      errorMsg ??= errCode.isEmpty ? msg : '$errCode $msg';
+    final isErrorEvent = low.contains('error') || nested.isNotEmpty;
+    if (isErrorEvent || errCode.isNotEmpty) {
+      final kind = ChannelFlow.classifyNativeError('$low $errCode');
+      if (isErrorEvent || kind != ChannelErrorKind.network) {
+        errorMsg ??= errCode.isEmpty ? name : errCode;
+      }
     }
     switch (name) {
       case 'message.user':
@@ -210,7 +205,8 @@ String? firstMuseApprovalId(String? approvalJson) {
     String? walk(Object? node, int depth) {
       if (depth > 6) return null;
       if (node is Map) {
-        final id = node['approval_id'] ?? node['approvalId'] ?? node['id'];
+        // 只认 approval 上下文 id,session/user 对象 id 不算待审批。
+        final id = node['approval_id'] ?? node['approvalId'];
         final status = '${node['status'] ?? ''}'.toLowerCase();
         const terminal = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
         if (id is String && id.trim().isNotEmpty && !terminal.contains(status)) return id.trim();
@@ -241,6 +237,7 @@ abstract final class MuseSender {
     required String nodeId,
     MuseTransport? transport,
   }) async {
+    ChannelFlow.requireVerifiedSend(account);
     final t = transport ?? AccountProfileStoreBridge.museSend;
     final MuseNativeResult result;
     try {
@@ -259,13 +256,21 @@ abstract final class MuseSender {
       }
       // 429/风控/封禁一律分类停号冷却,不得落 network 绕过落盘。
       final kind = ChannelFlow.classifyNativeError(s);
+      var partial = '';
+      if (e is PlatformException && e.details is String) {
+        final acc = MuseStreamAccumulator();
+        for (final line in (e.details as String).split('\n')) {
+          if (line.isNotEmpty) acc.pushLine(line);
+        }
+        partial = acc.text;
+      }
       if (s.contains('PRE_')) {
-        throw MuseSendException('Muse 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind);
+        throw MuseSendException('Muse 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
       }
       if (s.contains('POST_')) {
-        throw MuseSendException('Muse 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind);
+        throw MuseSendException('Muse 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind, partialText: partial);
       }
-      throw MuseSendException('Muse 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind);
+      throw MuseSendException('Muse 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind, partialText: partial);
     }
     final acc = MuseStreamAccumulator();
     for (final line in result.lines) {
@@ -277,7 +282,7 @@ abstract final class MuseSender {
           kind: ChannelFlow.classifyNativeError(acc.errorMsg!), partialText: acc.text,
           needsApproval: acc.approvalSignal || approvalId != null, approvalId: approvalId);
     }
-    if (acc.approvalSignal || approvalId != null) {
+    if ((acc.approvalSignal || approvalId != null) && !acc.finished) {
       // 审批 sentinel:已提交待人工审批,永不自动批准、不重发。
       throw MuseSendException(
         'Muse 待人工审批(sentinel),未自动批准',

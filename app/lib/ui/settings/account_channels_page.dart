@@ -2,7 +2,10 @@
 // 隔离 profile 登录面+额度板+密码加密导出/导入入口。
 // 凭据只进 vault/原生加密存储,本页不显示任何秘密真值。
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
+
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -56,6 +59,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
   List<AccountRecord> _accounts = const [];
   bool? _supported;
   bool _exportConsent = false;
+  Map<String, String> _lastRounds = const {};
   String? _error;
 
   @override
@@ -73,10 +77,26 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       registerMuseExecutors(_store, accounts);
       registerDomExecutors(_store, accounts);
       final supported = await AccountProfileStoreBridge.isSupported();
+      final consent = await EncryptedExport.exportConsent();
+      final prefs = await SharedPreferences.getInstance();
+      final rawRounds = prefs.getString('account_agents.last_rounds.v1');
+      final rounds = <String, String>{};
+      if (rawRounds != null) {
+        try {
+          final v = jsonDecode(rawRounds);
+          if (v is Map) {
+            for (final e in v.entries) {
+              if (e.value is String) rounds['${e.key}'] = e.value as String;
+            }
+          }
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() {
           _accounts = accounts;
           _supported = supported;
+          _exportConsent = consent;
+          _lastRounds = rounds;
           _error = null;
         });
       }
@@ -249,11 +269,17 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       }
       final results = await Orchestrator.dispatchTargets(mine, prompt.trim());
       final r = results.first;
-      _snack(
-        r.error != null
-            ? '发送失败:${r.error}${r.partialText.isEmpty ? '' : '\n已收到部分回复:${r.partialText}'}'
-            : '回复:${r.text}',
-      );
+      // 最近一轮落盘常驻呈现:partial/审批离页重启不丢,可复制。
+      final summary = r.needsApproval
+          ? '待人工审批${r.approvalId == null ? '' : '(id:${r.approvalId})'}:去登录页网页端审批,批后勿重发原消息。${r.partialText.isEmpty ? '' : '\n已收到部分回复:${r.partialText}'}'
+          : r.error != null
+          ? '发送失败:${r.error}${r.partialText.isEmpty ? '' : '\n已收到部分回复:${r.partialText}'}'
+          : '回复:${r.text}';
+      final prefs = await SharedPreferences.getInstance();
+      final next = {..._lastRounds, account.id: summary};
+      await prefs.setString('account_agents.last_rounds.v1', jsonEncode(next));
+      if (mounted) setState(() => _lastRounds = next);
+      _snack(summary);
     });
   }
 
@@ -405,7 +431,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
             SettingsSwitchTile(
               icon: AppIcons.privacy,
               title: '账号渠道总开关',
-              subtitle: _supported == false ? '本机 WebView 不支持多 profile,隔离登录不可用' : '默认关闭',
+              subtitle: _supported == false
+                  ? '本机 WebView 不支持多 profile,隔离登录不可用'
+                  : switches.master
+                  ? '已开启'
+                  : '默认关闭',
               value: switches.master,
               onChanged: switches.loaded ? (v) => unawaited(_guard(() => gate.setMaster(v))) : null,
             ),
@@ -433,7 +463,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                 SettingsSwitchTile(
                   icon: AppIcons.browser,
                   title: origin,
-                  subtitle: '逐 origin opt-in,默认关闭',
+                  subtitle: switches.customOrigins.contains(origin) ? '逐 origin opt-in,已开启' : '逐 origin opt-in,默认关闭',
                   value: switches.customOrigins.contains(origin),
                   onChanged: switches.loaded && switches.master && switches.channels.contains(AccountChannel.custom)
                       ? (v) => unawaited(_guard(() => gate.setCustomOrigin(origin, v)))
@@ -453,11 +483,13 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   '${_accounts[i].needsAuth
                       ? '需重新登录'
                       : _accounts[i].authenticated
-                      ? (_accounts[i].authSource == AuthSource.verified
-                            ? '已登录(cookie 核实,未服务器核实)'
-                            : '已登录(用户自证,未验证)')
+                      ? switch (_accounts[i].authSource) {
+                          AuthSource.verified => '已登录(cookie 核实,未服务器核实)',
+                          AuthSource.userAttested => '已登录(用户自证,未验证)',
+                          AuthSource.none => '已登录(来源未知,未验证)',
+                        }
                       : '未登录'} · '
-                  '额度已用 ${quota[i] == null ? '未知/门关' : '${quota[i]!.usedPercent}%(缓存)'}'
+                  '额度已用 ${quota[i] == null ? '未知/不可用' : '${quota[i]!.usedPercent}%(缓存)'}'
                   '${_accounts[i].hasProxy ? ' · 代理已配(未接线,拒绝发送防直连)' : ' · 直连出口'}',
                 ),
                 trailing: Row(
@@ -485,6 +517,19 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
             ),
           ],
         ),
+        if (_lastRounds.isNotEmpty)
+          SettingsSection(
+            title: '最近一轮(落盘,重启可恢复)',
+            footer: const Text('部分回复/待审批常驻呈现;待审批去登录页网页端批,批后勿重发原消息防重复提交。'),
+            children: [
+              for (final a in _accounts)
+                if (_lastRounds[a.id] != null)
+                  ListTile(
+                    title: Text(a.label),
+                    subtitle: SelectableText(_lastRounds[a.id]!),
+                  ),
+            ],
+          ),
         SettingsSection(
           title: '额度板',
           footer: const Text('Cue/小豆抓取刷新(未联调,60 秒限频,排除/失败清额度停发);Muse/Hark/Instinct/Grok/Custom 人工确认录入(来源=人工);Dot/Gemini 无额度。过期/source 不符板面不供数。门关不供数。Muse>=85% 拒发,其余 85% 警告、100% 停号,额度未知/过期一律拒发不估算。cookie 核实不等于服务器核实。'),
@@ -495,7 +540,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(quota[i] == null ? '未知/过期' : '${quota[i]!.usedPercent}%(${quota[i]!.quotaSource == 'fetched' ? '抓取' : '人工'})'),
+                    Text(quota[i] == null ? '未知/不可用' : '${quota[i]!.usedPercent}%(${quota[i]!.quotaSource == 'fetched' ? '抓取' : '人工'})'),
                     if (!QuotaFetch.supports(_accounts[i].channel) && _accounts[i].channel != AccountChannel.gemini && _accounts[i].channel != AccountChannel.dot)
                       TextButton(
                         onPressed: !switches.master || !switches.channels.contains(_accounts[i].channel) || !_accounts[i].authenticated || _accounts[i].needsAuth || _accounts[i].cooldownUntilMs > DateTime.now().millisecondsSinceEpoch || _accounts[i].busyUntilMs > DateTime.now().millisecondsSinceEpoch || AntiBanPolicy.isQuarantined(_accounts[i].channel) ? null : () => unawaited(_manualQuota(_accounts[i])),
@@ -536,7 +581,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
             SettingsSwitchTile(
               icon: AppIcons.share,
               title: '允许加密导出/导入',
-              subtitle: '默认关闭',
+              subtitle: _exportConsent ? '已开启' : '默认关闭',
               value: _exportConsent,
               onChanged: (v) => unawaited(
                 _guard(() async {

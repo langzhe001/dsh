@@ -86,6 +86,20 @@ abstract final class AntiBanPolicy {
     }
   });
 
+  /// 停号落盘成功后清本渠道全部隔离令牌(恢复令牌对账:
+  /// 停号已落盘的隔离使命完成,不得永久砖渠道)。
+  static Future<void> clearQuarantineChannel(AccountChannel c) => _serializedQuarantine(() async {
+    await _loadQuarantineLocked();
+    final removed = _quarantinedChannels.remove(c);
+    if (removed == null) return;
+    try {
+      await _persistQuarantine();
+    } catch (_) {
+      _quarantinedChannels[c] = removed;
+      rethrow;
+    }
+  });
+
   /// 启动/列表时恢复持久隔离(合并内存,不覆盖在飞令牌)。
   /// 损坏/畸形记录 fail-closed:全渠道隔离并把恢复态持久化,
   /// 重启后仍隔离,不因记录损坏静默放行。
@@ -93,11 +107,19 @@ abstract final class AntiBanPolicy {
 
   static Future<void> _loadQuarantineLocked() async {
     if (_quarantineLoaded) return;
-    _quarantineLoaded = true;
-    final prefs = await SharedPreferences.getInstance();
+    final SharedPreferences prefs;
+    try {
+      prefs = await SharedPreferences.getInstance();
+    } catch (_) {
+      // 读失败 fail-closed 全渠道隔离且不置 loaded,下次可重试恢复。
+      for (final c in AccountChannel.values) {
+        (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record');
+      }
+      rethrow;
+    }
     final raw = prefs.getString(_quarantineKey);
-    if (raw == null) return;
-    if (raw.isEmpty) { for (final c in AccountChannel.values) { (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record'); } await _persistQuarantine(); return; }
+    if (raw == null) { _quarantineLoaded = true; return; }
+    if (raw.isEmpty) { for (final c in AccountChannel.values) { (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record'); } await _persistQuarantine(); _quarantineLoaded = true; return; }
     var corrupt = false;
     try {
       final decoded = jsonDecode(raw);
@@ -111,7 +133,7 @@ abstract final class AntiBanPolicy {
             continue;
           }
           final tokens = (e.value as List).whereType<String>().where((t) => t.isNotEmpty).toList();
-          if (tokens.length != (e.value as List).length) corrupt = true;
+          if (tokens.length != (e.value as List).length || tokens.isEmpty) corrupt = true;
           (_quarantinedChannels[channel] ??= {}).addAll(tokens);
         }
       }
@@ -125,9 +147,13 @@ abstract final class AntiBanPolicy {
       // 恢复态落盘:损坏原文被合法隔离记录替换,跨重启仍隔离。
       await _persistQuarantine();
     }
+    _quarantineLoaded = true;
   }
 
-  static void _pruneReservations(int nowMs) => _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
+  static void _pruneReservations(int nowMs) {
+    _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
+    _claimedTokens.removeWhere((_, exp) => exp <= nowMs);
+  }
 
   static bool isReserved(String accountId, int nowMs) {
     _pruneReservations(nowMs);
@@ -137,7 +163,7 @@ abstract final class AntiBanPolicy {
   /// 并发预留:同步原子占号,同账号第二路 pick 必落空/另选。
   static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 660000}) {
     _pruneReservations(nowMs);
-    if (_reservations.containsKey(a.id) || !usable(a, nowMs)) return null;
+    if (_reservations.containsKey(a.id) || _quotaBusy.contains(a.id) || !usable(a, nowMs)) return null;
     final r0 = Random.secure();
     final token = List.generate(16, (_) => r0.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
     final r = AccountReservation(a.id, token, nowMs + ttlMs);
@@ -150,13 +176,14 @@ abstract final class AntiBanPolicy {
     return _reservations[accountId]?.token == token;
   }
 
-  static final _claimedTokens = <String>{};
-  static bool isClaimed(String token) => _claimedTokens.contains(token);
+  static final _claimedTokens = <String, int>{};
+  static bool isClaimed(String token) => _claimedTokens.containsKey(token);
   static final _quotaBusy = <String>{};
-  static bool beginQuotaFetch(String id) => _quotaBusy.add(id);
+  static bool beginQuotaFetch(String id) =>
+      !_reservations.containsKey(id) && _quotaBusy.add(id);
   static void endQuotaFetch(String id) => _quotaBusy.remove(id);
   static bool isQuotaBusy(String id) => _quotaBusy.contains(id);
-  static bool consumeClaimed(String token) => _claimedTokens.remove(token);
+  static bool consumeClaimed(String token) => _claimedTokens.remove(token) != null;
   static bool validQuotaSource(AccountRecord a) {
     if (a.quotaUsedPercent == null) return a.quotaSource == null;
     return switch (a.channel) {
@@ -183,7 +210,9 @@ abstract final class AntiBanPolicy {
     // 额度未知 fail-closed:中央层一律不可用,不按 50% 估放行;
     // 过期额度(>24h)按未知。须抓取/人工确认后才可发送。
     // 额度判定先于 busy:忙碌不得掩盖未知/耗尽(收养豁免只豁免忙)。
-    if (a.quotaUsedPercent == null || a.quotaStale(nowMs)) return AccountHealth.quotaUnknown;
+    if (a.quotaUsedPercent == null || a.quotaStale(nowMs) || !validQuotaSource(a)) {
+      return AccountHealth.quotaUnknown;
+    }
     final quota = a.quotaUsedPercent!.clamp(0, 100);
     if (quota >= quotaStopPercent) return AccountHealth.exhausted;
     if (a.busyUntilMs > nowMs) return AccountHealth.busy;
@@ -269,7 +298,8 @@ abstract final class AntiBanPolicy {
     bool eligible(AccountRecord a) =>
         (eligibleIds == null || eligibleIds.contains(a.id)) &&
         !excludedIds.contains(a.id) &&
-        !_reservations.containsKey(a.id);
+        !_reservations.containsKey(a.id) &&
+        !_quotaBusy.contains(a.id);
     if (stickyId != null) {
       for (final a in pool) {
         if (a.id != stickyId) continue;
@@ -318,6 +348,7 @@ abstract final class AntiBanPolicy {
     String? stickyId,
     Set<String>? eligibleIds,
     Set<String> excludedIds = const {},
+    bool claim = true,
   }) {
     final picked = pick(
       accounts,
@@ -329,7 +360,7 @@ abstract final class AntiBanPolicy {
     );
     if (picked == null) return null;
     final reservation = reserve(picked, nowMs);
-    if (reservation != null) _claimedTokens.add(reservation.token);
+    if (reservation != null && claim) _claimedTokens[reservation.token] = reservation.expiresMs;
     return reservation == null ? null : (picked, reservation);
   }
 
@@ -345,7 +376,7 @@ abstract final class AntiBanPolicy {
     if (reservation.accountId != accountId || !ownsReservation(accountId, reservation.token, nowMs)) {
       return null;
     }
-    if (_claimedTokens.contains(reservation.token)) return null; // 二次收养拒绝,防双发
+    if (_claimedTokens.containsKey(reservation.token)) return null; // 二次收养拒绝,防双发
     // 预留后复查停轮:同渠道任一冷却/NeedsAuth/隔离即拒绝,
     // 本号健康非 ok/warnQuota(busy 为本轮占号豁免)拒绝。
     // 收养回退全查:门/custom origin/停轮/冲突/verified 精确 cookie/
@@ -365,7 +396,7 @@ abstract final class AntiBanPolicy {
     final h = health(a, nowMs);
     if (h != AccountHealth.ok && h != AccountHealth.warnQuota) return null; // busy 不豁免,与 sender 一致
     if (!intervalOk(a, nowMs)) return null;
-    _claimedTokens.add(reservation.token); // 全查通过最后才占 claimed,失败不烧 token
+    _claimedTokens[reservation.token] = reservation.expiresMs; // 全查通过最后才占 claimed
     return (a, reservation);
   }
 

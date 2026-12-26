@@ -197,7 +197,7 @@ final class ApprovalQueue {
   List<Map<String, Object?>> get audit => List.unmodifiable([for (final e in _audit) Map<String, Object?>.of(e)]);
 
   Future<void> _persistAudit(ApprovalRequest r, ApprovalOutcome outcome, int nowMs) async {
-    if (!await _consentOk()) return;
+    if (!await _consentOk()) { await _persistPending(); return; }
     final entry = {
       'id': r.id,
       'accountId': r.accountId,
@@ -234,7 +234,7 @@ final class ApprovalQueue {
   Future<void> _loadAuditLocked() async {
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
     if (prefs.getBool(_corruptKey) == true) _corruptBlocked = true;
-    if (!await _consentOk()) return;
+    // pending 持久呈现不依赖审计同意:重启恢复待批(脱敏落盘)。
     // 逐键隔离:一键损坏只隔离该键并阻断决策,另一键历史保留不重放。
     try {
       await _loadPending(prefs);
@@ -244,7 +244,7 @@ final class ApprovalQueue {
       _corruptBlocked = true;
     }
     try {
-      await _loadAuditEntries(prefs);
+      if (await _consentOk()) await _loadAuditEntries(prefs);
     } catch (_) {
       await _quarantine(prefs, _auditKey);
       _corruptBlocked = true;
@@ -313,7 +313,7 @@ final class ApprovalQueue {
   };
 
   Future<void> _persistPending() async {
-    if (!await _consentOk()) return;
+    // 待批呈现持久化与审计同意分离:脱敏参数落盘,重启可呈现/拒绝。
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
     final encoded = jsonEncode([
       for (final r in _pending.values)
@@ -347,16 +347,14 @@ final class ApprovalQueue {
     final run = _lock.then((_) async {
       if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
       if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
-      if (await _consentOk()) {
-        try {
-          jsonEncode(r.args);
-        } catch (_) {
-          return false;
-        }
+      try {
+        jsonEncode(r.args);
+      } catch (_) {
+        return false;
       }
       _pending[r.id] = r;
       try {
-        if (await _consentOk()) await _persistPending();
+        await _persistPending();
       } catch (_) {
         _pending.remove(r.id); // 持久失败回滚,不留内存幽灵待批
         rethrow;
@@ -549,6 +547,7 @@ abstract final class Orchestrator {
           for (final m in entry.value)
             if (!eligible.contains(m.id)) m.id,
         },
+        claim: false, // 编排预留不 claim,sender adopt 成功才 claim
       );
       if (picked == null) continue;
       out.add(ResolvedTarget(entry.value.firstWhere((m) => m.id == picked.$1.id), picked.$2));
@@ -569,12 +568,12 @@ abstract final class Orchestrator {
   /// 预留透传渠道层复用(不二次 pickAndReserve 双重占号),
   /// 派发结束统一释放。parallel 并行,其余顺序;单目标失败
   /// 不静默改道其他账号(抗封停轮),结果逐目标如实回。
-  static Future<List<({String id, String? text, Object? error, String partialText})>> dispatchTargets(
+  static Future<List<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId})>> dispatchTargets(
     List<ResolvedTarget> targets,
     String prompt, {
     GroupMode mode = GroupMode.parallel,
   }) async {
-    Future<({String id, String? text, Object? error, String partialText})> one(ResolvedTarget t) async {
+    Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId})> one(ResolvedTarget t) async {
       try {
         final text = await MemberExecutorRegistry.dispatch(
           t.id,
@@ -582,22 +581,27 @@ abstract final class Orchestrator {
           prompt,
           reservation: t.reservation,
         );
-        return (id: t.id, text: text, error: null, partialText: '');
+        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null);
       } catch (e) {
         // 部分文本随结果回 UI 展示,不随异常吞掉。
         var partial = '';
+        var needsApproval = false;
+        String? approvalId;
         try {
           final v = (e as dynamic).partialText;
           if (v is String) partial = v;
+          needsApproval = (e as dynamic).needsApproval == true;
+          final aid = (e as dynamic).approvalId;
+          if (aid is String && aid.isNotEmpty) approvalId = aid;
         } catch (_) {}
-        return (id: t.id, text: null, error: e, partialText: partial);
+        return (id: t.id, text: null, error: e, partialText: partial, needsApproval: needsApproval, approvalId: approvalId);
       } finally {
         t.release();
       }
     }
 
     if (isParallel(mode)) return Future.wait([for (final t in targets) one(t)]);
-    final out = <({String id, String? text, Object? error, String partialText})>[];
+    final out = <({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId})>[];
     for (final t in targets) {
       out.add(await one(t));
     }

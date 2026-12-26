@@ -107,6 +107,11 @@ abstract final class EncryptedExport {
 
   /// D-7 同意须持久化(设置页动作落盘),调用方布尔不作数。
   static const _consentSeqKey = 'account_agents.export.d7_opt_in.seq';
+  static Future<bool> exportConsent() async {
+    final p = await SharedPreferences.getInstance();
+    return p.getBool(_consentKey) == true;
+  }
+
   static Future<void> setExportConsent(bool enabled) async {
     final p = await SharedPreferences.getInstance();
     final seq = (p.getInt(_consentSeqKey) ?? 0) + 1;

@@ -194,12 +194,17 @@ abstract final class AccountProfileStoreBridge {
     if (await exists(account) != ProfileExistence.bound) {
       throw StateError('COOKIE_CAPTURE_BINDING_LOST');
     }
-    final marker = jsonEncode({'v':2,'channel':account.channel.name,'profileId':account.profileId,'domain':descriptor.cookieDomain,'mask':mask,'capturedMs':DateTime.now().millisecondsSinceEpoch});
-    await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', marker);
-    final reread = await vault.get(account.id, 'cookie:${descriptor.cookieDomain}');
-    if (reread != marker) {
-      await vault.deleteKind(account.id, 'cookie:${descriptor.cookieDomain}');
-      throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
+    final marker = jsonEncode({'v':2,'channel':account.channel.name,'profileId':account.profileId,'domain':descriptor.cookieDomain,'mask':mask,'capturedMs':DateTime.now().millisecondsSinceEpoch,'authEpoch':account.authEpoch});
+    if (store != null) {
+      // 标记写进 store 锁复查 epoch:封号前在途捕获不得复活。
+      await store.writeCaptureMarker(account, marker, account.authEpoch);
+    } else {
+      await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', marker);
+      final reread = await vault.get(account.id, 'cookie:${descriptor.cookieDomain}');
+      if (reread != marker) {
+        await vault.deleteKind(account.id, 'cookie:${descriptor.cookieDomain}');
+        throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
+      }
     }
     return mask;
   }
@@ -217,6 +222,7 @@ abstract final class AccountProfileStoreBridge {
     if (account.channel != AccountChannel.hark) throw StateError('HARK_ONLY');
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.hark);
+    ChannelFlow.requireVerifiedSend(account);
     final r = await _channel.invokeMapMethod<String, Object?>('harkRequest', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -242,6 +248,7 @@ abstract final class AccountProfileStoreBridge {
     if (account.channel != AccountChannel.cue) throw StateError('CUE_ONLY');
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.cue);
+    ChannelFlow.requireVerifiedSend(account);
     final r = await _channel.invokeMapMethod<String, Object?>('cueSend', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -269,6 +276,7 @@ abstract final class AccountProfileStoreBridge {
     if (account.channel != AccountChannel.xiaodou) throw StateError('XIAODOU_ONLY');
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
+    ChannelFlow.requireVerifiedSend(account);
     final r = await _channel.invokeMapMethod<String, Object?>('xiaodouSend', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -297,6 +305,7 @@ abstract final class AccountProfileStoreBridge {
     if (account.channel != AccountChannel.muse) throw StateError('MUSE_ONLY');
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.muse);
+    ChannelFlow.requireVerifiedSend(account);
     final r = await _channel.invokeMapMethod<String, Object?>('museSend', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -321,6 +330,7 @@ abstract final class AccountProfileStoreBridge {
     }
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
+    ChannelFlow.requireVerifiedSend(account);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.loginUrl.isEmpty || descriptor.authHosts.isEmpty) {
@@ -365,6 +375,7 @@ abstract final class AccountProfileStoreBridge {
     }
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
+    ChannelFlow.requireVerifiedSend(account);
     final r = await _channel.invokeMethod<String>('quotaFetch', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -382,6 +393,7 @@ abstract final class AccountProfileStoreBridge {
     if (account.channel != AccountChannel.xiaodou) throw StateError('XIAODOU_ONLY');
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
+    ChannelFlow.requireVerifiedSend(account);
     final r = await _channel.invokeListMethod<Object?>('xiaodouRecent', {
       'profileId': account.profileId,
       'accountId': account.id,

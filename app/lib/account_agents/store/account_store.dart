@@ -51,6 +51,7 @@ class AccountRecord {
     this.cooldownUntilMs = 0,
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
+    this.authEpoch = 0,
     required this.createdMs,
   }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100),
        quotaSource = quotaUsedPercent == null ? null : (quotaSource ?? ((channel == AccountChannel.cue || channel == AccountChannel.xiaodou) ? 'fetched' : 'manual')),
@@ -112,6 +113,7 @@ class AccountRecord {
 
   /// 封号风险确认时间;0=未确认,未确认账号不得启用自动化。
   final int riskAcknowledgedMs;
+  final int authEpoch;
   final int createdMs;
 
   bool get proxyConfigured => hasProxy || (proxyUrl != null && proxyUrl!.isNotEmpty);
@@ -135,6 +137,7 @@ class AccountRecord {
     int? cooldownUntilMs,
     int? lastUsedMs,
     int? riskAcknowledgedMs,
+    int? authEpoch,
   }) => AccountRecord(
     id: id,
     channel: channel,
@@ -157,6 +160,7 @@ class AccountRecord {
     cooldownUntilMs: cooldownUntilMs ?? this.cooldownUntilMs,
     lastUsedMs: lastUsedMs ?? this.lastUsedMs,
     riskAcknowledgedMs: riskAcknowledgedMs ?? this.riskAcknowledgedMs,
+    authEpoch: authEpoch ?? this.authEpoch,
     createdMs: createdMs,
   );
 
@@ -182,6 +186,7 @@ class AccountRecord {
     'cooldownUntilMs': cooldownUntilMs,
     'lastUsedMs': lastUsedMs,
     'riskAcknowledgedMs': riskAcknowledgedMs,
+    'authEpoch': authEpoch,
     'createdMs': createdMs,
   };
 
@@ -206,10 +211,14 @@ class AccountRecord {
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
     quotaUpdatedMs: j['quotaUpdatedMs'] is int ? j['quotaUpdatedMs'] as int : 0,
-    quotaSource: j['quotaSource'] is String ? j['quotaSource'] as String : null,
+    // 落盘缺失 source 不得伪造合法来源:标 missing 判无效停发。
+    quotaSource: j['quotaUsedPercent'] == null
+        ? null
+        : (j['quotaSource'] is String ? j['quotaSource'] as String : 'missing'),
     cooldownUntilMs: j['cooldownUntilMs'] as int? ?? 0,
     lastUsedMs: j['lastUsedMs'] as int? ?? 0,
     riskAcknowledgedMs: j['riskAcknowledgedMs'] as int? ?? 0,
+    authEpoch: j['authEpoch'] as int? ?? 0,
     createdMs: j['createdMs'] as int? ?? 0,
   );
 }
@@ -287,6 +296,7 @@ final class AccountStore {
           optInt('cooldownUntilMs') &&
           optInt('lastUsedMs') &&
           optInt('riskAcknowledgedMs') &&
+          optInt('authEpoch') &&
           optInt('createdMs') &&
           (e['quotaUsedPercent'] == null || e['quotaUsedPercent'] is num) &&
           (channel == AccountChannel.custom
@@ -459,7 +469,10 @@ final class AccountStore {
               record.busyUntilMs != old.busyUntilMs ||
               record.lastUsedMs != old.lastUsedMs ||
               record.quotaUsedPercent != old.quotaUsedPercent ||
-              record.quotaUpdatedMs != old.quotaUpdatedMs)) {
+              record.quotaUpdatedMs != old.quotaUpdatedMs ||
+              record.quotaSource != old.quotaSource ||
+              record.authCookieExact != old.authCookieExact ||
+              record.authEpoch != old.authEpoch)) {
         throw StateError('ACCOUNT_ANTIBAN_GUARD');
       }
     }
@@ -622,15 +635,29 @@ final class AccountStore {
     int? usedPercent, {
     required int expectedQuotaUpdatedMs,
     required int fetchStartedMs,
-  }) => _serialized(
-    () => _recordQuota(
-      record,
-      usedPercent,
-      source: 'fetched',
-      expectedQuotaUpdatedMs: expectedQuotaUpdatedMs,
-      stampMs: fetchStartedMs,
-    ),
-  );
+  }) => _serialized(() async {
+    if (usedPercent != null) {
+      // 锁内排除复查(TOCTOU):门/启用/auth/代理/冷却/隔离/停轮
+      // 任一变化不落盘抓取额度,清旧额度防放行。
+      final stored = await _bound(record);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final all = await _list();
+      if (!AccountChannelGate.allows(stored.channel) ||
+          !stored.enabled || stored.riskAcknowledgedMs <= 0 ||
+          stored.needsAuth || !stored.authenticated ||
+          stored.authSource != AuthSource.verified || !stored.authCookieExact ||
+          stored.hasProxy || stored.cooldownUntilMs > now || stored.busyUntilMs > now ||
+          AntiBanPolicy.isQuarantined(stored.channel) ||
+          all.any((a) => a.channel == stored.channel && a.id != stored.id &&
+              (a.needsAuth || a.cooldownUntilMs > now))) {
+        await _recordQuota(stored, null, source: null,
+            expectedQuotaUpdatedMs: stored.quotaUpdatedMs, stampMs: fetchStartedMs);
+        throw StateError('QUOTA_FETCH_EXCLUDED_AT_COMMIT');
+      }
+    }
+    return _recordQuota(record, usedPercent, source: 'fetched',
+        expectedQuotaUpdatedMs: expectedQuotaUpdatedMs, stampMs: fetchStartedMs);
+  });
 
   /// 兼容旧入口:等同手动额度守卫,不再是无守卫万能写。
   Future<AccountRecord> recordQuota(AccountRecord record, int? usedPercent) async {
@@ -671,14 +698,16 @@ final class AccountStore {
         !stored.authCookieExact) {
       throw StateError('MARK_USED_STOP_ROUND');
     }
-    if (!AntiBanPolicy.consumeClaimed(reservationToken)) {
+    if (!AntiBanPolicy.isClaimed(reservationToken)) {
       throw StateError('RESERVATION_NOT_CLAIMED_OR_CONSUMED');
     }
     if (nowMs < stored.lastUsedMs) throw StateError('CLOCK_ROLLBACK');
-    return _upsert(
+    final used = await _upsert(
       stored.copyWith(lastUsedMs: nowMs, busyUntilMs: nowMs + busyMs, proxyUrl: null, hasProxy: stored.hasProxy),
       trustedTransition: true,
     );
+    AntiBanPolicy.consumeClaimed(reservationToken); // 落盘成功才烧 token,失败可重试
+    return used;
   });
 
   Future<AccountRecord> markNeedsAuth(AccountRecord record, int nowMs) => _serialized(() async {
@@ -695,6 +724,7 @@ final class AccountStore {
         quotaUsedPercent: null,
         quotaUpdatedMs: 0,
         quotaSource: null,
+        authEpoch: stored.authEpoch + 1,
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
@@ -709,13 +739,17 @@ final class AccountStore {
     AuthSource source = AuthSource.userAttested,
   }) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_RECOVERY_NOT_CONFIRMED');
+    if (source == AuthSource.none) throw StateError('AUTH_SOURCE_NONE');
     _requireNotDeleting(record.id);
     // 新鲜重读后按落盘记录查门,不信调用方过期快照的渠道/站点。
     final stored = await _bound(record);
     AccountChannelGate.require(stored.channel);
     if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     if (!stored.needsAuth) throw StateError('AUTH_RECOVERY_NOT_NEEDED');
-    if (source == AuthSource.verified) await _requireCaptureMarker(stored);
+    if (source == AuthSource.verified) {
+      await _requireCaptureMarker(stored);
+      await _deleteCaptureMarker(stored); // 原子消费:落盘失败标记已烧,重捕获
+    }
     final recovered = await _upsert(
       stored.copyWith(
         enabled: false,
@@ -733,7 +767,6 @@ final class AccountStore {
       ),
       trustedTransition: true,
     );
-    if (source == AuthSource.verified) await _deleteCaptureMarker(stored);
     return recovered;
   });
 
@@ -755,6 +788,7 @@ final class AccountStore {
       final now = DateTime.now().millisecondsSinceEpoch;
       if (v is! Map || v['v'] != 2 || v['channel'] != stored.channel.name ||
           v['profileId'] != stored.profileId || v['domain'] != descriptor.cookieDomain ||
+          v['authEpoch'] != stored.authEpoch ||
           v['mask'] is! String || (v['mask'] as String).isEmpty ||
           v['capturedMs'] is! int || (v['capturedMs'] as int) > now + 60000 ||
           now - (v['capturedMs'] as int) > 10 * 60 * 1000) {
@@ -764,6 +798,21 @@ final class AccountStore {
       throw StateError('VERIFIED_CAPTURE_MARKER_MISSING');
     }
   }
+
+  /// 捕获标记写入进 store 串行锁并复查 authEpoch:封号前在途捕获
+  /// 落地时 epoch 已变则拒绝,旧捕获不得复活 verified。
+  Future<void> writeCaptureMarker(AccountRecord record, String marker, int expectedEpoch) =>
+      _serialized(() async {
+        final stored = await _bound(record);
+        if (stored.authEpoch != expectedEpoch) throw StateError('CAPTURE_MARKER_EPOCH_STALE');
+        final d = descriptorForAccount(stored);
+        if (d == null) throw StateError('VERIFIED_NO_DESCRIPTOR');
+        await _vault.put(stored.id, 'cookie:${d.cookieDomain}', marker);
+        if (await _vault.get(stored.id, 'cookie:${d.cookieDomain}') != marker) {
+          await _vault.deleteKind(stored.id, 'cookie:${d.cookieDomain}');
+          throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
+        }
+      });
 
   /// 风险确认生产者:人工确认后才写 riskAcknowledgedMs。
   Future<AccountRecord> acknowledgeRisk(AccountRecord record, int nowMs) => _serialized(() async {
@@ -783,6 +832,7 @@ final class AccountStore {
     AuthSource source = AuthSource.userAttested,
   }) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_NOT_CONFIRMED');
+    if (source == AuthSource.none) throw StateError('AUTH_SOURCE_NONE');
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
     AccountChannelGate.require(stored.channel);
@@ -790,7 +840,10 @@ final class AccountStore {
       AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     }
     if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
-    if (source == AuthSource.verified) await _requireCaptureMarker(stored);
+    if (source == AuthSource.verified) {
+      await _requireCaptureMarker(stored);
+      await _deleteCaptureMarker(stored);
+    }
     final confirmed = await _upsert(
       stored.copyWith(
         authenticated: true,
@@ -805,7 +858,6 @@ final class AccountStore {
       ),
       trustedTransition: true,
     );
-    if (source == AuthSource.verified) await _deleteCaptureMarker(stored);
     return confirmed;
   });
 
@@ -843,6 +895,7 @@ final class AccountStore {
         quotaUsedPercent: null,
         quotaUpdatedMs: 0,
         quotaSource: null,
+        authEpoch: stored.authEpoch + 1,
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),

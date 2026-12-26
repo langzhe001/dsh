@@ -10,7 +10,7 @@ import '../store/anti_ban_policy.dart';
 
 enum ChannelFlowStep { loginInProfile, captureCookie, protocolSend, domFallback, manualBrowse, done }
 
-enum ChannelErrorKind { auth, rateLimited, captcha, riskControl, banned, protocolChanged, network, unknown }
+enum ChannelErrorKind { auth, rateLimited, captcha, riskControl, banned, protocolChanged, network, unknown, quotaExhausted }
 
 /// 一轮发送的提交状态。unknown=可能已提交(超时/断连),按已提交对待。
 enum TurnOutcome { submitted, notSubmitted, unknown }
@@ -148,6 +148,15 @@ ChannelDescriptor? descriptorForAccount(AccountRecord account) {
 }
 
 abstract final class ChannelFlow {
+  /// 发送精确 cookie 门:sendOnce/桥层直调也须 verified+精确标记,
+  /// 自证/needsAuth/未认证不得绕 sendWithAntiBan 发送。
+  static void requireVerifiedSend(AccountRecord a) {
+    if (!a.authenticated || a.needsAuth ||
+        a.authSource != AuthSource.verified || !a.authCookieExact) {
+      throw StateError('SEND_VERIFIED_COOKIE_REQUIRED');
+    }
+  }
+
   /// 账号进入自动化流程前的全项检查:门/渠道匹配/启用/风险确认/
   /// 认证/冷却/忙碌/额度。返回 null 才可启动。
   static ChannelStartBlock? startBlock(AccountRecord account, int nowMs) {
@@ -271,7 +280,14 @@ abstract final class ChannelFlow {
     if (hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
-    if (hint.contains('登录失效') || hint.contains('登录已过期') || hint.contains('未登录') || hint.contains('身份验证失败')) return ChannelErrorKind.auth;
+    if (hint.contains('quota exceeded') || hint.contains('insufficient quota') || hint.contains('quota exhausted') ||
+        hint.contains('额度不足') || hint.contains('用量已达上限') || hint.contains('额度已用尽')) {
+      return ChannelErrorKind.quotaExhausted;
+    }
+    if (hint.contains('unauthorized') || hint.contains('session expired') || hint.contains('forbidden') ||
+        hint.contains('登录失效') || hint.contains('登录已过期') || hint.contains('未登录') || hint.contains('身份验证失败')) {
+      return ChannelErrorKind.auth;
+    }
     if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
     if (statusCode != null && statusCode >= 300 && statusCode < 400) return ChannelErrorKind.auth;
     if (hint.contains('protocol') ||
@@ -284,11 +300,33 @@ abstract final class ChannelFlow {
     return ChannelErrorKind.unknown;
   }
 
+  /// 2xx 结构化错误体分类:只认 error/code/status 字段,
+  /// 正文/message 文本不参与(防正常回复谈验证码被误停)。
+  static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
+    final err = body['error'];
+    String hint = '';
+    int? status;
+    if (err is Map) {
+      hint = '${err['code'] ?? ''} ${err['type'] ?? ''} ${err['status'] ?? ''}';
+      status = err['status'] is num ? (err['status'] as num).toInt() : (err['code'] is num ? (err['code'] as num).toInt() : null);
+    } else if (err is String && err.isNotEmpty) {
+      hint = err;
+    } else if (body['code'] != null && body['code'] != 0 && body['code'] != '0') {
+      hint = '${body['code']} ${body['error_code'] ?? ''}';
+      status = (body['code'] as num?)?.toInt();
+    } else {
+      return null;
+    }
+    final kind = classify(status, hint);
+    return kind == ChannelErrorKind.unknown ? ChannelErrorKind.protocolChanged : kind;
+  }
+
   /// 错误落到账号:封号禁用+NeedsAuth,风控冷却,auth 清认证+NeedsAuth。
   static AccountRecord applyError(AccountRecord a, ChannelErrorKind kind, int nowMs) => switch (kind) {
     ChannelErrorKind.banned => AntiBanPolicy.applyBanned(a, nowMs),
     ChannelErrorKind.rateLimited ||
     ChannelErrorKind.captcha ||
+    ChannelErrorKind.quotaExhausted ||
     ChannelErrorKind.riskControl => AntiBanPolicy.applyRiskHit(a, nowMs),
     ChannelErrorKind.auth => AntiBanPolicy.applyNeedsAuth(a, nowMs),
     _ => a,
@@ -309,6 +347,7 @@ abstract final class ChannelFlow {
       ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, nowMs),
       ChannelErrorKind.rateLimited ||
       ChannelErrorKind.captcha ||
+      ChannelErrorKind.quotaExhausted ||
       ChannelErrorKind.riskControl => store.recordRiskHit(account, nowMs),
       _ => account,
     };
@@ -322,7 +361,8 @@ abstract final class ChannelFlow {
     final s = raw.toUpperCase().replaceAll(RegExp(r'[_\-]+'), ' ');
     // 部分分类优先级:封号 > 验证码 > 429 > 风控 > auth > 协议。
     // NEEDS_AUTH 字样不得掩盖同串的封号/429(部分文本+错误终态)。
-    if (s.contains('BANNED') || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED')) {
+    if (s.contains('BANNED') || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED') ||
+        raw.contains('封禁') || raw.contains('账号已禁用') || raw.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
     if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN') || raw.contains('验证码') || raw.contains('人机验证') || raw.contains('滑块验证')) {
@@ -333,15 +373,20 @@ abstract final class ChannelFlow {
         s.contains('RATE LIMIT') ||
         s.contains('TOO MANY REQUESTS') ||
         raw.contains('限流') ||
-        raw.contains('请求过于频繁') ||
+        raw.contains('请求过于频繁') || raw.contains('操作频繁') ||
         raw.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
+    if (s.contains('QUOTA EXCEEDED') || s.contains('INSUFFICIENT QUOTA') || s.contains('QUOTA EXHAUSTED') ||
+        raw.contains('额度不足') || raw.contains('用量已达上限') || raw.contains('额度已用尽')) {
+      return ChannelErrorKind.quotaExhausted;
+    }
     if (s.contains('RISK') || s.contains('SUSPENDED') || s.contains('WAF') ||
-        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问') || raw.contains('封禁') || raw.contains('账号已禁用') || raw.contains('账户已停用')) {
+        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
-    if (s.contains('NEEDS AUTH') || s.contains('HTTP 401') || s.contains('HTTP 403') ||
+    if (s.contains('NEEDS AUTH') || s.contains('UNAUTHORIZED') || s.contains('SESSION EXPIRED') ||
+        s.contains('FORBIDDEN') || s.contains('HTTP 401') || s.contains('HTTP 403') ||
         s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期') || raw.contains('未登录') || raw.contains('身份验证失败')) {
       return ChannelErrorKind.auth;
     }
@@ -372,20 +417,21 @@ abstract final class ChannelFlow {
         ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, now),
         ChannelErrorKind.rateLimited ||
         ChannelErrorKind.captcha ||
+        ChannelErrorKind.quotaExhausted ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, now),
         _ => Future.value(account),
       };
     } catch (_) {
       return; // 隔离保留 fail-closed,原异常(含 partial/审批)由调用方重抛
     }
-    if (token != null) {
-      try { await AntiBanPolicy.clearQuarantine(account.channel, token); } catch (_) {}
-    }
+    // 停号已落盘:清本渠道隔离(含崩溃恢复的无主令牌对账)。
+    try { await AntiBanPolicy.clearQuarantineChannel(account.channel); } catch (_) {}
   }
 
   static bool shouldCooldown(ChannelErrorKind kind) =>
       kind == ChannelErrorKind.rateLimited ||
       kind == ChannelErrorKind.captcha ||
       kind == ChannelErrorKind.riskControl ||
+      kind == ChannelErrorKind.quotaExhausted ||
       kind == ChannelErrorKind.banned;
 }

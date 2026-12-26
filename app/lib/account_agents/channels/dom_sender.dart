@@ -122,6 +122,7 @@ abstract final class DomSender {
     if (prompt.trim().isEmpty) {
       throw DomSendException('prompt 为空', outcome: TurnOutcome.notSubmitted);
     }
+    ChannelFlow.requireVerifiedSend(account);
     final t = transport ?? AccountProfileStoreBridge.domSend;
     final String text;
     try {

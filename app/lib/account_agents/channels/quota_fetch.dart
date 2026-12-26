@@ -129,20 +129,32 @@ abstract final class QuotaFetch {
 
   /// 抓取并落盘:门开+verified+无代理+间隔下限+并发 join;
   /// 完成时 CAS+复查,旧抓取不覆盖新值;错误中央停号落盘。
+  static final _inFlightSnap = <String, String>{};
   static Future<int?> syncQuota(
     AccountStore store,
     AccountRecord account, {
     QuotaTransport? transport,
     int? nowMs,
   }) {
+    final snap = '${account.channel.name}|${account.authSource.name}|${account.hasProxy}';
     final running = _inFlight[account.id];
-    if (running != null) return running;
+    if (running != null) {
+      if (_inFlightSnap[account.id] == snap) return running;
+      // 快照不符不 join 绕排除:等第一路完再走完整流程。
+      return running.then((_) => syncQuota(store, account, transport: transport, nowMs: nowMs),
+          onError: (_) => syncQuota(store, account, transport: transport, nowMs: nowMs));
+    }
     if (!AntiBanPolicy.beginQuotaFetch(account.id)) {
       return Future.error(StateError('额度抓取同账号并发拒绝'));
     }
     final future = _syncQuota(store, account, transport: transport, nowMs: nowMs);
     _inFlight[account.id] = future;
-    return future.whenComplete(() { _inFlight.remove(account.id); AntiBanPolicy.endQuotaFetch(account.id); });
+    _inFlightSnap[account.id] = snap;
+    return future.whenComplete(() {
+      _inFlight.remove(account.id);
+      _inFlightSnap.remove(account.id);
+      AntiBanPolicy.endQuotaFetch(account.id);
+    });
   }
 
   static Future<void> _clearQuota(AccountStore store, AccountRecord stored, int now) async {
@@ -163,20 +175,24 @@ abstract final class QuotaFetch {
     int? nowMs,
   }) async {
     if (!supports(account.channel)) return null;
-    AccountChannelGate.require(account.channel);
     final stored = (await store.list()).where((a) => a.id == account.id).firstOrNull;
     if (stored == null || stored.channel != account.channel) {
       throw StateError('额度抓取账号不存在或渠道不符');
     }
     final clearNow = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    if (stored.authSource != account.authSource || stored.hasProxy != account.hasProxy ||
+    final allAccounts = await store.list();
+    if (!AccountChannelGate.allows(stored.channel) ||
+        stored.authSource != account.authSource || stored.hasProxy != account.hasProxy ||
         stored.authSource != AuthSource.verified || !stored.authCookieExact || !stored.authenticated || stored.needsAuth ||
+        !stored.enabled || stored.riskAcknowledgedMs <= 0 ||
+        allAccounts.any((a) => a.channel == stored.channel && a.id != stored.id && (a.needsAuth || a.cooldownUntilMs > clearNow)) ||
         stored.hasProxy) {
       await _clearQuota(store, stored, clearNow); // 排除即清,旧缓存不得放行
       throw StateError('额度抓取排除(快照/未核实/代理),已清额度');
     }
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     if (now > DateTime.now().millisecondsSinceEpoch + 5 * 60 * 1000) {
+      await _clearQuota(store, stored, clearNow);
       throw StateError('额度抓取时钟异常,拒绝');
     }
     if (stored.cooldownUntilMs > now || stored.busyUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
@@ -211,9 +227,11 @@ abstract final class QuotaFetch {
       await _clearQuota(store, stored, now);
       throw StateError('额度抓取期间渠道门关闭,结果丢弃已清额度');
     }
-    final fresh = (await store.list()).where((a) => a.id == stored.id).firstOrNull;
+    final freshAll = await store.list();
+    final fresh = freshAll.where((a) => a.id == stored.id).firstOrNull;
     if (fresh == null ||
-        fresh.needsAuth || !fresh.enabled || fresh.hasProxy ||
+        fresh.needsAuth || !fresh.enabled || fresh.riskAcknowledgedMs <= 0 || fresh.hasProxy ||
+        freshAll.any((a) => a.channel == stored.channel && a.id != stored.id && (a.needsAuth || a.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch)) ||
         fresh.authSource != AuthSource.verified || !fresh.authCookieExact ||
         fresh.busyUntilMs > DateTime.now().millisecondsSinceEpoch ||
         !fresh.authenticated ||
@@ -227,7 +245,7 @@ abstract final class QuotaFetch {
     try {
       used = parseUsedPercent(stored.channel, json);
     } catch (_) {
-      await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
+      await _clearQuota(store, stored, now);
       return null;
     }
     await store.recordFetchedQuota(stored, used, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
