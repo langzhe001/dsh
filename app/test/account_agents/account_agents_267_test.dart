@@ -251,9 +251,9 @@ void main() {
     expect(Orchestrator.resolveTargets([member(rec('a', quota: 1), ready: false)], now), isEmpty);
     expect(Orchestrator.resolveTargets([member(rec('a', needsAuth: true))], now), isEmpty);
     expect(Orchestrator.resolveTargets([member(rec('a', quota: 1))], now).single.id, 'a');
-    expect(QuotaBoard.board([rec('a', quota: 150)]).single?.usedPercent, 100);
+    expect(QuotaBoard.board([rec('a', quota: 150)], nowMs: now).single?.usedPercent, 100);
     AccountChannelGate.rememberForTest(const AccountChannelSwitches(loaded: true));
-    expect(QuotaBoard.board([rec('a', quota: 10)]).single, isNull);
+    expect(QuotaBoard.board([rec('a', quota: 10)], nowMs: now).single, isNull);
   });
 
   test('brain dispatch caps allowlist unterminated', () {

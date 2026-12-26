@@ -487,7 +487,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         ),
         SettingsSection(
           title: '额度板',
-          footer: const Text('Cue/小豆可抓取刷新(未联调,60 秒限频,失败清额度停发);Muse 无抓取源,人工确认录入(来源=人工,过期请重录);其余本地缓存。门关不供数。85% 警告、100% 停号、额度未知/过期一律拒发不估算。cookie 核实不等于服务器核实登录有效。'),
+          footer: const Text('Cue/小豆抓取刷新(未联调,60 秒限频,排除/失败清额度停发);Muse/Hark/Instinct/Grok/Custom 人工确认录入(来源=人工);Dot/Gemini 无额度。过期/source 不符板面不供数。门关不供数。Muse>=85% 拒发,其余 85% 警告、100% 停号,额度未知/过期一律拒发不估算。cookie 核实不等于服务器核实。'),
           children: [
             for (var i = 0; i < _accounts.length; i++)
               ListTile(
@@ -495,10 +495,10 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(quota[i] == null ? '—' : '${quota[i]!.usedPercent}%'),
+                    Text(quota[i] == null ? '未知/过期' : '${quota[i]!.usedPercent}%(${quota[i]!.quotaSource == 'fetched' ? '抓取' : '人工'})'),
                     if (!QuotaFetch.supports(_accounts[i].channel) && _accounts[i].channel != AccountChannel.gemini && _accounts[i].channel != AccountChannel.dot)
                       TextButton(
-                        onPressed: () => unawaited(_manualQuota(_accounts[i])),
+                        onPressed: !switches.master || !switches.channels.contains(_accounts[i].channel) || !_accounts[i].authenticated || _accounts[i].needsAuth || _accounts[i].cooldownUntilMs > DateTime.now().millisecondsSinceEpoch || _accounts[i].busyUntilMs > DateTime.now().millisecondsSinceEpoch || AntiBanPolicy.isQuarantined(_accounts[i].channel) ? null : () => unawaited(_manualQuota(_accounts[i])),
                         child: const Text('人工确认额度'),
                       ),
                     if (QuotaFetch.supports(_accounts[i].channel))

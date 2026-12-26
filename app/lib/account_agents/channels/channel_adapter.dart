@@ -255,22 +255,23 @@ abstract final class ChannelFlow {
     final hint = bodyHint.toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ');
     // 优先级:封号 > 验证码 > 429 > 风控 > auth。403 带验证码/
     // 风控文案不得抢先判 auth 清认证后重试撞风控。
-    if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁')) {
+    if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁') || hint.contains('账号已禁用') || hint.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
-    if (hint.contains('captcha') || hint.contains('verify you are human') || hint.contains('验证码')) {
+    if (hint.contains('captcha') || hint.contains('verify you are human') || hint.contains('验证码') || hint.contains('人机验证') || hint.contains('滑块验证')) {
       return ChannelErrorKind.captcha;
     }
     if (statusCode == 429 ||
         hint.contains('rate limit') ||
         hint.contains('too many requests') ||
         hint.contains('限流') ||
-        hint.contains('请求过于频繁')) {
+        hint.contains('请求过于频繁') || hint.contains('操作频繁') || hint.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
-    if (hint.contains('risk') || hint.contains('suspended') || hint.contains('风控')) {
+    if (hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
+    if (hint.contains('登录失效') || hint.contains('登录已过期') || hint.contains('未登录') || hint.contains('身份验证失败')) return ChannelErrorKind.auth;
     if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
     if (statusCode != null && statusCode >= 300 && statusCode < 400) return ChannelErrorKind.auth;
     if (hint.contains('protocol') ||
@@ -324,7 +325,7 @@ abstract final class ChannelFlow {
     if (s.contains('BANNED') || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED')) {
       return ChannelErrorKind.banned;
     }
-    if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN') || raw.contains('验证码')) {
+    if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN') || raw.contains('验证码') || raw.contains('人机验证') || raw.contains('滑块验证')) {
       return ChannelErrorKind.captcha;
     }
     if (RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(s) ||
@@ -337,11 +338,11 @@ abstract final class ChannelFlow {
       return ChannelErrorKind.rateLimited;
     }
     if (s.contains('RISK') || s.contains('SUSPENDED') || s.contains('WAF') ||
-        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('封禁')) {
+        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问') || raw.contains('封禁') || raw.contains('账号已禁用') || raw.contains('账户已停用')) {
       return ChannelErrorKind.riskControl;
     }
     if (s.contains('NEEDS AUTH') || s.contains('HTTP 401') || s.contains('HTTP 403') ||
-        s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期')) {
+        s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期') || raw.contains('未登录') || raw.contains('身份验证失败')) {
       return ChannelErrorKind.auth;
     }
     if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP 426')) {

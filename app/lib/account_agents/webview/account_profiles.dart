@@ -7,6 +7,8 @@
 // cookie 无原始返回:原生侧 Keystore 加密落盘,只回 last-4 掩码;
 // Dart vault 只存捕获标记。绑定 profile->account+channel+域白名单
 // (描述符单源下发),收养无绑定既有 profile 一律拒绝。
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 
 import '../channels/channel_adapter.dart';
@@ -189,15 +191,15 @@ abstract final class AccountProfileStoreBridge {
     if (mask == null || mask.isEmpty) {
       throw StateError('COOKIE_CAPTURE_EMPTY:未捕获到登录 cookie,请完成登录后再确认');
     }
-    await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', 'native-captured:$mask');
-    // 捕获重读: vault 标记回读一致 + 原生绑定仍 bound 才算成功,
-    // 写失败/绑定漂移不得置 verified。
-    final reread = await vault.get(account.id, 'cookie:${descriptor.cookieDomain}');
-    if (reread != 'native-captured:$mask') {
-      throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
-    }
     if (await exists(account) != ProfileExistence.bound) {
       throw StateError('COOKIE_CAPTURE_BINDING_LOST');
+    }
+    final marker = jsonEncode({'v':2,'channel':account.channel.name,'profileId':account.profileId,'domain':descriptor.cookieDomain,'mask':mask,'capturedMs':DateTime.now().millisecondsSinceEpoch});
+    await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', marker);
+    final reread = await vault.get(account.id, 'cookie:${descriptor.cookieDomain}');
+    if (reread != marker) {
+      await vault.deleteKind(account.id, 'cookie:${descriptor.cookieDomain}');
+      throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
     }
     return mask;
   }

@@ -148,6 +148,7 @@ void main() {
     expect(quota.quotaUsedPercent, 42);
     final reservation = AntiBanPolicy.reserve(quota, DateTime.now().millisecondsSinceEpoch + 10000)!;
     final usedAt = DateTime.now().millisecondsSinceEpoch + 10000;
+    expect(AntiBanPolicy.adoptReservation([quota], reservation, usedAt, channel: AccountChannel.muse, accountId: quota.id), isNotNull);
     final used = await store.markUsed(quota, usedAt, reservationToken: reservation.token);
     expect(used.lastUsedMs, usedAt);
     final vault = AccountVault(prefs: prefs);

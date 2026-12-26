@@ -154,7 +154,10 @@ abstract final class HarkSender {
       } on HarkSendException catch (e) {
         // 已提交阶段:auth/429/风控停号如实抛 submitted 落盘冷却,
         // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
-        if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) rethrow;
+        if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
+          throw HarkSendException(e.message, outcome: e.outcome, kind: e.kind,
+              partialText: e.partialText.isNotEmpty ? e.partialText : _replyText(messages, beforeIds, beforeText, responseId));
+        }
       }
       final text = _replyText(messages, beforeIds, beforeText, responseId);
       if (text.isNotEmpty && text == lastText) {
@@ -319,7 +322,11 @@ abstract final class HarkSender {
               if (v is Map) _upsert(messages, id, v.cast<String, dynamic>());
             case 'message_update':
               final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
-              final existing = id == null ? null : messages[id];
+              var existing = id == null ? null : messages[id];
+              if (existing == null && id != null) {
+                existing = _Msg('', '', true); // patch 先于 entry_add:占位累加,后到 entry 合并
+                messages[id] = existing;
+              }
               if (existing != null) {
                 // patch 指纹去重:同 patch 换帧重放不得 delta 双计。
                 if (!existing.seenPatches.add(jsonEncode(patch))) continue;

@@ -18,9 +18,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
+import 'anti_ban_policy.dart';
 
 class QuotaWindow {
-  QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds})
+  QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds, this.quotaSource, this.updatedMs})
     : usedPercent = usedPercent.clamp(0, 100) {
     if ((resetAtMs != null && (resetAtMs! <= DateTime.now().millisecondsSinceEpoch || resetAtMs! > 4102444800000)) ||
         (windowSeconds != null && (windowSeconds! <= 0 || windowSeconds! > 31536000))) {
@@ -30,6 +31,8 @@ class QuotaWindow {
   final int usedPercent;
   final int? resetAtMs;
   final int? windowSeconds;
+  final String? quotaSource;
+  final int? updatedMs;
 
   /// 诚实壳:无实时抓取,数字只是本地缓存百分比,不得冒充 live。
   bool get isLive => false;
@@ -44,14 +47,16 @@ abstract final class QuotaBoard {
 
   /// 内部门判定:逐账号查其渠道门,调用方无从伪造 gateOpen;
   /// 门关显已关闭不供缓存数,百分比钳制 0..100。
-  static List<QuotaWindow?> board(List<AccountRecord> accounts) => [
+  static List<QuotaWindow?> board(List<AccountRecord> accounts, {int? nowMs}) => [
     for (final a in accounts)
       if (!AccountChannelGate.allows(a.channel) ||
           (a.channel == AccountChannel.custom && !AccountChannelGate.allowsCustomOrigin(a.customSiteOrigin)) ||
-          a.quotaUsedPercent == null)
-        null
+          a.quotaUsedPercent == null ||
+          a.quotaStale(nowMs ?? DateTime.now().millisecondsSinceEpoch) ||
+          !AntiBanPolicy.validQuotaSource(a))
+        null // 过期/source 不符不供数,板面不得显陈旧数字冒充新鲜
       else
-        QuotaWindow(usedPercent: a.quotaUsedPercent!.clamp(0, 100)),
+        QuotaWindow(usedPercent: a.quotaUsedPercent!.clamp(0, 100), quotaSource: a.quotaSource, updatedMs: a.quotaUpdatedMs),
   ];
 }
 

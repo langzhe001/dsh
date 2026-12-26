@@ -63,6 +63,8 @@ class ApprovalRequest {
 
   /// 别名规范化:大小写/分隔符/同义名统一,防 payment 别名绕永不自动批。
   static String canonicalToolId(String raw) {
+    final zh = const {'付款':'payment','转账':'payment','删除文件':'file_delete','执行命令':'command_exec','发送消息':'send_to_recipient','填写密码':'credential_fill'}[raw.trim()];
+    if (zh != null) return zh;
     final n = raw.trim().toLowerCase().replaceAll(RegExp(r'[\s\-./]+'), '_');
     return const {
           'pay': 'payment',
@@ -298,7 +300,7 @@ final class ApprovalQueue {
 
   static Object? _redactValue(String key, Object? v) {
     final k = key.toLowerCase();
-    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization').hasMatch(k)) {
+    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization|密码|口令|令牌|密钥|凭证|验证码').hasMatch(k)) {
       return '***redacted***';
     }
     if (v is Map) return {for (final e in v.entries) '${e.key}': _redactValue('${e.key}', e.value)};
@@ -324,7 +326,7 @@ final class ApprovalQueue {
           'summary': r.summary
               .replaceAll(
                 RegExp(
-                  r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+',
+                  r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+',
                   caseSensitive: false,
                 ),
                 '***',
@@ -353,7 +355,12 @@ final class ApprovalQueue {
         }
       }
       _pending[r.id] = r;
-      if (await _consentOk()) await _persistPending();
+      try {
+        if (await _consentOk()) await _persistPending();
+      } catch (_) {
+        _pending.remove(r.id); // 持久失败回滚,不留内存幽灵待批
+        rethrow;
+      }
       return true;
     });
     _lock = run.then((_) {}, onError: (_) {});
@@ -408,7 +415,8 @@ final class ApprovalQueue {
     // 审计落盘失败抛错且决策已消费(fail-closed,不重放)。
     _decided[id] = outcome;
     _pending.remove(id);
-    await _persistAudit(r, outcome, nowMs);
+    try { await _persistAudit(r, outcome, nowMs);
+    } catch (_) { _corruptBlocked = true; try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {} rethrow; }
     return outcome;
   }
 
@@ -435,7 +443,8 @@ final class ApprovalQueue {
     }
     _decided[id] = ApprovalOutcome.approved;
     _pending.remove(id);
-    await _persistAudit(r, ApprovalOutcome.approved, nowMs);
+    try { await _persistAudit(r, ApprovalOutcome.approved, nowMs);
+    } catch (_) { _corruptBlocked = true; try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {} rethrow; }
     return ApprovalOutcome.approved;
   }
 

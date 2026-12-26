@@ -47,12 +47,13 @@ class AccountRecord {
     this.busyUntilMs = 0,
     int? quotaUsedPercent,
     this.quotaUpdatedMs = 0,
-    this.quotaSource,
+    String? quotaSource,
     this.cooldownUntilMs = 0,
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
     required this.createdMs,
   }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100),
+       quotaSource = quotaUsedPercent == null ? null : (quotaSource ?? ((channel == AccountChannel.cue || channel == AccountChannel.xiaodou) ? 'fetched' : 'manual')),
        authenticated = needsAuth ? false : authenticated,
        authSource = (needsAuth || !authenticated)
            ? AuthSource.none
@@ -652,13 +653,26 @@ final class AccountStore {
     if (!AntiBanPolicy.ownsReservation(stored.id, reservationToken, nowMs)) {
       throw StateError('RESERVATION_TOKEN_MISMATCH');
     }
-    // 锁内复查停轮/隔离/exact:排队期间停号落地不得照常发送。
+    // 锁内全查(与 adopt 同严):排队期间门关/停用/额度清/代理/
+    // source 漂移/冲突落地不得照常发送。
+    AccountChannelGate.require(stored.channel);
+    if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     final all = await _list();
     if (AntiBanPolicy.isQuarantined(stored.channel) ||
         all.any((a) => a.channel == stored.channel && (a.cooldownUntilMs > nowMs || a.needsAuth)) ||
+        all.any((a) => a.id != stored.id && a.profileId == stored.profileId) ||
+        !stored.enabled || stored.riskAcknowledgedMs <= 0 || !stored.authenticated || stored.needsAuth ||
+        stored.hasProxy || stored.busyUntilMs > nowMs ||
+        stored.quotaUsedPercent == null || stored.quotaStale(nowMs) || stored.quotaUsedPercent! >= 100 ||
+        (stored.channel == AccountChannel.muse && stored.quotaUsedPercent! >= 85) ||
+        !AntiBanPolicy.validQuotaSource(stored) ||
+        !AntiBanPolicy.intervalOk(stored, nowMs) ||
         stored.authSource != AuthSource.verified ||
         !stored.authCookieExact) {
       throw StateError('MARK_USED_STOP_ROUND');
+    }
+    if (!AntiBanPolicy.consumeClaimed(reservationToken)) {
+      throw StateError('RESERVATION_NOT_CLAIMED_OR_CONSUMED');
     }
     if (nowMs < stored.lastUsedMs) throw StateError('CLOCK_ROLLBACK');
     return _upsert(
@@ -670,6 +684,7 @@ final class AccountStore {
   Future<AccountRecord> markNeedsAuth(AccountRecord record, int nowMs) => _serialized(() async {
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
+    await _deleteCaptureMarker(stored);
     return _upsert(
       stored.copyWith(
         enabled: false,
@@ -720,13 +735,30 @@ final class AccountStore {
     );
   });
 
+  Future<void> _deleteCaptureMarker(AccountRecord stored) async {
+    final d = descriptorForAccount(stored);
+    if (d != null) await _vault.deleteKind(stored.id, 'cookie:${d.cookieDomain}');
+  }
+
   /// verified 凭据核实:source 自称不作数,vault 须有捕获标记
   /// (captureCookieToVault 原生精确 cookie 捕获后写入并重读核实)。
   Future<void> _requireCaptureMarker(AccountRecord stored) async {
     final descriptor = descriptorForAccount(stored);
     if (descriptor == null) throw StateError('VERIFIED_NO_DESCRIPTOR');
     final marker = await _vault.get(stored.id, 'cookie:${descriptor.cookieDomain}');
-    if (marker == null || !marker.startsWith('native-captured:') || marker.length <= 'native-captured:'.length) {
+    // v2 证据:绑 channel/profile/domain/捕获时刻(10 分钟新鲜窗),
+    // 陈旧/伪造/串号 marker 不得恢复 verified。
+    try {
+      final v = jsonDecode(marker ?? '');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (v is! Map || v['v'] != 2 || v['channel'] != stored.channel.name ||
+          v['profileId'] != stored.profileId || v['domain'] != descriptor.cookieDomain ||
+          v['mask'] is! String || (v['mask'] as String).isEmpty ||
+          v['capturedMs'] is! int || (v['capturedMs'] as int) > now + 60000 ||
+          now - (v['capturedMs'] as int) > 10 * 60 * 1000) {
+        throw StateError('VERIFIED_CAPTURE_MARKER_MISSING');
+      }
+    } on StateError { rethrow; } catch (_) {
       throw StateError('VERIFIED_CAPTURE_MARKER_MISSING');
     }
   }
@@ -796,6 +828,7 @@ final class AccountStore {
   Future<AccountRecord> markProtocolChanged(AccountRecord record, int nowMs) => _serialized(() async {
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
+    await _deleteCaptureMarker(stored);
     return _upsert(
       stored.copyWith(
         enabled: false,

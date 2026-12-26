@@ -142,6 +142,17 @@ abstract final class QuotaFetch {
     return future.whenComplete(() => _inFlight.remove(account.id));
   }
 
+  static Future<void> _clearQuota(AccountStore store, AccountRecord stored, int now) async {
+    try {
+      await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: stored.quotaUpdatedMs, fetchStartedMs: now);
+    } catch (_) {
+      final fresh = (await store.list()).where((a) => a.id == stored.id).firstOrNull;
+      if (fresh != null && fresh.quotaUsedPercent != null) {
+        await store.recordFetchedQuota(fresh, null, expectedQuotaUpdatedMs: fresh.quotaUpdatedMs, fetchStartedMs: now);
+      }
+    }
+  }
+
   static Future<int?> _syncQuota(
     AccountStore store,
     AccountRecord account, {
@@ -154,14 +165,12 @@ abstract final class QuotaFetch {
     if (stored == null || stored.channel != account.channel) {
       throw StateError('额度抓取账号不存在或渠道不符');
     }
-    if (stored.authSource != account.authSource || stored.hasProxy != account.hasProxy) {
-      throw StateError('额度抓取账号快照与落盘不一致,拒绝');
-    }
-    if (stored.authSource != AuthSource.verified || !stored.authCookieExact || !stored.authenticated || stored.needsAuth) {
-      throw StateError('额度抓取只认 cookie 核实且登录有效账号');
-    }
-    if (stored.hasProxy) {
-      throw StateError('代理尚未接线:拒绝直连抓取防出口泄漏');
+    final clearNow = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (stored.authSource != account.authSource || stored.hasProxy != account.hasProxy ||
+        stored.authSource != AuthSource.verified || !stored.authCookieExact || !stored.authenticated || stored.needsAuth ||
+        stored.hasProxy) {
+      await _clearQuota(store, stored, clearNow); // 排除即清,旧缓存不得放行
+      throw StateError('额度抓取排除(快照/未核实/代理),已清额度');
     }
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     if (now > DateTime.now().millisecondsSinceEpoch + 5 * 60 * 1000) {
@@ -169,15 +178,13 @@ abstract final class QuotaFetch {
     }
     if (stored.cooldownUntilMs > now || stored.busyUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
       // 排除停抓同时清旧额度:隔离/冷却期间旧缓存不得放行。
-      try {
-        await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: stored.quotaUpdatedMs, fetchStartedMs: now);
-      } catch (_) {}
+      await _clearQuota(store, stored, now);
       throw StateError('账号冷却/忙碌/隔离中,额度抓取停抓不撞风控');
     }
     final last = _lastFetchMs[stored.id] ?? 0;
     if (last > 0 && now >= last && now - last < minFetchIntervalMs) {
-      // 限频只回新鲜缓存,过期/未知不冒充同步结果。
-      return stored.quotaStale(now) ? null : stored.quotaUsedPercent;
+      if (stored.quotaStale(now)) { await _clearQuota(store, stored, now); return null; }
+      return stored.quotaUsedPercent;
     }
     final expectedStamp = stored.quotaUpdatedMs;
     final t = transport ?? AccountProfileStoreBridge.quotaFetch;
@@ -191,9 +198,7 @@ abstract final class QuotaFetch {
       } finally {
         // 抓取失败清额度(停号落盘后清,防旧快照回写覆盖):
         // 旧新鲜缓存不得继续放行发送(失败即未知)。
-        try {
-          await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
-        } catch (_) {}
+        await _clearQuota(store, stored, now);
       }
       rethrow;
     }
@@ -207,9 +212,7 @@ abstract final class QuotaFetch {
         fresh.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch ||
         AntiBanPolicy.isQuarantined(stored.channel)) {
       // 状态变化排除落盘并清旧额度,防排除后旧缓存仍放行。
-      try {
-        await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
-      } catch (_) {}
+      await _clearQuota(store, stored, now);
       throw StateError('额度抓取期间账号状态变化,结果丢弃');
     }
     final int? used;

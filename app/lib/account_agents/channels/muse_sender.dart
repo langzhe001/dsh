@@ -158,7 +158,11 @@ class MuseStreamAccumulator {
         errHint.contains('captcha') ||
         errHint.contains('banned') ||
         errHint.contains('account_disabled') ||
-        errHint.contains('risk')) {
+        errHint.contains('risk') ||
+        errCode.contains('风控') || errCode.contains('验证码') || errCode.contains('封禁') ||
+        _str(payload['message']).contains('风控') || _str(payload['message']).contains('验证码') ||
+        _str(payload['message']).contains('封禁') || _str(payload['message']).contains('请求过于频繁') ||
+        _str(payload['message']).contains('登录失效')) {
       final msg = _str(payload['message']).isNotEmpty ? _str(payload['message']) : name;
       errorMsg ??= errCode.isEmpty ? msg : '$errCode $msg';
     }

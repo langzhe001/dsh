@@ -328,16 +328,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private fun hasSessionCookie(channel: String, cookie: String): Boolean {
         // 精确 cookie:名精确匹配且值非占位(0/null/deleted/空),
         // 子串形态(x-session-foo/auth_hint/token_count)不算登录。
-        val pairs = cookie.split(";").mapNotNull { part ->
+        // 名大小写敏感精确匹配;重复名取最后值;访客/占位/过短值不算会话。
+        val byName = linkedMapOf<String, String>()
+        for (part in cookie.split(";")) {
             val kv = part.trim().split("=", limit = 2)
-            if (kv.size != 2) return@mapNotNull null
-            val value = kv[1].trim().trim('"')
-            if (value.isEmpty() || value.lowercase() in setOf("0", "null", "undefined", "deleted", "false")) {
-                return@mapNotNull null
-            }
-            kv[0].trim().lowercase() to value
+            if (kv.size != 2) continue
+            byName[kv[0].trim()] = kv[1].trim().trim('"')
         }
-        val names = pairs.map { it.first }.toSet()
+        val names = byName.entries.filter { (_, value) ->
+            value.length >= 8 && value.lowercase() !in setOf("0", "null", "undefined", "deleted", "false", "guest", "anonymous")
+        }.map { it.key }.toSet()
         val exact = when (channel) {
             "xiaodou" -> setOf("sessionid", "sid_tt", "sessionid_ss")
             "cue" -> setOf("cue_session_id")
@@ -927,6 +927,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      * PRE_=提交前(notSubmitted),POST_=已提交,CUE_NEEDS_AUTH=登录失效。
      * 代理未接线由 Dart 侧拒绝发送。未真机联调,实验性。
      */
+    // Cue RPC 停判:非2xx/auth/风险 payload 一律停,绝不第二 RPC 续撞。
+    private fun cueRpcStop(status: Int, body: String, prefix: String): String? {
+        val low = body.lowercase()
+        return when {
+            status == 429 || low.contains("rate_limit") || low.contains("rate limited") || low.contains("请求过于频繁") -> "PRE_${prefix}_HTTP_429"
+            low.contains("captcha") || low.contains("验证码") || low.contains("人机验证") -> "PRE_${prefix}_CAPTCHA"
+            low.contains("account_disabled") || low.contains("banned") || low.contains("封禁") -> "PRE_${prefix}_BANNED"
+            low.contains("risk_control") || low.contains("风控") || low.contains("安全验证") -> "PRE_${prefix}_RISK_CONTROL"
+            status == 401 || status == 403 || low.contains("\"unauthenticated\"") || low.contains("\"permission_denied\"") || low.contains("登录失效") -> if (prefix == "QUOTA") "QUOTA_NEEDS_AUTH" else "CUE_NEEDS_AUTH"
+            status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
+            else -> null
+        }
+    }
+
     private fun cueSend(call: MethodCall, result: MethodChannel.Result) {
         val profileId = call.argument<String>("profileId")
         val accountId = call.argument<String>("accountId")
@@ -961,12 +975,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     cookie, token, "agents.v1.AgentsService/ListAgentsV2",
                     """{"agentsOffset":0,"agentsLimit":100,"channelsOffset":0,"channelsLimit":1}""",
                 )
-                if (listStatus == 429) throw IllegalStateException("PRE_CUE_HTTP_429")
-                if (listStatus == 401 || listStatus == 403 ||
-                    listBody.contains("\"unauthenticated\"") || listBody.contains("\"permission_denied\"")
-                ) {
-                    throw IllegalStateException("CUE_NEEDS_AUTH")
-                }
+                cueRpcStop(listStatus, listBody, "CUE")?.let { throw IllegalStateException(it) }
                 if (listStatus in 200..299) {
                     val agents = org.json.JSONObject(listBody).optJSONArray("agents")
                     var fallback: String? = null
@@ -988,8 +997,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val (initStatus, initBody) = cueRpc(
                         cookie, token, "agents.v1.AgentsService/InitManusAgent", "{}",
                     )
-                    if (initStatus == 429) throw IllegalStateException("PRE_CUE_HTTP_429")
-                    if (initStatus == 401 || initStatus == 403) throw IllegalStateException("CUE_NEEDS_AUTH")
+                    cueRpcStop(initStatus, initBody, "CUE")?.let { throw IllegalStateException(it) }
                     if (initStatus in 200..299) {
                         sessionUid = org.json.JSONObject(initBody).optJSONObject("agent")
                             ?.optString("sessionUid")?.trim()
@@ -1828,14 +1836,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val json = if (binding.channel == "cue") {
                     val token = cueToken(cookie)
                     val (st, body) = cueRpc(cookie, token, "user.v1.UserService/GetAvailableCredits", "{}")
-                    if (st == 429) throw IllegalStateException("PRE_QUOTA_HTTP_429")
-                    if (st == 401 || st == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
-                    if (st in 200..299) {
-                        org.json.JSONObject().put("credits", org.json.JSONObject(body)).toString()
+                    cueRpcStop(st, body, "QUOTA")?.let { throw IllegalStateException(it) }
+                    val credits = org.json.JSONObject(body)
+                    if (credits.length() > 0) {
+                        org.json.JSONObject().put("credits", credits).toString()
                     } else {
+                        // 仅干净 2xx 空结果才第二 RPC;auth/风险/5xx 上面已停。
                         val (st2, body2) = cueRpc(cookie, token, "user.v1.UserService/GetFreeQuota", "{}")
-                        if (st2 == 401 || st2 == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
-                        if (st2 !in 200..299) throw IllegalStateException("PRE_QUOTA_HTTP_$st2")
+                        cueRpcStop(st2, body2, "QUOTA")?.let { throw IllegalStateException(it) }
                         org.json.JSONObject().put("freeQuota", org.json.JSONObject(body2)).toString()
                     }
                 } else {
