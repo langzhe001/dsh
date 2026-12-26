@@ -1,7 +1,7 @@
-// ProfileStore 桥(期1b 诚实改标):当前只是原生 ProfileStore 的
-// 方法通道桥——能建/删/列 profile、捕获 per-profile cookie。
-// 尚未绑定任何 WebView、未实现登录面/profile 绑定视图,不得宣称
-// 「隔离 WebView 已建成」。不支持 MULTI_PROFILE 时整功能关闭(D-9),
+// ProfileStore 桥+登录面(期1b 接线):原生 PlatformView
+// (dsh/account_login_webview)经 WebViewCompat.setProfile 绑定
+// 每账号独占 profile,弹窗同 profile,导航 https 白名单。
+// 不支持 MULTI_PROFILE 时整功能关闭(D-9),
 // 不共享默认 profile 兜底。
 //
 // cookie 无原始返回:原生侧 Keystore 加密落盘,只回 last-4 掩码;
@@ -19,9 +19,35 @@ enum ProfileExistence { bound, absent, unboundOrMismatch }
 abstract final class AccountProfileStoreBridge {
   static const _channel = MethodChannel('dsh/account_profiles');
 
-  /// 诚实标记:WebView 绑定与登录面未建成。
-  static const webViewBound = false;
-  static const loginSurfaceBuilt = false;
+  /// WebView 已绑定 profile、登录面已建成(原生 PlatformView)。
+  /// 真机 canary 未签收前 selectable 仍须执行器注册表核实。
+  static const webViewBound = true;
+  static const loginSurfaceBuilt = true;
+
+  /// 登录面 PlatformView 类型(与原生 LOGIN_VIEW_TYPE 一致)。
+  static const loginViewType = 'dsh/account_login_webview';
+
+  /// 登录面导航白名单:描述符 cookie 域单源;无描述符为空(拒绝加载)。
+  static List<String> allowedHostsFor(AccountRecord account) =>
+      descriptorForAccount(account)?.cookieDomains ?? const [];
+
+  /// 登录面创建参数;门关/gemini/无描述符直接抛,不产出可加载参数。
+  static Map<String, Object?> loginViewParams(AccountRecord account) {
+    AccountChannelGate.require(account.channel);
+    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+    if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
+    final descriptor = descriptorForAccount(account);
+    if (descriptor == null || descriptor.cookieDomains.isEmpty || descriptor.loginUrl.isEmpty) {
+      throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
+    }
+    return {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': account.channel.name,
+      'loginUrl': descriptor.loginUrl,
+      'allowedHosts': descriptor.cookieDomains,
+    };
+  }
 
   static Future<bool> isSupported() async => await _channel.invokeMethod<bool>('isSupported') ?? false;
 

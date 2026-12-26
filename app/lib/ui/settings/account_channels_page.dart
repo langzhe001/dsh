@@ -1,0 +1,454 @@
+// 设置 › 账号渠道:门控(默认全关)+账号 CRUD/启用(抗封确认)+
+// 隔离 profile 登录面+额度板+口令加密导出/导入入口。
+// 凭据只进 vault/原生加密存储,本页不显示任何秘密真值。
+import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../account_agents/channels/channel_adapter.dart';
+import '../../account_agents/gate/account_channel_gate.dart';
+import '../../account_agents/store/account_store.dart';
+import '../../account_agents/store/quota_and_export.dart';
+import '../../account_agents/vault/account_vault.dart';
+import '../../account_agents/webview/account_profiles.dart';
+import '../shell/page_frame.dart';
+import '../theme/app_icons.dart';
+import 'settings_widgets.dart';
+
+const _channelLabels = <AccountChannel, String>{
+  AccountChannel.muse: 'Muse',
+  AccountChannel.hark: 'Hark',
+  AccountChannel.cue: 'Cue / Manus',
+  AccountChannel.xiaodou: '小豆 / 豆包',
+  AccountChannel.dot: 'Dot / ChatGPT(手动)',
+  AccountChannel.custom: '自定义站点',
+  AccountChannel.gemini: 'Gemini(仅手动浏览)',
+  AccountChannel.instinct: 'Instinct(实验)',
+  AccountChannel.grok: 'Grok(实验)',
+};
+
+String _newId(String prefix) {
+  final r = Random.secure();
+  return '$prefix-${List.generate(8, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+}
+
+class AccountChannelsPage extends ConsumerStatefulWidget {
+  const AccountChannelsPage({super.key});
+
+  @override
+  ConsumerState<AccountChannelsPage> createState() => _AccountChannelsPageState();
+}
+
+class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
+  final _store = AccountStore();
+  List<AccountRecord> _accounts = const [];
+  bool? _supported;
+  bool _exportConsent = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_reload());
+  }
+
+  Future<void> _reload() async {
+    try {
+      final accounts = await _store.list();
+      final supported = await AccountProfileStoreBridge.isSupported();
+      if (mounted) {
+        setState(() {
+          _accounts = accounts;
+          _supported = supported;
+          _error = null;
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    }
+  }
+
+  void _snack(String msg) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _guard(Future<void> Function() op) async {
+    try {
+      await op();
+      await _reload();
+    } catch (e) {
+      _snack('$e');
+    }
+  }
+
+  Future<bool> _confirmRisk(AccountRecord account) async {
+    final descriptor = descriptorForAccount(account);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('封号风险确认'),
+        content: Text(
+          '账号「${account.label}」(${_channelLabels[account.channel]})将通过逆向/网页协议自动化。'
+          '风险等级:${descriptor?.riskLevel ?? '未知'}。\n\n'
+          '请只用小号,主号不要进此工具。命中风控将停号冷却,不换号继续撞。确认后才可启用。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('我已确认风险')),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  Future<void> _toggleEnabled(AccountRecord account, bool enabled) => _guard(() async {
+    if (enabled && account.riskAcknowledgedMs <= 0) {
+      if (!await _confirmRisk(account)) return;
+      account = await _store.acknowledgeRisk(account, DateTime.now().millisecondsSinceEpoch);
+    }
+    if (enabled && !account.authenticated) {
+      _snack('尚未登录确认:先点「登录」在隔离 profile 内登录,再确认登录态');
+      return;
+    }
+    await _store.setEnabled(account, enabled);
+  });
+
+  Future<void> _addAccount() async {
+    var channel = AccountChannel.muse;
+    final label = TextEditingController();
+    final origin = TextEditingController();
+    final proxy = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setLocal) => AlertDialog(
+          title: const Text('添加账号'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<AccountChannel>(
+                  initialValue: channel,
+                  decoration: const InputDecoration(labelText: '渠道'),
+                  items: [
+                    for (final c in AccountChannel.values)
+                      DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
+                  ],
+                  onChanged: (v) => setLocal(() => channel = v ?? channel),
+                ),
+                TextField(controller: label, decoration: const InputDecoration(labelText: '备注名')),
+                if (channel == AccountChannel.custom)
+                  TextField(
+                    controller: origin,
+                    decoration: const InputDecoration(labelText: '站点 origin,如 https://example.com'),
+                  ),
+                TextField(
+                  controller: proxy,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '代理(可选,加密存 vault)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('添加')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    await _guard(() async {
+      final id = _newId('acct');
+      final record = AccountRecord(
+        id: id,
+        channel: channel,
+        label: label.text.trim().isEmpty ? _channelLabels[channel]! : label.text.trim(),
+        profileId: _newId('profile'),
+        proxyUrl: proxy.text.trim().isEmpty ? null : proxy.text.trim(),
+        customSiteOrigin: channel == AccountChannel.custom ? origin.text.trim() : null,
+        createdMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      await _store.upsert(record);
+      _snack('已添加(默认停用):打开对应渠道开关后点「登录」');
+    });
+  }
+
+  Future<void> _login(AccountRecord account) async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => AccountLoginPage(account: account)));
+    await _reload();
+  }
+
+  Future<void> _delete(AccountRecord account) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除账号'),
+        content: Text('删除「${account.label}」的凭据、隔离 profile、媒体与记录?不可恢复。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('删除')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _guard(() async {
+      final receipt = await AccountDeletionService(store: _store, vault: AccountVault()).delete(account);
+      _snack(receipt.complete ? '已完整删除' : '未完整删除:${receipt.errors.join(';')}');
+    });
+  }
+
+  Future<String?> _passwordDialog(String title) {
+    final controller = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: controller,
+          obscureText: true,
+          decoration: const InputDecoration(labelText: '口令(至少 8 位)'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, controller.text), child: const Text('确定')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _export() => _guard(() async {
+    final password = await _passwordDialog('加密导出账号(不含凭据)');
+    if (password == null || password.length < 8) return;
+    final exported = await EncryptedExport.exportAccounts(_accounts, password);
+    await Clipboard.setData(ClipboardData(text: exported));
+    _snack('已复制加密导出到剪贴板');
+  });
+
+  Future<void> _import() => _guard(() async {
+    final controller = TextEditingController();
+    final pasted = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('导入账号'),
+        content: TextField(controller: controller, maxLines: 4, decoration: const InputDecoration(labelText: '粘贴加密导出')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, controller.text), child: const Text('下一步')),
+        ],
+      ),
+    );
+    if (pasted == null || pasted.trim().isEmpty) return;
+    final password = await _passwordDialog('导入口令');
+    if (password == null || password.isEmpty) return;
+    final preview = await EncryptedExport.previewImport(pasted.trim(), password);
+    if (!mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('导入预览'),
+        content: Text(
+          '${preview.records.length} 个账号:${preview.records.map((r) => r.label).join('、')}\n${preview.warnings.join('\n')}',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('导入')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await EncryptedExport.commitImport(preview, newProfileId: (_) => _newId('profile'));
+    _snack('已导入(默认停用,须重新登录)');
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final switches = ref.watch(accountChannelGateProvider);
+    final gate = ref.read(accountChannelGateProvider.notifier);
+    final quota = QuotaBoard.board(_accounts);
+    return AppPage.list(
+      title: '账号渠道',
+      children: [
+        if (_error != null)
+          SettingsSection(title: '错误', children: [ListTile(title: Text(_error!))]),
+        SettingsSection(
+          title: '网络门(默认全关)',
+          footer: const Text('总开关与对应渠道开关同时打开才会连接。关=零请求、不读缓存。只用小号,主号不要进此工具。'),
+          children: [
+            SettingsSwitchTile(
+              icon: AppIcons.privacy,
+              title: '账号渠道总开关',
+              subtitle: _supported == false ? '本机 WebView 不支持多 profile,隔离登录不可用' : '默认关闭',
+              value: switches.master,
+              onChanged: switches.loaded ? (v) => unawaited(_guard(() => gate.setMaster(v))) : null,
+            ),
+            for (final c in AccountChannel.values)
+              SettingsSwitchTile(
+                icon: AppIcons.browser,
+                title: _channelLabels[c]!,
+                subtitle: channelDescriptors[c]?.riskLevel ?? '',
+                value: switches.channels.contains(c),
+                onChanged: switches.loaded && switches.master
+                    ? (v) => unawaited(_guard(() => gate.setChannel(c, v)))
+                    : null,
+              ),
+          ],
+        ),
+        SettingsSection(
+          title: '账号',
+          footer: const Text('每账号独占隔离 profile,不共享。启用须先确认封号风险并完成登录确认。'),
+          children: [
+            for (var i = 0; i < _accounts.length; i++)
+              ListTile(
+                title: Text(_accounts[i].label),
+                subtitle: Text(
+                  '${_channelLabels[_accounts[i].channel]} · '
+                  '${_accounts[i].needsAuth ? '需重新登录' : _accounts[i].authenticated ? '已登录' : '未登录'} · '
+                  '额度已用 ${quota[i] == null ? '未知/门关' : '${quota[i]!.usedPercent}%(缓存)'}'
+                  '${_accounts[i].hasProxy ? ' · 代理已配' : ''}',
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextButton(onPressed: () => unawaited(_login(_accounts[i])), child: const Text('登录')),
+                    Switch(
+                      value: _accounts[i].enabled,
+                      onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v)),
+                    ),
+                    IconButton(icon: const Icon(AppIcons.delete), onPressed: () => unawaited(_delete(_accounts[i]))),
+                  ],
+                ),
+              ),
+            ListTile(
+              leading: const Icon(AppIcons.add),
+              title: const Text('添加账号'),
+              onTap: () => unawaited(_addAccount()),
+            ),
+          ],
+        ),
+        SettingsSection(
+          title: '额度板',
+          footer: const Text('本地缓存百分比,非实时抓取;门关不供数。85% 警告、100% 停号、未知按 50% 估。'),
+          children: [
+            for (var i = 0; i < _accounts.length; i++)
+              ListTile(
+                title: Text(_accounts[i].label),
+                trailing: Text(quota[i] == null ? '—' : '${quota[i]!.usedPercent}%'),
+              ),
+            if (_accounts.isEmpty) const ListTile(title: Text('暂无账号')),
+          ],
+        ),
+        SettingsSection(
+          title: '加密导出 / 导入',
+          footer: const Text('默认关。导出不含任何凭据,口令加密;导入后须重新登录并确认风险。'),
+          children: [
+            SettingsSwitchTile(
+              icon: AppIcons.share,
+              title: '允许加密导出/导入',
+              subtitle: '默认关闭',
+              value: _exportConsent,
+              onChanged: (v) => unawaited(
+                _guard(() async {
+                  await EncryptedExport.setExportConsent(v);
+                  if (mounted) setState(() => _exportConsent = v);
+                }),
+              ),
+            ),
+            ListTile(title: const Text('加密导出(复制到剪贴板)'), onTap: _exportConsent ? () => unawaited(_export()) : null),
+            ListTile(title: const Text('导入'), onTap: _exportConsent ? () => unawaited(_import()) : null),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 隔离 profile 登录面:原生 PlatformView 绑 profile,导航白名单;
+/// 登录后点「确认登录态」捕获 cookie(原生加密,只回掩码)并置认证。
+class AccountLoginPage extends StatefulWidget {
+  const AccountLoginPage({super.key, required this.account});
+  final AccountRecord account;
+
+  @override
+  State<AccountLoginPage> createState() => _AccountLoginPageState();
+}
+
+class _AccountLoginPageState extends State<AccountLoginPage> {
+  final _store = AccountStore();
+  String? _error;
+  Map<String, Object?>? _params;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_prepare());
+  }
+
+  Future<void> _prepare() async {
+    try {
+      if (!await AccountProfileStoreBridge.isSupported()) {
+        throw StateError('本机 WebView 不支持多 profile,隔离登录不可用(不共享 profile 兜底)');
+      }
+      await AccountProfileStoreBridge.create(widget.account);
+      final params = AccountProfileStoreBridge.loginViewParams(widget.account);
+      if (mounted) setState(() => _params = params);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    }
+  }
+
+  Future<void> _confirmLogin() async {
+    setState(() => _busy = true);
+    try {
+      final descriptor = descriptorForAccount(widget.account);
+      if (descriptor != null &&
+          const {AccountChannel.muse, AccountChannel.hark, AccountChannel.cue, AccountChannel.xiaodou}.contains(
+            widget.account.channel,
+          )) {
+        await AccountProfileStoreBridge.captureCookieToVault(
+          account: widget.account,
+          url: descriptor.loginUrl,
+          vault: AccountVault(),
+        );
+      }
+      if (widget.account.needsAuth) {
+        await _store.recoverAuth(widget.account, loginConfirmed: true);
+      } else {
+        await _store.confirmFirstAuth(widget.account, loginConfirmed: true);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录态已确认(仍停用,回列表手动启用)')));
+        Navigator.of(context).pop();
+      }
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('登录 · ${widget.account.label}'),
+        actions: [
+          TextButton(onPressed: _busy || _params == null ? null : () => unawaited(_confirmLogin()), child: const Text('确认登录态')),
+        ],
+      ),
+      body: _error != null
+          ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!)))
+          : _params == null
+          ? const Center(child: CircularProgressIndicator())
+          : AndroidView(
+              viewType: AccountProfileStoreBridge.loginViewType,
+              creationParams: _params,
+              creationParamsCodec: const StandardMessageCodec(),
+            ),
+    );
+  }
+}

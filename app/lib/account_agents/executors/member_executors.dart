@@ -1,0 +1,45 @@
+// 成员执行器注册表(期2 接线):externalApi/dshBackend/账号渠道
+// 发送执行器在此注册,注册表为 selectable 的唯一就绪事实源——
+// 调用方声称就绪不作数,未注册成员 selectable 恒 false。
+// 骨架:接口+注册+派发已通;逐渠道私有协议发送未联调前
+// 不得注册账号渠道执行器冒充接通(D-10/D-16)。
+import '../registry/account_registry.dart' show MemberKind;
+
+/// 一轮成员发送结果:文本或抛错;提交三态由渠道层判定。
+typedef MemberSend = Future<String> Function(String prompt);
+
+class MemberExecutor {
+  const MemberExecutor({required this.id, required this.kind, required this.send});
+  final String id;
+  final MemberKind kind;
+  final MemberSend send;
+}
+
+abstract final class MemberExecutorRegistry {
+  static final _executors = <String, MemberExecutor>{};
+
+  static String _key(String id, MemberKind kind) => '${kind.name}:$id';
+
+  /// 注册执行器;hiveSeat 不自动化,拒绝注册。
+  static void register(MemberExecutor executor) {
+    if (executor.kind == MemberKind.hiveSeat) throw StateError('HIVE_SEAT_NO_EXECUTOR');
+    if (executor.id.isEmpty) throw ArgumentError('EXECUTOR_ID_EMPTY');
+    _executors[_key(executor.id, executor.kind)] = executor;
+  }
+
+  static void unregister(String id, MemberKind kind) => _executors.remove(_key(id, kind));
+
+  static bool isReady(String id, MemberKind kind) => _executors.containsKey(_key(id, kind));
+
+  static Set<String> readyIds(MemberKind kind) => {
+    for (final e in _executors.values)
+      if (e.kind == kind) e.id,
+  };
+
+  /// 派发一轮发送;未注册直接抛,不静默降级到其他成员。
+  static Future<String> dispatch(String id, MemberKind kind, String prompt) {
+    final executor = _executors[_key(id, kind)];
+    if (executor == null) throw StateError('EXECUTOR_NOT_REGISTERED:$id');
+    return executor.send(prompt);
+  }
+}

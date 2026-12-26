@@ -461,9 +461,11 @@ final class ApprovalQueue {
 class ResolvedTarget {
   const ResolvedTarget(this.member, this.reservation);
   final RegistryMember member;
-  final AccountReservation reservation;
+
+  /// 账号成员的抗封预留;externalApi/dshBackend 无账号预留为 null。
+  final AccountReservation? reservation;
   String get id => member.id;
-  bool release() => AntiBanPolicy.releaseReservation(reservation.token);
+  bool release() => reservation == null || AntiBanPolicy.releaseReservation(reservation!.token);
 }
 
 abstract final class Orchestrator {
@@ -478,7 +480,8 @@ abstract final class Orchestrator {
   }) {
     final dropped = [
       for (final m in members)
-        if (m.kind != MemberKind.accountChannel) '${m.id}:${m.kind.name}:executor_not_wired',
+        if (m.kind != MemberKind.accountChannel && !m.selectable(nowMs))
+          '${m.id}:${m.kind.name}:executor_not_wired',
     ];
     return (targets: resolveTargets(members, nowMs, stickyByChannel: stickyByChannel), dropped: dropped);
   }
@@ -539,6 +542,15 @@ abstract final class Orchestrator {
       );
       if (picked == null) continue;
       out.add(ResolvedTarget(entry.value.firstWhere((m) => m.id == picked.$1.id), picked.$2));
+    }
+    // externalApi/dshBackend:执行器就绪即可选,无抗封预留;同 id 去重。
+    final seenExternal = <String>{};
+    for (final m in members) {
+      if ((m.kind == MemberKind.externalApi || m.kind == MemberKind.dshBackend) &&
+          m.selectable(nowMs) &&
+          seenExternal.add(m.id)) {
+        out.add(ResolvedTarget(m, null));
+      }
     }
     return out;
   }

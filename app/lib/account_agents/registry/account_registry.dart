@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import '../gate/account_channel_gate.dart';
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
+import '../executors/member_executors.dart';
 import '../webview/account_profiles.dart';
 
 enum MemberKind { accountChannel, externalApi, dshBackend, hiveSeat }
@@ -52,7 +53,11 @@ class RegistryMember {
   /// (启用/风险确认/认证/非忙/非冷却/额度未耗尽)。
   /// gemini 仅手动浏览,永不自动化选用。
   bool selectable(int nowMs) =>
-      kind == MemberKind.accountChannel &&
+      // externalApi/dshBackend:执行器注册表核实就绪即可选(无账号门);
+      // hiveSeat 永不自动化选用。
+      (kind == MemberKind.externalApi || kind == MemberKind.dshBackend
+          ? executorReady
+          : kind == MemberKind.accountChannel &&
       executorReady &&
       channel != null &&
       channel != AccountChannel.gemini &&
@@ -66,12 +71,12 @@ class RegistryMember {
           (AccountStore.validCustomOrigin(account!.customSiteOrigin) &&
               AccountChannelGate.allowsCustomOrigin(account!.customSiteOrigin))) &&
       AccountChannelGate.allows(channel!) &&
-      AntiBanPolicy.usable(account!, nowMs);
+      AntiBanPolicy.usable(account!, nowMs));
 }
 
 abstract final class AccountRegistry {
-  /// executorReadyIds 须经核实:WebView 未绑定时一律不算就绪,
-  /// 调用方声称就绪不作数(webViewBound 为唯一事实源,不可传参伪造)。
+  /// executorReady 只认执行器注册表核实+WebView 已绑定;
+  /// executorReadyIds 为旧签名保留,调用方声称就绪不作数。
   static List<RegistryMember> fromAccounts(List<AccountRecord> accounts, {Set<String> executorReadyIds = const {}}) => [
     for (final a in accounts)
       RegistryMember._(
@@ -80,7 +85,21 @@ abstract final class AccountRegistry {
         label: a.label,
         channel: a.channel,
         account: a,
-        executorReady: AccountProfileStoreBridge.webViewBound && executorReadyIds.contains(a.id),
+        executorReady:
+            AccountProfileStoreBridge.webViewBound && MemberExecutorRegistry.isReady(a.id, MemberKind.accountChannel),
       ),
+  ];
+
+  /// externalApi/dshBackend 成员:executorReady 只认注册表核实,
+  /// 调用方声称不作数。entries=(id,kind,label),kind 限两类。
+  static List<RegistryMember> fromExternalMembers(List<({String id, MemberKind kind, String label})> entries) => [
+    for (final e in entries)
+      if (e.kind == MemberKind.externalApi || e.kind == MemberKind.dshBackend)
+        RegistryMember._(
+          id: e.id,
+          kind: e.kind,
+          label: e.label,
+          executorReady: MemberExecutorRegistry.isReady(e.id, e.kind),
+        ),
   ];
 }

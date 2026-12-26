@@ -46,6 +46,7 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import '../update/update_tiles.dart' show UpdateBadge;
 import 'about_page.dart';
+import 'account_channels_page.dart';
 import 'appearance/appearance_page.dart';
 import 'background_guide_page.dart';
 import 'chat_text_size_tile.dart';
@@ -156,6 +157,13 @@ class SettingsScreen extends ConsumerWidget {
               tint: SettingsHues.ai,
               spot: SettingsIndex.entry(SettingsPageId.models),
               onTap: () => _push(context, const ProvidersPage()),
+            ),
+            SettingsTile(
+              icon: AppIcons.browser,
+              tint: SettingsHues.ai,
+              title: '账号渠道',
+              subtitle: '隔离 profile 登录、抗封选号、额度板(默认全关)',
+              onTap: () => _push(context, const AccountChannelsPage()),
             ),
             SettingsTile(
               icon: AppIcons.engine,

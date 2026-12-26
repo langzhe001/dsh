@@ -1,14 +1,32 @@
 package io.github.ccch1mneyyy.dsh_app.account_agents
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.net.http.SslError
+import android.os.Message
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.TextView
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMessageCodec
+import io.flutter.plugin.platform.PlatformView
+import io.flutter.plugin.platform.PlatformViewFactory
 import java.net.URI
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -17,8 +35,9 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * ProfileStore 桥(期1b 诚实改标):仅原生 ProfileStore 方法通道,
- * 未绑定 WebView、未实现登录面。每账号独占 profile,不支持
+ * ProfileStore 桥+登录面(期1b 接线):原生 PlatformView WebView
+ * 经 WebViewCompat.setProfile 绑定每账号独占 profile,弹窗同
+ * profile,导航 https 白名单,不支持
  * MULTI_PROFILE 的设备 fail-closed 整功能关闭(D-9),禁止共享
  * 默认 profile 兜底。
  *
@@ -34,6 +53,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
         methods = MethodChannel(binding.binaryMessenger, CHANNEL).also { it.setMethodCallHandler(this) }
+        binding.platformViewRegistry.registerViewFactory(
+            LOGIN_VIEW_TYPE,
+            object : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+                override fun create(context: Context, viewId: Int, args: Any?): PlatformView =
+                    AccountLoginView(context, args as? Map<*, *>)
+            },
+        )
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -277,6 +303,119 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     companion object {
         const val CHANNEL = "dsh/account_profiles"
+        const val LOGIN_VIEW_TYPE = "dsh/account_login_webview"
         private const val COOKIE_KEY_ALIAS = "account_agents_cookie_key_v1"
+    }
+}
+
+/**
+ * 隔离登录面:创建参数 profileId/accountId/channel/loginUrl/allowedHosts。
+ * fail-closed:不支持 MULTI_PROFILE、绑定不符、登录域不在白名单
+ * 一律只显示拒绝文案、零加载,绝不回退默认 profile。
+ * 弹窗(window.open)子 WebView 同 profile 同白名单;下载拒绝;
+ * SSL 错误取消;导航仅 https 且主机为白名单精确或其子域。
+ */
+private class AccountLoginView(
+    private val context: Context,
+    args: Map<*, *>?,
+) : PlatformView {
+    private val container = FrameLayout(context)
+    private var webView: WebView? = null
+    private val children = mutableListOf<WebView>()
+
+    init {
+        val profileId = args?.get("profileId") as? String
+        val accountId = args?.get("accountId") as? String
+        val channel = args?.get("channel") as? String
+        val loginUrl = args?.get("loginUrl") as? String
+        @Suppress("UNCHECKED_CAST")
+        val allowedHosts = (args?.get("allowedHosts") as? List<String>)
+            ?.map { it.lowercase().trim() }?.filter { it.isNotEmpty() }?.distinct() ?: emptyList()
+        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        val boundRaw = if (profileId == null) null else
+            context.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
+                .getString(profileId, null)
+        val parts = boundRaw?.split("\u0000")
+        val bindingOk = parts != null && parts.size == 3 && parts[0] == accountId &&
+            parts[1] == channel && channel != "gemini"
+        val loginHost = try { URI(loginUrl ?: "").host?.lowercase() } catch (e: Exception) { null }
+        val urlOk = loginUrl != null && loginUrl.startsWith("https://") && loginHost != null &&
+            allowedHosts.any { loginHost == it || loginHost.endsWith(".$it") }
+        if (!supported || profileId == null || !bindingOk || !urlOk || allowedHosts.isEmpty()) {
+            container.addView(TextView(context).apply {
+                text = "隔离登录不可用:设备不支持多 profile、账号绑定不符或登录域不在白名单。已拒绝加载,不会使用共享 profile。"
+                setPadding(48, 48, 48, 48)
+            })
+        } else {
+            val wv = makeWebView(profileId!!, allowedHosts)
+            webView = wv
+            container.addView(wv, FrameLayout.LayoutParams(-1, -1))
+            wv.loadUrl(loginUrl!!)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun makeWebView(profileId: String, allowedHosts: List<String>): WebView {
+        val wv = WebView(context)
+        // 必须在任何加载前绑定 profile,否则落默认 profile 串号。
+        WebViewCompat.setProfile(wv, profileId)
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = false
+            safeBrowsingEnabled = true
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        wv.setDownloadListener { _, _, _, _, _ -> /* 下载一律拒绝 */ }
+        wv.webViewClient = object : WebViewClient() {
+            private fun allowed(url: String?): Boolean {
+                val uri = try { URI(url ?: "") } catch (e: Exception) { return false }
+                val host = uri.host?.lowercase() ?: return false
+                return uri.scheme == "https" && uri.userInfo == null &&
+                    allowedHosts.any { host == it || host.endsWith(".$it") }
+            }
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                !allowed(request.url.toString())
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (!allowed(url)) view.stopLoading()
+            }
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                handler.cancel()
+            }
+        }
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message,
+            ): Boolean {
+                if (!isUserGesture) return false
+                // 弹窗同 profile:子 WebView 绑同一 profileId,同白名单。
+                val child = makeWebView(profileId, allowedHosts)
+                children.add(child)
+                container.addView(child, FrameLayout.LayoutParams(-1, -1))
+                val transport = resultMsg.obj as WebView.WebViewTransport
+                transport.webView = child
+                resultMsg.sendToTarget()
+                return true
+            }
+            override fun onCloseWindow(window: WebView) {
+                container.removeView(window)
+                children.remove(window)
+                window.destroy()
+            }
+        }
+        return wv
+    }
+
+    override fun getView(): View = container
+
+    override fun dispose() {
+        for (c in children) { container.removeView(c); c.destroy() }
+        children.clear()
+        webView?.let { container.removeView(it); it.destroy() }
+        webView = null
     }
 }
