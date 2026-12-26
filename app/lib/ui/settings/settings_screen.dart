@@ -13,6 +13,7 @@ import '../../state/models_state.dart';
 import '../../state/connection_state.dart';
 import '../../state/engine_settings_state.dart';
 import '../../state/features_state.dart';
+import '../../state/harness_agents_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/plugins_state.dart';
 import '../../state/sessions_state.dart';
@@ -34,6 +35,7 @@ import '../plugins/native/native_settings_items.dart';
 import '../plugins/plugins_screen.dart';
 import '../plugins/seats/plugin_settings_tiles.dart';
 import '../plugins/seats/seat_probe.dart';
+import '../agents/harness_agents_page.dart';
 import '../providers/providers_page.dart';
 import '../remote/agents_page.dart';
 import '../remote/host_status.dart';
@@ -155,13 +157,21 @@ class SettingsScreen extends ConsumerWidget {
               spot: SettingsIndex.entry(SettingsPageId.models),
               onTap: () => _push(context, const ProvidersPage()),
             ),
+            SettingsTile(
+              icon: AppIcons.engine,
+              tint: SettingsHues.ai,
+              title: '智能体中心',
+              subtitle: '智能体列表、蜂巢、记忆、定时任务',
+              value: text(ref.watch(harnessAgentsProvider).current?.name),
+              onTap: () => _push(context, const HarnessAgentsPage()),
+            ),
             // Which agent chats run on, and everything about the others.
             SettingsTile(
               icon: AppIcons.engine,
               tint: SettingsHues.ai,
               spot: Spots.agents,
               value: text(switch (ref.watch(activeAgentBackendProvider)) {
-                null => l10n.agentBackendDsh,
+                null => '通用智能体',
                 final id =>
                   ref.watch(agentBackendsProvider).value?.backends.where((b) => b.id == id).firstOrNull?.label,
               }),
@@ -416,12 +426,12 @@ class _SettingsOverviewState extends ConsumerState<SettingsOverview> {
       hostLink = link.label;
     } else if (selection != null) {
       leading = const OverviewGlyph(AppIcons.providers);
-      title = group?.name ?? selection.provider;
-      subtitle = '默认模型 · ${model?.name ?? selection.model}';
+      title = ref.watch(harnessAgentsProvider).current?.name ?? '主智能体';
+      subtitle = '当前渠道 · ${group?.name ?? selection.provider} · ${model?.name ?? selection.model}';
     } else {
       leading = const OverviewGlyph(AppIcons.providers);
-      title = '模型渠道';
-      subtitle = '未配置 · 点按添加渠道';
+      title = ref.watch(harnessAgentsProvider).current?.name ?? '主智能体';
+      subtitle = '未配置渠道 · 点按选择渠道';
     }
     final dsh = runtime.status.dshVersion;
     // The card is 模型渠道's way in (its title is the current channel).
@@ -433,8 +443,8 @@ class _SettingsOverviewState extends ConsumerState<SettingsOverview> {
         subtitle: Text(subtitle, style: warn ? TextStyle(color: colors.warning) : null),
         semanticLabel: hostLink != null
             ? l10n.hubSettingsHostSemantics(title, hostLink)
-            : '当前渠道 $title，$subtitle',
-        onTap: () => _push(hostLink != null ? const RemoteScreen() : const ProvidersPage()),
+            : '当前智能体 $title，$subtitle',
+        onTap: () => _push(hostLink != null ? const RemoteScreen() : const HarnessAgentsPage()),
         footer: OverviewFooter(
                 tone: engine.tone,
                 text: [l10n.hubSettingsEngine, engine.label, if (dsh != null) 'DSH $dsh'].join(' · '),
