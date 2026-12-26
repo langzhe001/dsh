@@ -13,6 +13,7 @@
 // TurnOutcome 三态:composer 缺失/登录墙/验证码=notSubmitted,
 // 点击后超时=submitted,点击结果未知=unknown,一律不重发。
 // 诚实标注:未真机联调,实验性;站点改版选择器即断。
+import 'dart:convert';
 import 'package:flutter/services.dart' show PlatformException;
 
 import '../executors/member_executors.dart';
@@ -137,6 +138,17 @@ abstract final class DomSender {
     if (text.trim().isEmpty) {
       throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);
     }
+    // 200 结构化错误 JSON 当文本返回:整段为含 error/非零 code
+    // 的 JSON 对象才停号,正常 JSON 回复(code 0/200/无错误字段)放行。
+    try {
+      final v = jsonDecode(text.trim());
+      if (v is Map) {
+        final kind = ChannelFlow.structuredErrorKind(v.cast<String, dynamic>());
+        if (kind != null) {
+          throw DomSendException('DOM 结构化错误体', outcome: TurnOutcome.submitted, kind: kind);
+        }
+      }
+    } on DomSendException { rethrow; } catch (_) {}
     return text.trim();
   }
 
@@ -185,12 +197,15 @@ abstract final class DomSender {
       if (block != null) {
         throw DomSendException('启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       return await sendOnce(account, prompt, transport: transport);
     } on DomSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
+      AntiBanPolicy.endInFlight(reservation.token);
+      try { await store.clearBusy(account, expectedBusyUntilMs: now + 660000); } catch (_) {}
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }

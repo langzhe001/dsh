@@ -698,7 +698,7 @@ final class AccountStore {
         !stored.authCookieExact) {
       throw StateError('MARK_USED_STOP_ROUND');
     }
-    if (!AntiBanPolicy.isClaimed(reservationToken)) {
+    if (!AntiBanPolicy.isClaimed(reservationToken) || AntiBanPolicy.isConsumedClaimed(reservationToken)) {
       throw StateError('RESERVATION_NOT_CLAIMED_OR_CONSUMED');
     }
     if (nowMs < stored.lastUsedMs) throw StateError('CLOCK_ROLLBACK');
@@ -708,6 +708,15 @@ final class AccountStore {
     );
     AntiBanPolicy.consumeClaimed(reservationToken); // 落盘成功才烧 token,失败可重试
     return used;
+  });
+
+  /// 清 busy CAS:成功/终态后清忙保留 lastUsed 间隔;只清自己
+  /// markUsed 写下的 busyUntil,不得清他人新占。
+  Future<void> clearBusy(AccountRecord record, {required int expectedBusyUntilMs}) => _serialized(() async {
+    final stored = await _bound(record);
+    if (stored.busyUntilMs != expectedBusyUntilMs || stored.busyUntilMs == 0) return;
+    await _upsert(stored.copyWith(busyUntilMs: 0, proxyUrl: null, hasProxy: stored.hasProxy),
+        trustedTransition: true);
   });
 
   Future<AccountRecord> markNeedsAuth(AccountRecord record, int nowMs) => _serialized(() async {

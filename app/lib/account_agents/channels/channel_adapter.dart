@@ -300,25 +300,74 @@ abstract final class ChannelFlow {
     return ChannelErrorKind.unknown;
   }
 
-  /// 2xx 结构化错误体分类:只认 error/code/status 字段,
-  /// 正文/message 文本不参与(防正常回复谈验证码被误停)。
+  /// 统一结构停号分类(200 body):只认结构字段 error/code/
+  /// error_code/status/type/success,不扫正文/message(防正常回复
+  /// 谈验证码误停)。成功码 0/200 白名单;字符串数字码安全解析
+  /// 不强转崩;未知结构错误一律 protocolChanged 停号,不落
+  /// network/unknown 被 persistStop 放行。
+  static int? _numCode(Object? v) => v is num ? v.toInt() : (v is String ? int.tryParse(v.trim()) : null);
+  static bool _successCode(Object? v) {
+    final n = _numCode(v);
+    return n == 0 || n == 200 || v == true;
+  }
+
   static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
-    final err = body['error'];
-    String hint = '';
+    final hints = <String>[];
     int? status;
-    if (err is Map) {
-      hint = '${err['code'] ?? ''} ${err['type'] ?? ''} ${err['status'] ?? ''}';
-      status = err['status'] is num ? (err['status'] as num).toInt() : (err['code'] is num ? (err['code'] as num).toInt() : null);
-    } else if (err is String && err.isNotEmpty) {
-      hint = err;
-    } else if (body['code'] != null && body['code'] != 0 && body['code'] != '0') {
-      hint = '${body['code']} ${body['error_code'] ?? ''}';
-      status = (body['code'] as num?)?.toInt();
-    } else {
-      return null;
+    var hasError = false;
+    void addField(Object? v) {
+      if (v == null) return;
+      if (v is Map) {
+        for (final k in ['code', 'error_code', 'errorCode', 'type', 'status', 'name']) {
+          addField(v[k]);
+        }
+        return;
+      }
+      if (v is bool) { if (v) hasError = true; return; }
+      final text = '$v'.trim();
+      if (text.isEmpty || _successCode(v)) return;
+      hasError = true;
+      hints.add(text);
+      status ??= _numCode(v);
     }
-    final kind = classify(status, hint);
-    return kind == ChannelErrorKind.unknown ? ChannelErrorKind.protocolChanged : kind;
+    if (body['success'] == false || body['ok'] == false) hasError = true;
+    addField(body['error']);
+    for (final k in ['error_code', 'errorCode', 'status', 'type']) {
+      // type 单独出现只认错误形态值,普通事件 type 不误停。
+      if (k == 'type') {
+        final t = '${body[k] ?? ''}'.toLowerCase();
+        if (t.contains('error') || t.contains('fail')) addField(body[k]);
+      } else {
+        addField(body[k]);
+      }
+    }
+    if (!_successCode(body['code'])) addField(body['code']);
+    if (!hasError) return null;
+    final kind = classify(status, hints.join(' '));
+    if (kind != ChannelErrorKind.unknown && kind != ChannelErrorKind.network) return kind;
+    // 裸数字状态:401/403 auth、429 限流、426 协议;其余结构
+    // 错误(含 5xx)按协议变更停号,恢复路径人工核对。
+    if (status == 401 || status == 403) return ChannelErrorKind.auth;
+    if (status == 429) return ChannelErrorKind.rateLimited;
+    return ChannelErrorKind.protocolChanged;
+  }
+
+  /// 错误类优先级合并:封号>验证码>限流>风控>额度>auth>协议>
+  /// unknown>network。先到通用错误不得掩盖后到具体停号类,
+  /// 合并只升不降。
+  static ChannelErrorKind mergeKind(ChannelErrorKind a, ChannelErrorKind b) {
+    const rank = {
+      ChannelErrorKind.banned: 8,
+      ChannelErrorKind.captcha: 7,
+      ChannelErrorKind.rateLimited: 6,
+      ChannelErrorKind.riskControl: 5,
+      ChannelErrorKind.quotaExhausted: 4,
+      ChannelErrorKind.auth: 3,
+      ChannelErrorKind.protocolChanged: 2,
+      ChannelErrorKind.unknown: 1,
+      ChannelErrorKind.network: 0,
+    };
+    return (rank[a] ?? 0) >= (rank[b] ?? 0) ? a : b;
   }
 
   /// 错误落到账号:封号禁用+NeedsAuth,风控冷却,auth 清认证+NeedsAuth。
@@ -341,16 +390,9 @@ abstract final class ChannelFlow {
     String bodyHint,
     int nowMs,
   ) async {
-    final kind = classify(statusCode, bodyHint);
-    return switch (kind) {
-      ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, nowMs),
-      ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, nowMs),
-      ChannelErrorKind.rateLimited ||
-      ChannelErrorKind.captcha ||
-      ChannelErrorKind.quotaExhausted ||
-      ChannelErrorKind.riskControl => store.recordRiskHit(account, nowMs),
-      _ => account,
-    };
+    await persistStop(store, account, classify(statusCode, bodyHint));
+    final fresh = (await store.list()).where((a) => a.id == account.id).firstOrNull;
+    return fresh ?? account;
   }
 
   /// 原生错误串分类:HTTP_429/WS_HANDSHAKE_429/封禁/验证码/风控
@@ -407,7 +449,7 @@ abstract final class ChannelFlow {
   }) async {
     if (kind == ChannelErrorKind.network || kind == ChannelErrorKind.unknown) return;
     String? token;
-    try { token = await AntiBanPolicy.quarantineChannel(account.channel); } catch (_) {
+    try { token = await AntiBanPolicy.quarantineChannelToken(account.channel); } catch (_) {
       // 隔离落盘失败内存隔离已保留;仍尝试停号落盘,不掩盖原错误/partial。
     }
     try {
@@ -424,8 +466,11 @@ abstract final class ChannelFlow {
     } catch (_) {
       return; // 隔离保留 fail-closed,原异常(含 partial/审批)由调用方重抛
     }
-    // 停号已落盘:清本渠道隔离(含崩溃恢复的无主令牌对账)。
-    try { await AntiBanPolicy.clearQuarantineChannel(account.channel); } catch (_) {}
+    // 停号已落盘:只清自己令牌。并发他人/无主/损坏令牌保留,
+    // 不得整渠道清除放行未落盘的停号(换号续打窗口)。
+    if (token != null) {
+      try { await AntiBanPolicy.clearQuarantine(account.channel, token); } catch (_) {}
+    }
   }
 
   static bool shouldCooldown(ChannelErrorKind kind) =>

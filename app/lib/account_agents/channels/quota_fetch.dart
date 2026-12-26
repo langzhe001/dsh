@@ -11,7 +11,7 @@
 import 'dart:convert';
 
 import '../gate/account_channel_gate.dart';
-import 'channel_adapter.dart' show ChannelFlow;
+import 'channel_adapter.dart' show ChannelFlow, ChannelErrorKind;
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
@@ -195,10 +195,13 @@ abstract final class QuotaFetch {
       await _clearQuota(store, stored, clearNow);
       throw StateError('额度抓取时钟异常,拒绝');
     }
-    if (stored.cooldownUntilMs > now || stored.busyUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
-      // 排除停抓同时清旧额度:隔离/冷却期间旧缓存不得放行。
+    if (stored.busyUntilMs > now) {
+      // busy 只停抓不清额度:发送中刷额度不得把已知额度清未知。
+      throw StateError('账号忙碌中,额度抓取停抓不撞风控');
+    }
+    if (stored.cooldownUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
       await _clearQuota(store, stored, now);
-      throw StateError('账号冷却/忙碌/隔离中,额度抓取停抓不撞风控');
+      throw StateError('账号冷却/隔离中,额度抓取停抓不撞风控');
     }
     final last = _lastFetchMs[stored.id] ?? 0;
     if (last > 0 && now >= last && now - last < minFetchIntervalMs) {
@@ -240,6 +243,32 @@ abstract final class QuotaFetch {
       // 状态变化排除落盘并清旧额度,防排除后旧缓存仍放行。
       await _clearQuota(store, stored, now);
       throw StateError('额度抓取期间账号状态变化,结果丢弃');
+    }
+    // 200 body 结构化错误统一停号:transport 正常返回的错误体
+    // 不得解析成 null 静默放行下轮发送。
+    ChannelErrorKind? bodyKind;
+    try {
+      final v = jsonDecode(json);
+      if (v is Map) {
+        final payload = v.cast<String, dynamic>();
+        bodyKind = ChannelFlow.structuredErrorKind(payload);
+        final data = payload['data'];
+        if (bodyKind == null && data is Map) {
+          bodyKind = ChannelFlow.structuredErrorKind(data.cast<String, dynamic>());
+        }
+      } else {
+        bodyKind = ChannelErrorKind.protocolChanged;
+      }
+    } catch (_) {
+      bodyKind = ChannelErrorKind.protocolChanged;
+    }
+    if (bodyKind != null) {
+      try {
+        await ChannelFlow.persistStop(store, stored, bodyKind);
+      } finally {
+        await _clearQuota(store, stored, now);
+      }
+      throw StateError('额度抓取错误体停号:${bodyKind.name}');
     }
     final int? used;
     try {

@@ -70,6 +70,11 @@ class CueStreamAccumulator {
   bool seenRunning = false;
   bool settled = false;
   String? errorMsg;
+  ChannelErrorKind? structuredKind;
+  void _noteStructured(Map<String, dynamic> m) {
+    final k = ChannelFlow.structuredErrorKind(m);
+    if (k != null) structuredKind = structuredKind == null ? k : ChannelFlow.mergeKind(structuredKind!, k);
+  }
 
   String get combinedText =>
       _order.map((id) => (_streams[id] ?? '').trim()).where((s) => s.isNotEmpty).join('\n\n');
@@ -91,6 +96,7 @@ class CueStreamAccumulator {
   }
 
   void pushFrame(Map<String, dynamic> obj, String sessionUid) {
+    _noteStructured(obj);
     final sid = obj['sessionId']?.toString() ?? '';
     if (sid.isNotEmpty && sid != sessionUid) return;
     final topType = obj['type']?.toString() ?? '';
@@ -121,6 +127,8 @@ class CueStreamAccumulator {
   bool get _awaitingAck => !userMsgAcked;
 
   void _pushSingle(Map<String, dynamic> ev) {
+    _noteStructured(ev);
+    if (ev['type'] == 'agent_error') { errorMsg ??= (ev['message']?.toString() ?? 'Cue Agent 返回错误'); settled = true; return; }
     final type = ev['type']?.toString() ?? '';
     final ts = (ev['timestamp'] as num?)?.toInt();
     final stale = ts != null && ts < sendStartedMs - 2000;
@@ -225,6 +233,10 @@ abstract final class CueSender {
           if (frame.isNotEmpty) acc.pushTextFrame(frame, '');
         }
         partial = acc.combinedText;
+        if (acc.structuredKind != null) {
+          final merged = ChannelFlow.mergeKind(kind, acc.structuredKind!);
+          throw CueSendException('Cue 发送失败: $s', outcome: s.contains('PRE_') ? TurnOutcome.notSubmitted : (s.contains('POST_') ? TurnOutcome.submitted : TurnOutcome.unknown), kind: merged, partialText: partial);
+        }
       }
       if (s.contains('PRE_')) {
         throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
@@ -241,10 +253,10 @@ abstract final class CueSender {
     final text = acc.combinedText;
     // 部分文本+错误帧(429/风控/封禁):不得当成功掩盖停号,
     // 抛错带部分文本,生产者落盘冷却。
-    final errKind = ChannelFlow.classifyNativeError(acc.errorMsg ?? '');
-    if (acc.errorMsg != null) {
+    final errKind = acc.structuredKind == null ? ChannelFlow.classifyNativeError(acc.errorMsg ?? '') : ChannelFlow.mergeKind(ChannelFlow.classifyNativeError(acc.errorMsg ?? ''), acc.structuredKind!);
+    if (acc.errorMsg != null || acc.structuredKind != null) {
       // 部分分类:有错误帧即终态抛错带部分文本,network 类也不当成功。
-      throw CueSendException(acc.errorMsg!, outcome: TurnOutcome.submitted, kind: errKind, partialText: text);
+      throw CueSendException(acc.errorMsg ?? 'Cue 结构化错误体', outcome: TurnOutcome.submitted, kind: errKind, partialText: text);
     }
     if (!acc.settled && text.isNotEmpty) {
       throw CueSendException('Cue 流未终态(截断)', outcome: TurnOutcome.submitted, partialText: text);
@@ -298,12 +310,15 @@ abstract final class CueSender {
       if (block != null) {
         throw CueSendException('Cue 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       return await sendOnce(account, prompt, transport: transport);
     } on CueSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
+      AntiBanPolicy.endInFlight(reservation.token);
+      try { await store.clearBusy(account, expectedBusyUntilMs: now + 660000); } catch (_) {}
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }

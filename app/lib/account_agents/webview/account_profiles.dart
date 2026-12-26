@@ -314,11 +314,16 @@ abstract final class AccountProfileStoreBridge {
       'nodeId': nodeId,
       'userAgent': account.userAgent,
     });
-    if (r == null) throw StateError('MUSE_NATIVE_NO_RESPONSE');
-    return (
-      lines: ((r['lines'] as List?) ?? const []).map((e) => '$e').toList(),
-      approvalJson: r['approvalJson'] as String?,
-    );
+    if (r == null) throw StateError('POST_MUSE_NATIVE_NO_RESPONSE');
+    final rawLines = r['lines'];
+    if (rawLines is! List || rawLines.any((e) => e is! String)) {
+      throw StateError('POST_MUSE_PROTOCOL_LINES_MALFORMED');
+    }
+    final approvalJson = r['approvalJson'];
+    if (approvalJson != null && approvalJson is! String) {
+      throw StateError('POST_MUSE_PROTOCOL_APPROVAL_MALFORMED');
+    }
+    return (lines: rawLines.cast<String>(), approvalJson: approvalJson as String?);
   }
 
   /// DOM 发送一轮(custom/instinct/grok):原生独占 profile 无头

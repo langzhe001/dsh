@@ -61,6 +61,22 @@ class _Msg {
   bool placeholder = false;
 }
 
+/// 占位合并:base 与先到 pending 按最大重叠拼接,不重复不丢字。
+/// base='a',pending='ab' -> 'ab';base='ha',pending='ha' -> 'ha';
+/// base='',pending='ha' -> 'ha';无重叠 base+pending。
+String mergeHarkPlaceholder(String base, String pending) {
+  if (pending.isEmpty) return base;
+  if (base.isEmpty) return pending;
+  if (base == pending) return base;
+  if (pending.startsWith(base)) return pending;
+  for (var k = pending.length - 1; k > 0; k--) {
+    if (base.endsWith(pending.substring(0, k))) {
+      return base + pending.substring(k);
+    }
+  }
+  return base + pending;
+}
+
 abstract final class HarkSender {
   static const _api = '/api';
 
@@ -158,8 +174,9 @@ abstract final class HarkSender {
     var settled = 0;
     var lastText = '';
     while (DateTime.now().isBefore(deadline)) {
+      var pollOk = false;
       try {
-        await _poll(t, account, cid, managerId, messages, submitted: true, seenFrames: seenFrames);
+        pollOk = await _poll(t, account, cid, managerId, messages, submitted: true, seenFrames: seenFrames);
       } on HarkSendException catch (e) {
         // 已提交阶段:auth/429/风控停号如实抛 submitted 落盘冷却,
         // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
@@ -169,7 +186,9 @@ abstract final class HarkSender {
         }
       }
       final text = _replyText(messages, beforeIds, beforeText, responseId);
-      if (text.isNotEmpty && text == lastText) {
+      if (!pollOk) {
+        settled = 0; // 畸形/失败轮询不凑 settled
+      } else if (text.isNotEmpty && text == lastText) {
         if (++settled >= 3) return text;
       } else {
         settled = 0;
@@ -252,7 +271,7 @@ abstract final class HarkSender {
     final decoded = _jsonOrNull(body);
     if (decoded == null) return false;
     final pollErr = ChannelFlow.structuredErrorKind(decoded);
-    if (pollErr != null && pollErr != ChannelErrorKind.protocolChanged) {
+    if (pollErr != null) {
       throw HarkSendException('Hark 轮询错误体',
           outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: pollErr);
     }
@@ -265,6 +284,12 @@ abstract final class HarkSender {
       if (v == null) return false;
       // frame 严格:未知 type/结构错误不算基线成功。
       final type = v['type'];
+      if (type == 'error' || ChannelFlow.structuredErrorKind(v) != null && type != 'snapshot' && type != 'patches') {
+        // 帧级结构化错误统一停号,不当畸形帧吞成 network。
+        throw HarkSendException('Hark 帧错误体',
+            outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
+            kind: ChannelFlow.structuredErrorKind(v) ?? ChannelErrorKind.protocolChanged);
+      }
       if (type == 'snapshot') {
         final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
         final msgs = data['messages'];
@@ -277,7 +302,23 @@ abstract final class HarkSender {
         }
       } else if (type == 'patches') {
         final patches = v['data'] is List ? v['data'] as List : v['patches'];
-        if (patches is! List || patches.any((p) => p is! Map)) return false;
+        if (patches is! List) return false;
+        for (final p in patches) {
+          if (p is! Map) return false;
+          final op = p['op'];
+          if (op != 'entry_add' && op != 'message_add' && op != 'message_update') return false;
+          final pid = (p['id'] ?? p['messageId'] ?? (p['value'] is Map ? (p['value'] as Map)['id'] : null))?.toString().trim() ?? '';
+          if (pid.isEmpty) return false;
+          final fields = p['fields'];
+          if (fields != null && fields is! Map) return false;
+          final f = fields is Map ? fields : p;
+          for (final k in ['content', 'text', 'message', 'delta', 'role']) {
+            if (f[k] != null && f[k] is! String) return false;
+          }
+          if (f['isStreaming'] != null && f['isStreaming'] is! bool) return false;
+          final val = p['value'] ?? p['message'];
+          if (val is Map && val['id'] != null && val['id'].toString().trim() != pid) return false;
+        }
       } else {
         return false;
       }
@@ -293,30 +334,49 @@ abstract final class HarkSender {
     return true;
   }
 
-  static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m) {
+  static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m, {bool baseSeen = false}) {
     final mid = (m['id']?.toString() ?? id ?? '').trim();
     if (mid.isEmpty) return;
-    final incoming = (m['content'] ?? m['text'] ?? m['message'] ?? '').toString();
+    String pickContent() {
+      for (final k in ['content', 'text', 'message']) {
+        final v = m[k];
+        if (v is String && v.isNotEmpty) return v;
+      }
+      return '';
+    }
+    final incoming = pickContent();
     final prev = messages[mid];
-    // 乱序合并:占位 delta 先到,entry base 后到合并 base+pending
-    // (incoming 已含 pending 时不重复);陈旧全文不回滚更长内容。
+    final roleIn = m['role']?.toString() ?? '';
+    if (prev != null && prev.placeholder && incoming.isEmpty && !baseSeen) {
+      if (roleIn.isNotEmpty) prev.role = roleIn;
+      return;
+    }
+    if (prev != null && prev.placeholder && incoming.isEmpty && baseSeen) {
+      // entry/snapshot 到达即 base 已见:pending 保留为内容,占位解除。
+      prev.content = prev.pendingDeltas;
+      prev.pendingDeltas = '';
+      prev.placeholder = false;
+      if (roleIn.isNotEmpty) prev.role = roleIn;
+      if (m['isStreaming'] is bool) prev.streaming = m['isStreaming'] as bool;
+      return;
+    }
     var content = incoming;
     if (prev != null && prev.pendingDeltas.isNotEmpty) {
-      content = incoming.contains(prev.pendingDeltas)
-          ? incoming
-          : incoming + prev.pendingDeltas;
+      content = mergeHarkPlaceholder(incoming, prev.pendingDeltas);
+    } else if (prev != null && !prev.streaming && prev.content.isNotEmpty &&
+        incoming.isNotEmpty && incoming != prev.content && !incoming.startsWith(prev.content)) {
+      content = prev.content; // final 单调不被陈旧 snapshot 回滚
     } else if (prev != null && prev.content.length > incoming.length &&
         (prev.content.startsWith(incoming) || incoming.isEmpty)) {
       content = prev.content;
-    } else if (prev != null && prev.content.isNotEmpty &&
-        incoming.isNotEmpty && !incoming.startsWith(prev.content) &&
-        prev.content.length >= incoming.length && prev.streaming) {
-      content = prev.content; // 流式中陈旧非前缀全文不回滚
     }
-    final stale = content == prev?.content && incoming != content;
-    final roleIn = m['role']?.toString() ?? '';
-    final msg = _Msg(roleIn.isNotEmpty ? roleIn : (prev?.role ?? ''), content,
-        stale ? prev!.streaming : (m['isStreaming'] == true));
+    final explicitStreaming = m['isStreaming'] is bool ? m['isStreaming'] as bool : null;
+    final msg = _Msg(
+      roleIn.isNotEmpty ? roleIn : (prev?.role ?? ''),
+      content,
+      explicitStreaming ?? (prev?.streaming ?? false),
+    );
+    // pending 已合并进 content;占位在 base 到达后解除。
     messages[mid] = msg;
   }
 
@@ -327,11 +387,11 @@ abstract final class HarkSender {
         final msgs = data['messages'];
         if (msgs is List) {
           for (final m in msgs) {
-            if (m is Map) _upsert(messages, null, m.cast<String, dynamic>());
+            if (m is Map) _upsert(messages, null, m.cast<String, dynamic>(), baseSeen: true);
           }
         } else if (msgs is Map) {
           for (final e in msgs.entries) {
-            if (e.value is Map) _upsert(messages, e.key.toString(), (e.value as Map).cast<String, dynamic>());
+            if (e.value is Map) _upsert(messages, e.key.toString(), (e.value as Map).cast<String, dynamic>(), baseSeen: true);
           }
         }
       case 'patches':
@@ -339,32 +399,34 @@ abstract final class HarkSender {
         for (final p in patches) {
           if (p is! Map) continue;
           final patch = p.cast<String, dynamic>();
-          final id = (patch['id'] ?? patch['messageId'])?.toString();
+          final id = (patch['id'] ?? patch['messageId'])?.toString().trim();
           switch (patch['op']) {
             case 'entry_add' || 'message_add':
               final v = patch['value'] ?? patch['message'];
-              if (v is Map) _upsert(messages, id, v.cast<String, dynamic>());
+              if (v is Map) _upsert(messages, id, v.cast<String, dynamic>(), baseSeen: true);
             case 'message_update':
               final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
               var existing = id == null ? null : messages[id];
-              if (existing == null && id != null) {
+              final hasPayload = fields['content'] is String && (fields['content'] as String).isNotEmpty ||
+                  fields['text'] is String && (fields['text'] as String).isNotEmpty ||
+                  fields['delta'] is String && (fields['delta'] as String).isNotEmpty;
+              if (existing == null && id != null && hasPayload) {
                 existing = _Msg('', '', true)..placeholder = true;
                 messages[id] = existing;
               }
               if (existing != null) {
                 final c = fields['content'] ?? fields['text'] ?? fields['message'];
-                if (c is String) {
+                if (c is String && c.isNotEmpty) {
                   if (existing.placeholder) {
-                    existing.content = c.contains(existing.pendingDeltas)
-                        ? c
-                        : c + existing.pendingDeltas;
+                    existing.content = mergeHarkPlaceholder(c, existing.pendingDeltas);
                     existing.pendingDeltas = '';
                     existing.placeholder = false;
                   } else if (c.length >= existing.content.length ||
                       c.startsWith(existing.content)) {
                     existing.content = c;
                   } // 陈旧短全文不回滚
-                } else if (fields['delta'] is String) {
+                }
+                if (fields['delta'] is String && c is! String) {
                   final d = fields['delta'] as String;
                   // 终态 delta 重放去重;流式合法重复 delta 照常拼接。
                   final terminalReplay = fields['isStreaming'] == false &&
@@ -379,7 +441,14 @@ abstract final class HarkSender {
                     }
                   }
                 }
-                if (fields['isStreaming'] is bool) existing.streaming = fields['isStreaming'] as bool;
+                if (fields['role'] is String && (fields['role'] as String).isNotEmpty) {
+                  existing.role = fields['role'] as String;
+                }
+                if (fields['isStreaming'] is bool && !existing.placeholder) {
+                  existing.streaming = fields['isStreaming'] as bool;
+                } else if (fields['isStreaming'] == true) {
+                  existing.streaming = true;
+                }
               }
           }
         }
@@ -409,11 +478,11 @@ abstract final class HarkSender {
     if (direct != null && direct.role != 'user') {
       // direct 存在即独占(role 未知占位也等 entry,不认别端回复)。
       // 本轮 responseId 已出现只等它,不 fallback 认别的新消息。
-      return (!direct.streaming && direct.content.trim().isNotEmpty) ? direct.content.trim() : '';
+      return (!direct.placeholder && !direct.streaming && direct.content.trim().isNotEmpty) ? direct.content.trim() : '';
     }
     for (final e in messages.entries) {
       final m = e.value;
-      if (m.role != 'assistant' || m.streaming || m.content.trim().isEmpty) continue;
+      if (m.role != 'assistant' || m.placeholder || m.streaming || m.content.trim().isEmpty) continue;
       // 只认基线后新 id(基线消息内容变化可能是别端活动,不认);
       // 内容与旧回复相同不误杀——新 id 本身即本轮证据。
       if (!beforeIds.contains(e.key)) return m.content.trim();
@@ -459,6 +528,7 @@ abstract final class HarkSender {
       if (block != null) {
         throw HarkSendException('Hark 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       return await sendOnce(account, prompt, transport: transport);
     } on HarkSendException catch (e) {
@@ -466,6 +536,8 @@ abstract final class HarkSender {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
+      AntiBanPolicy.endInFlight(reservation.token);
+      try { await store.clearBusy(account, expectedBusyUntilMs: now + 660000); } catch (_) {}
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }

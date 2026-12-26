@@ -73,8 +73,9 @@ class MuseSendException implements Exception {
 /// approval_request 等关键词命中。终态事件不算待审批。
 bool isMuseApprovalEvent(String evLow) {
   if (evLow.endsWith('.status') || evLow.endsWith('.list')) return false;
-  const terminal = ['resolved', 'approved', 'denied', 'auto_allow', 'dismissed', 'expired', 'cancelled', 'completed'];
-  if (terminal.any(evLow.contains)) return false;
+  final tokens = evLow.split(RegExp(r'[._\-/ ]+')).where((e) => e.isNotEmpty).toSet();
+  const terminal = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
+  if (tokens.intersection(terminal).isNotEmpty && !tokens.contains('not')) return false;
   return evLow.startsWith('approval.') ||
       evLow.startsWith('permission.') ||
       evLow.startsWith('review.') ||
@@ -104,6 +105,11 @@ class MuseStreamAccumulator {
   String? approvalId;
   String? sessionId;
   String? errorMsg;
+  ChannelErrorKind? structuredKind;
+  bool malformedSentinel = false;
+  final pendingApprovalIds = <String>{};
+  bool unknownApproval = false;
+  bool get hasPendingApproval => unknownApproval || pendingApprovalIds.isNotEmpty || (approvalSignal && approvalId == null);
 
   String get text => _text.trim();
 
@@ -128,20 +134,59 @@ class MuseStreamAccumulator {
     try {
       decoded = jsonDecode(trimmed);
     } catch (_) {
+      // 畸形行 fail-closed:非空行解析失败不得静默忽略当完成。
+      malformedSentinel = true;
+      final lowRaw = trimmed.toLowerCase();
+      if (lowRaw.contains('approval') || lowRaw.contains('sentinel') || lowRaw.contains('permission')) {
+        approvalSignal = true;
+        unknownApproval = true;
+      }
       return;
     }
-    if (decoded is! Map) return;
+    if (decoded is! Map) {
+      malformedSentinel = true;
+      return;
+    }
     final ev = decoded.cast<String, dynamic>();
-    final name = _str(ev['event']).isNotEmpty ? _str(ev['event']) : _str(ev['event_name']);
+    final nameRaw = ev['event'] ?? ev['event_name'] ?? ev['type'];
+    if (nameRaw != null && nameRaw is! String) malformedSentinel = true;
+    final name = _str(nameRaw);
     final low = name.toLowerCase();
+    if (ev['payload'] != null && ev['payload'] is! Map) malformedSentinel = true;
     final payload = ev['payload'] is Map ? (ev['payload'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
+    for (final m in [ev, payload]) {
+      final k = ChannelFlow.structuredErrorKind(m);
+      if (k != null && (m.containsKey('error') || m.containsKey('error_code') || m.containsKey('errorCode'))) {
+        structuredKind = structuredKind == null ? k : ChannelFlow.mergeKind(structuredKind!, k);
+      }
+    }
     final sid = _str(ev['session_id']).isNotEmpty ? _str(ev['session_id']) : _str(payload['session_id']);
     if (sid.isNotEmpty) sessionId = sid;
 
-    final hint = _str(payload['approval_id']).isNotEmpty ? _str(payload['approval_id']) : _str(ev['approval_id']);
-    if (isMuseApprovalEvent(low)) {
+    String idOf(Map<String, dynamic> m) {
+      for (final k in ['approval_id', 'approvalId']) {
+        final v = m[k];
+        if (v is String && v.trim().isNotEmpty) return v.trim();
+        if (v is num) return '$v';
+      }
+      final nestedAp = m['approval'];
+      if (nestedAp is Map) return idOf(nestedAp.cast<String, dynamic>());
+      return '';
+    }
+    final hint = idOf(payload).isNotEmpty ? idOf(payload) : idOf(ev);
+    final statusText = '${payload['status'] ?? ev['status'] ?? ''}'.trim().toLowerCase();
+    const terminalStatus = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
+    final tokens = low.split(RegExp(r'[._\-/ ]+')).toSet();
+    final isTerminalApproval = (low.contains('approval') || low.contains('permission') || low.contains('review')) &&
+        (terminalStatus.contains(statusText) || (tokens.intersection(terminalStatus).isNotEmpty && !tokens.contains('not')));
+    if (isTerminalApproval) {
+      if (hint.isNotEmpty) {
+        pendingApprovalIds.remove(hint);
+        if (approvalId == hint && pendingApprovalIds.isEmpty) { approvalId = null; approvalSignal = false; }
+      }
+    } else if (isMuseApprovalEvent(low) || statusText == 'pending' && hint.isNotEmpty) {
       approvalSignal = true;
-      if (hint.isNotEmpty) approvalId = hint;
+      if (hint.isNotEmpty) { pendingApprovalIds.add(hint); approvalId = hint; } else { unknownApproval = true; }
     }
     // payload 错误码字段(code/error_code/type)同样参与分类:
     // 事件名无 error 时 rate_limited/account_disabled 不得漏判。
@@ -157,21 +202,27 @@ class MuseStreamAccumulator {
     if (isErrorEvent || errCode.isNotEmpty) {
       final kind = ChannelFlow.classifyNativeError('$low $errCode');
       if (isErrorEvent || kind != ChannelErrorKind.network) {
-        errorMsg ??= errCode.isEmpty ? name : errCode;
+        if (errorMsg == null || ChannelFlow.classifyNativeError(errorMsg!) == ChannelErrorKind.network) {
+          errorMsg = errCode.isEmpty ? name : errCode;
+        }
       }
     }
     switch (name) {
       case 'message.user':
         return;
       case 'delta.message_start':
+        finished = false;
         _bubble = '';
         if (_text.trim().isNotEmpty && !_text.endsWith('\n')) _text += '\n\n';
       case 'delta.text_append':
+        if (finished) finished = false; // done 后 append 重开,旧 finished 不掩盖截断
         _append(_str(payload['text']));
       case 'message.assistant':
         final t = _str(payload['text']).isNotEmpty ? _str(payload['text']) : _str(ev['text']);
         if (t.trim().length > _text.trim().length) _text = t;
       case 'delta.message_done':
+        final doneErr = '${payload['error'] ?? ev['error'] ?? ''}'.toLowerCase();
+        if (doneErr.contains('approval')) { approvalSignal = true; unknownApproval = true; }
         finished = true;
         if (_text.trim().isEmpty) {
           final dt = _str(payload['display_text']).isNotEmpty ? _str(payload['display_text']) : _str(ev['display_text']);
@@ -198,6 +249,16 @@ class MuseStreamAccumulator {
 }
 
 /// sentinel /approvals 原文取首个待审批 id(只读核实,不决策)。
+bool museApprovalJsonMalformed(String? approvalJson) {
+  if (approvalJson == null || approvalJson.trim().isEmpty) return false;
+  try {
+    final v = jsonDecode(approvalJson);
+    return v is! Map && v is! List;
+  } catch (_) {
+    return true;
+  }
+}
+
 String? firstMuseApprovalId(String? approvalJson) {
   if (approvalJson == null || approvalJson.trim().isEmpty) return null;
   try {
@@ -206,10 +267,12 @@ String? firstMuseApprovalId(String? approvalJson) {
       if (depth > 6) return null;
       if (node is Map) {
         // 只认 approval 上下文 id,session/user 对象 id 不算待审批。
-        final id = node['approval_id'] ?? node['approvalId'];
-        final status = '${node['status'] ?? ''}'.toLowerCase();
+        final idRaw = node['approval_id'] ?? node['approvalId'] ?? (node.containsKey('status') ? node['id'] : null);
+        final id = idRaw is num ? '$idRaw' : idRaw;
+        final status = '${node['status'] ?? ''}'.trim().toLowerCase();
         const terminal = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
         if (id is String && id.trim().isNotEmpty && !terminal.contains(status)) return id.trim();
+        if (terminal.contains(status)) return null; // 父级终态继承,不下钻子级
         for (final child in node.values) {
           final found = walk(child, depth + 1);
           if (found != null) return found;
@@ -245,44 +308,58 @@ abstract final class MuseSender {
     } on MuseSendException {
       rethrow;
     } catch (e) {
-      // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
       final s = '$e';
-      if (s.contains('MUSE_NEEDS_AUTH')) {
-        throw MuseSendException('Muse 登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
-      }
-      if (s.contains('PRE_CVM')) {
-        throw MuseSendException('Muse CVM 机密实例需网页端证明,未提交',
-            outcome: TurnOutcome.notSubmitted, cvmFallback: true);
-      }
-      // 429/风控/封禁一律分类停号冷却,不得落 network 绕过落盘。
-      final kind = ChannelFlow.classifyNativeError(s);
-      var partial = '';
+      final acc = MuseStreamAccumulator();
       if (e is PlatformException && e.details is String) {
-        final acc = MuseStreamAccumulator();
         for (final line in (e.details as String).split('\n')) {
           if (line.isNotEmpty) acc.pushLine(line);
         }
-        partial = acc.text;
       }
-      if (s.contains('PRE_')) {
-        throw MuseSendException('Muse 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
+      final partial = acc.text;
+      final needsAp = acc.hasPendingApproval || acc.malformedSentinel;
+      if (s.contains('MUSE_NEEDS_AUTH')) {
+        throw MuseSendException('Muse 登录已失效',
+            outcome: partial.isNotEmpty || needsAp ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
+            kind: ChannelErrorKind.auth, partialText: partial,
+            needsApproval: needsAp, approvalId: acc.approvalId);
       }
-      if (s.contains('POST_')) {
-        throw MuseSendException('Muse 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind, partialText: partial);
+      if (s.contains('PRE_CVM')) {
+        throw MuseSendException('Muse CVM 机密实例需网页端证明,未提交',
+            outcome: TurnOutcome.notSubmitted, cvmFallback: true, partialText: partial);
       }
-      throw MuseSendException('Muse 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind, partialText: partial);
+      var kind = ChannelFlow.classifyNativeError(s);
+      if (acc.structuredKind != null) kind = ChannelFlow.mergeKind(kind, acc.structuredKind!);
+      if (acc.errorMsg != null) kind = ChannelFlow.mergeKind(kind, ChannelFlow.classifyNativeError(acc.errorMsg!));
+      final outcome = s.contains('PRE_')
+          ? TurnOutcome.notSubmitted
+          : s.contains('POST_') || partial.isNotEmpty || needsAp
+              ? TurnOutcome.submitted
+              : TurnOutcome.unknown;
+      throw MuseSendException('Muse 发送失败: $s', outcome: outcome, kind: kind,
+          partialText: partial, needsApproval: needsAp, approvalId: acc.approvalId);
     }
     final acc = MuseStreamAccumulator();
     for (final line in result.lines) {
       acc.pushLine(line);
     }
     final approvalId = acc.approvalId ?? firstMuseApprovalId(result.approvalJson);
+    if (acc.malformedSentinel || museApprovalJsonMalformed(result.approvalJson)) {
+      throw MuseSendException('Muse 审批哨兵畸形,待人工核实未自动批准',
+          outcome: TurnOutcome.submitted, needsApproval: true,
+          approvalId: approvalId, partialText: acc.text);
+    }
+    if (acc.structuredKind != null) {
+      throw MuseSendException(acc.errorMsg ?? 'Muse 结构化错误体',
+          outcome: TurnOutcome.submitted, kind: acc.structuredKind!,
+          partialText: acc.text,
+          needsApproval: acc.approvalSignal || approvalId != null, approvalId: approvalId);
+    }
     if (acc.errorMsg != null && ChannelFlow.classifyNativeError(acc.errorMsg!) != ChannelErrorKind.network) {
       throw MuseSendException(acc.errorMsg!, outcome: TurnOutcome.submitted,
           kind: ChannelFlow.classifyNativeError(acc.errorMsg!), partialText: acc.text,
           needsApproval: acc.approvalSignal || approvalId != null, approvalId: approvalId);
     }
-    if ((acc.approvalSignal || approvalId != null) && !acc.finished) {
+    if (acc.hasPendingApproval || (approvalId != null && acc.pendingApprovalIds.isEmpty && !acc.unknownApproval)) {
       // 审批 sentinel:已提交待人工审批,永不自动批准、不重发。
       throw MuseSendException(
         'Muse 待人工审批(sentinel),未自动批准',
@@ -362,6 +439,7 @@ abstract final class MuseSender {
       if (block != null) {
         throw MuseSendException('Muse 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       final nodeId = 'node-${now.toRadixString(16)}-${account.id.hashCode.abs().toRadixString(16)}';
       return await sendOnce(account, prompt, nodeId: nodeId, transport: transport);
@@ -369,6 +447,8 @@ abstract final class MuseSender {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
+      AntiBanPolicy.endInFlight(reservation.token);
+      try { await store.clearBusy(account, expectedBusyUntilMs: now + 660000); } catch (_) {}
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }

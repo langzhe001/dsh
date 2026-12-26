@@ -190,7 +190,7 @@ final class ApprovalQueue {
   static final _audit = <Map<String, Object?>>[];
   static var _corruptBlocked = false;
   static Future<void> _lock = Future<void>.value();
-  Future<void> _pendingPersist = Future<void>.value();
+  static Future<void> _pendingPersist = Future<void>.value();
   Future<void> flushPersistence() => _pendingPersist;
 
   /// 审计条目深拷贝回出,调用方改返回 map 不污染内部别名。
@@ -382,6 +382,7 @@ final class ApprovalQueue {
           _decideLocked(id, accountId: accountId, toolId: toolId, argsHash: argsHash, nowMs: nowMs, approved: approved),
     );
     _lock = run.then((_) {}, onError: (_) {});
+    _pendingPersist = run.then((_) {}, onError: (_) {});
     return run;
   }
 
@@ -401,6 +402,7 @@ final class ApprovalQueue {
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.expiryMs <= nowMs) {
       _pending.remove(id);
+      await _persistPending();
       return ApprovalOutcome.invalid;
     }
     if (r.accountId != accountId || r.toolId != ApprovalRequest.canonicalToolId(toolId) || r.argsHash != argsHash) {
@@ -423,6 +425,7 @@ final class ApprovalQueue {
   Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs}) {
     final run = _lock.then((_) => _tryAutoLocked(id, nowMs: nowMs));
     _lock = run.then((_) {}, onError: (_) {});
+    _pendingPersist = run.then((_) {}, onError: (_) {});
     return run;
   }
 
@@ -568,12 +571,12 @@ abstract final class Orchestrator {
   /// 预留透传渠道层复用(不二次 pickAndReserve 双重占号),
   /// 派发结束统一释放。parallel 并行,其余顺序;单目标失败
   /// 不静默改道其他账号(抗封停轮),结果逐目标如实回。
-  static Future<List<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId})>> dispatchTargets(
+  static Future<List<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})>> dispatchTargets(
     List<ResolvedTarget> targets,
     String prompt, {
     GroupMode mode = GroupMode.parallel,
   }) async {
-    Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId})> one(ResolvedTarget t) async {
+    Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})> one(ResolvedTarget t) async {
       try {
         final text = await MemberExecutorRegistry.dispatch(
           t.id,
@@ -581,7 +584,7 @@ abstract final class Orchestrator {
           prompt,
           reservation: t.reservation,
         );
-        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null);
+        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: 'submitted', kind: null, cvmFallback: false);
       } catch (e) {
         // 部分文本随结果回 UI 展示,不随异常吞掉。
         var partial = '';
@@ -594,14 +597,18 @@ abstract final class Orchestrator {
           final aid = (e as dynamic).approvalId;
           if (aid is String && aid.isNotEmpty) approvalId = aid;
         } catch (_) {}
-        return (id: t.id, text: null, error: e, partialText: partial, needsApproval: needsApproval, approvalId: approvalId);
+        String? outcome; String? kind; var cvm = false;
+        try { final v = (e as dynamic).outcome; if (v != null) outcome = '$v'.split('.').last; } catch (_) {}
+        try { final v = (e as dynamic).kind; if (v != null) kind = '$v'.split('.').last; } catch (_) {}
+        try { cvm = (e as dynamic).cvmFallback == true; } catch (_) {}
+        return (id: t.id, text: null, error: e, partialText: partial, needsApproval: needsApproval, approvalId: approvalId, outcome: outcome, kind: kind, cvmFallback: cvm);
       } finally {
         t.release();
       }
     }
 
     if (isParallel(mode)) return Future.wait([for (final t in targets) one(t)]);
-    final out = <({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId})>[];
+    final out = <({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})>[];
     for (final t in targets) {
       out.add(await one(t));
     }

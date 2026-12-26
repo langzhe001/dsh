@@ -73,6 +73,21 @@ abstract final class AntiBanPolicy {
     return token;
   });
 
+  /// 逐令牌隔离:落盘失败也返回令牌(内存隔离保留),调用方停号
+  /// 落盘成功后只清自己令牌,不误清并发他人/无主/损坏令牌。
+  static Future<String> quarantineChannelToken(AccountChannel c) => _serializedQuarantine(() async {
+    final token = _newToken();
+    (_quarantinedChannels[c] ??= {}).add(token);
+    try {
+      await _loadQuarantineLocked();
+      (_quarantinedChannels[c] ??= {}).add(token);
+      await _persistQuarantine();
+    } catch (_) {
+      (_quarantinedChannels[c] ??= {}).add(token); // 内存隔离保留 fail-closed
+    }
+    return token;
+  });
+
   static Future<void> clearQuarantine(AccountChannel c, String token) => _serializedQuarantine(() async {
     await _loadQuarantineLocked();
     if (!(_quarantinedChannels[c]?.remove(token) ?? false)) return;
@@ -150,9 +165,14 @@ abstract final class AntiBanPolicy {
     _quarantineLoaded = true;
   }
 
+  static final _inFlightTokens = <String>{};
+  static void beginInFlight(String token) => _inFlightTokens.add(token);
+  static void endInFlight(String token) => _inFlightTokens.remove(token);
   static void _pruneReservations(int nowMs) {
-    _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
-    _claimedTokens.removeWhere((_, exp) => exp <= nowMs);
+    // 在飞令牌不随 TTL 过期:慢流 >11min 不得双发同号。
+    _reservations.removeWhere((_, r) => r.expiresMs <= nowMs && !_inFlightTokens.contains(r.token));
+    _claimedTokens.removeWhere((t, exp) => exp <= nowMs && !_inFlightTokens.contains(t) &&
+        !_reservations.values.any((r) => r.token == t));
   }
 
   static bool isReserved(String accountId, int nowMs) {
@@ -183,7 +203,13 @@ abstract final class AntiBanPolicy {
       !_reservations.containsKey(id) && _quotaBusy.add(id);
   static void endQuotaFetch(String id) => _quotaBusy.remove(id);
   static bool isQuotaBusy(String id) => _quotaBusy.contains(id);
-  static bool consumeClaimed(String token) => _claimedTokens.remove(token) != null;
+  static final _consumedTokens = <String>{};
+  static bool consumeClaimed(String token) {
+    if (!_claimedTokens.containsKey(token) || _consumedTokens.contains(token)) return false;
+    _consumedTokens.add(token); // 墓碑保留到 release,防二次 adopt
+    return true;
+  }
+  static bool isConsumedClaimed(String token) => _consumedTokens.contains(token);
   static bool validQuotaSource(AccountRecord a) {
     if (a.quotaUsedPercent == null) return a.quotaSource == null;
     return switch (a.channel) {
@@ -194,6 +220,8 @@ abstract final class AntiBanPolicy {
   }
   static bool releaseReservation(String token) {
     _claimedTokens.remove(token);
+    _consumedTokens.remove(token);
+    _inFlightTokens.remove(token);
     final id = _reservations.entries.where((e) => e.value.token == token).firstOrNull?.key;
     if (id == null) return false;
     _reservations.remove(id);
@@ -376,7 +404,7 @@ abstract final class AntiBanPolicy {
     if (reservation.accountId != accountId || !ownsReservation(accountId, reservation.token, nowMs)) {
       return null;
     }
-    if (_claimedTokens.containsKey(reservation.token)) return null; // 二次收养拒绝,防双发
+    if (_claimedTokens.containsKey(reservation.token) || _consumedTokens.contains(reservation.token)) return null; // 二次收养拒绝,防双发
     // 预留后复查停轮:同渠道任一冷却/NeedsAuth/隔离即拒绝,
     // 本号健康非 ok/warnQuota(busy 为本轮占号豁免)拒绝。
     // 收养回退全查:门/custom origin/停轮/冲突/verified 精确 cookie/
