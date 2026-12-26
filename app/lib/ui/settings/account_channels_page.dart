@@ -279,7 +279,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       return;
     }
     await _guard(() async {
-      await _store.recordQuota(account, v);
+      await _store.recordManualQuota(account, v);
       _snack('额度已人工确认:已用 $v%(24 小时内有效)');
     });
   }
@@ -500,7 +500,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                         onPressed: () => unawaited(
                           _guard(() async {
                             final used = await QuotaFetch.syncQuota(_store, _accounts[i]);
-                            _snack(used == null ? '额度未解析出百分比,保留缓存' : '额度已用 $used%');
+                            _snack(used == null ? '额度未知,已停发待刷新' : '额度已用 $used%');
                           }),
                         ),
                         child: const Text('刷新'),

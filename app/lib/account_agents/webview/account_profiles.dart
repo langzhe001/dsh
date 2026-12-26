@@ -149,7 +149,9 @@ abstract final class AccountProfileStoreBridge {
         account.authenticated &&
         !account.needsAuth &&
         account.cooldownUntilMs <= nowMs &&
-        (account.quotaUsedPercent ?? 0) < 100;
+        account.quotaUsedPercent != null &&
+        !account.quotaStale(nowMs) &&
+        account.quotaUsedPercent! < 100;
     if (account.busyUntilMs > nowMs || (!loginCapture && !refreshCapture)) {
       throw StateError('COOKIE_CAPTURE_BLOCKED');
     }
@@ -178,6 +180,15 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('COOKIE_CAPTURE_EMPTY:未捕获到登录 cookie,请完成登录后再确认');
     }
     await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', 'native-captured:$mask');
+    // 捕获重读: vault 标记回读一致 + 原生绑定仍 bound 才算成功,
+    // 写失败/绑定漂移不得置 verified。
+    final reread = await vault.get(account.id, 'cookie:${descriptor.cookieDomain}');
+    if (reread != 'native-captured:$mask') {
+      throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
+    }
+    if (await exists(account) != ProfileExistence.bound) {
+      throw StateError('COOKIE_CAPTURE_BINDING_LOST');
+    }
     return mask;
   }
 

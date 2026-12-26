@@ -36,7 +36,7 @@ AccountRecord _rec({
   authenticated: authenticated,
   needsAuth: needsAuth,
   quotaUsedPercent: 10,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,
   createdMs: 1,
 );
 
@@ -76,7 +76,7 @@ void main() {
     String? cookieResult;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('dsh/account_profiles'),
-      (call) async => cookieResult,
+      (call) async => call.method == 'existsProfile' ? 'bound' : cookieResult,
     );
     addTearDown(
       () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(

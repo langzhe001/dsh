@@ -326,23 +326,29 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun hasSessionCookie(channel: String, cookie: String): Boolean {
-        val names = cookie.split(";").mapNotNull { part ->
+        // 精确 cookie:名精确匹配且值非占位(0/null/deleted/空),
+        // 子串形态(x-session-foo/auth_hint/token_count)不算登录。
+        val pairs = cookie.split(";").mapNotNull { part ->
             val kv = part.trim().split("=", limit = 2)
-            if (kv.size == 2 && kv[1].trim().trim('"').isNotEmpty()) kv[0].trim().lowercase() else null
-        }.toSet()
+            if (kv.size != 2) return@mapNotNull null
+            val value = kv[1].trim().trim('"')
+            if (value.isEmpty() || value.lowercase() in setOf("0", "null", "undefined", "deleted", "false")) {
+                return@mapNotNull null
+            }
+            kv[0].trim().lowercase() to value
+        }
+        val names = pairs.map { it.first }.toSet()
         val exact = when (channel) {
             "xiaodou" -> setOf("sessionid", "sid_tt", "sessionid_ss")
-            "cue" -> setOf("cue_session_id", "session_id")
-            "grok" -> setOf("auth_token")
+            "cue" -> setOf("cue_session_id")
+            "grok" -> setOf("auth_token", "sso", "sso-rw")
             "hark" -> setOf("better-auth.session_token", "__secure-better-auth.session_token")
+            "muse" -> setOf("session", "session_id", "sessionid", "auth_session", "muse_session", "__secure-session", "__host-session")
+            "instinct" -> setOf("session", "session_id", "sessionid", "auth_session", "__secure-session", "__host-session")
+            "custom" -> setOf("session", "session_id", "sessionid", "auth_session", "auth_token", "access_token", "__secure-session", "__host-session")
             else -> emptySet()
         }
-        if (exact.isNotEmpty()) return names.any { it in exact }
-        // muse/instinct/custom:会话名形态,排除统计/访客/cf 类。
-        val deny = setOf("_ga", "_gid", "cf_clearance", "__cf_bm", "guest_id", "visitor_id", "device_id")
-        return names.any { n ->
-            n !in deny && (n.contains("session") || n.contains("auth") || n.contains("token"))
-        }
+        return names.any { it in exact }
     }
 
     private fun decryptCookie(profileId: String): String? {

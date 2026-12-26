@@ -28,7 +28,7 @@ AccountRecord _rec(AccountChannel channel, {String id = 'acct-2619', int? quota}
   authCookieExact: true,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: quota,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,
   createdMs: 1,
 );
 

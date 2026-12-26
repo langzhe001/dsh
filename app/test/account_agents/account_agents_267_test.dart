@@ -48,7 +48,7 @@ AccountRecord rec(
   authenticated: !needsAuth,
   needsAuth: needsAuth,
   quotaUsedPercent: quota,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: 1000000,
   cooldownUntilMs: cooldown,
   riskAcknowledgedMs: 1,
   createdMs: 0,

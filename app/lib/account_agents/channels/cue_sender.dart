@@ -231,7 +231,8 @@ abstract final class CueSender {
     // 部分文本+错误帧(429/风控/封禁):不得当成功掩盖停号,
     // 抛错带部分文本,生产者落盘冷却。
     final errKind = ChannelFlow.classifyNativeError(acc.errorMsg ?? '');
-    if (acc.errorMsg != null && errKind != ChannelErrorKind.network && errKind != ChannelErrorKind.unknown) {
+    if (acc.errorMsg != null) {
+      // 部分分类:有错误帧即终态抛错带部分文本,network 类也不当成功。
       throw CueSendException(acc.errorMsg!, outcome: TurnOutcome.submitted, kind: errKind, partialText: text);
     }
     if (text.isEmpty) {
@@ -286,24 +287,7 @@ abstract final class CueSender {
       await store.markUsed(account, now, reservationToken: reservation.token);
       return await sendOnce(account, prompt, transport: transport);
     } on CueSendException catch (e) {
-      final errNow = DateTime.now().millisecondsSinceEpoch;
-      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
-        AntiBanPolicy.quarantineChannel(account.channel);
-      }
-      await (switch (e.kind) {
-        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
-        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
-        ChannelErrorKind.rateLimited ||
-        ChannelErrorKind.captcha ||
-        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
-        _ => Future.value(account),
-      }).then((_) {
-        AntiBanPolicy.clearQuarantine(account.channel);
-        return account;
-      }).catchError((Object persistError) {
-        // 隔离保留:落盘成功前整渠道停选,不换号续打。
-        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
-      });
+      await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);

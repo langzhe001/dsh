@@ -51,7 +51,7 @@ AccountRecord rec(
   cooldownUntilMs: cooldown,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: 10,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: 1000000,
   createdMs: 0,
 );
 

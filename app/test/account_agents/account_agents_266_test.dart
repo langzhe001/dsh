@@ -39,7 +39,7 @@ AccountRecord rec(
   enabled: true,
   authenticated: true,
   quotaUsedPercent: quota,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: 1000000,
   lastUsedMs: lastUsed,
   riskAcknowledgedMs: 1,
   createdMs: 0,

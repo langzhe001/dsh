@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../gate/account_channel_gate.dart';
 import 'anti_ban_policy.dart';
+import '../channels/channel_adapter.dart' show descriptorForAccount;
 import '../vault/account_vault.dart';
 import '../webview/account_profiles.dart';
 
@@ -46,6 +47,7 @@ class AccountRecord {
     this.busyUntilMs = 0,
     int? quotaUsedPercent,
     this.quotaUpdatedMs = 0,
+    this.quotaSource,
     this.cooldownUntilMs = 0,
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
@@ -94,8 +96,14 @@ class AccountRecord {
   final int? quotaUsedPercent;
   final int quotaUpdatedMs;
 
-  /// 额度时效:>24h 或无时间戳按未知(fail-closed)。
-  bool quotaStale(int nowMs) => quotaUpdatedMs <= 0 || nowMs - quotaUpdatedMs > 24 * 3600 * 1000;
+  /// 额度来源:manual=人工确认,fetched=接口抓取;null=无/未知。
+  /// 抓取额度禁止手动覆盖,来源落盘可审计。
+  final String? quotaSource;
+
+  /// 额度时效:>24h、无时间戳、未来时间戳(>5min 容差,时钟污染)
+  /// 一律按未知(fail-closed),未来戳不得永不过期。
+  bool quotaStale(int nowMs) =>
+      quotaUpdatedMs <= 0 || quotaUpdatedMs > nowMs + 5 * 60 * 1000 || nowMs - quotaUpdatedMs > 24 * 3600 * 1000;
   final int cooldownUntilMs;
   final int lastUsedMs;
 
@@ -120,6 +128,7 @@ class AccountRecord {
     int? busyUntilMs,
     Object? quotaUsedPercent = _unset,
     int? quotaUpdatedMs,
+    Object? quotaSource = _unset,
     int? cooldownUntilMs,
     int? lastUsedMs,
     int? riskAcknowledgedMs,
@@ -141,6 +150,7 @@ class AccountRecord {
     busyUntilMs: busyUntilMs ?? this.busyUntilMs,
     quotaUsedPercent: identical(quotaUsedPercent, _unset) ? this.quotaUsedPercent : quotaUsedPercent as int?,
     quotaUpdatedMs: quotaUpdatedMs ?? this.quotaUpdatedMs,
+    quotaSource: identical(quotaSource, _unset) ? this.quotaSource : quotaSource as String?,
     cooldownUntilMs: cooldownUntilMs ?? this.cooldownUntilMs,
     lastUsedMs: lastUsedMs ?? this.lastUsedMs,
     riskAcknowledgedMs: riskAcknowledgedMs ?? this.riskAcknowledgedMs,
@@ -165,6 +175,7 @@ class AccountRecord {
     'busyUntilMs': busyUntilMs,
     'quotaUsedPercent': quotaUsedPercent,
     'quotaUpdatedMs': quotaUpdatedMs,
+    'quotaSource': quotaSource,
     'cooldownUntilMs': cooldownUntilMs,
     'lastUsedMs': lastUsedMs,
     'riskAcknowledgedMs': riskAcknowledgedMs,
@@ -191,7 +202,8 @@ class AccountRecord {
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
-    quotaUpdatedMs: j['quotaUpdatedMs'] as int? ?? 0,
+    quotaUpdatedMs: j['quotaUpdatedMs'] is int ? j['quotaUpdatedMs'] as int : 0,
+    quotaSource: j['quotaSource'] is String ? j['quotaSource'] as String : null,
     cooldownUntilMs: j['cooldownUntilMs'] as int? ?? 0,
     lastUsedMs: j['lastUsedMs'] as int? ?? 0,
     riskAcknowledgedMs: j['riskAcknowledgedMs'] as int? ?? 0,
@@ -228,7 +240,10 @@ final class AccountStore {
     return run;
   }
 
-  Future<List<AccountRecord>> list() => _serialized(_list);
+  Future<List<AccountRecord>> list() => _serialized(() async {
+    await AntiBanPolicy.loadQuarantine();
+    return _list();
+  });
 
   Future<List<AccountRecord>> _list() async {
     final prefs = await _prefs;
@@ -264,6 +279,8 @@ final class AccountStore {
           optBool('needsAuth') &&
           optBool('authCookieExact') &&
           optInt('busyUntilMs') &&
+          optInt('quotaUpdatedMs') &&
+          optStr('quotaSource', 16) &&
           optInt('cooldownUntilMs') &&
           optInt('lastUsedMs') &&
           optInt('riskAcknowledgedMs') &&
@@ -538,15 +555,87 @@ final class AccountStore {
     );
   });
 
-  /// 额度生产者:抓取/人工录入后落盘(钳制在构造)。
-  Future<AccountRecord> recordQuota(AccountRecord record, int? usedPercent) => _serialized(() async {
+  /// 额度生产者(内部):来源必标,CAS 期望时间戳防旧值覆盖新值。
+  Future<AccountRecord> _recordQuota(
+    AccountRecord record,
+    int? usedPercent, {
+    required String? source,
+    int? expectedQuotaUpdatedMs,
+    int? stampMs,
+  }) async {
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
+    if (expectedQuotaUpdatedMs != null && stored.quotaUpdatedMs != expectedQuotaUpdatedMs) {
+      throw StateError('QUOTA_CAS_CONFLICT');
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final stamp = usedPercent == null ? 0 : (stampMs ?? now);
+    if (usedPercent != null && (stamp <= 0 || stamp > now + 5 * 60 * 1000)) {
+      throw StateError('QUOTA_STAMP_INVALID');
+    }
     return _upsert(
-      stored.copyWith(quotaUsedPercent: usedPercent, quotaUpdatedMs: usedPercent == null ? 0 : DateTime.now().millisecondsSinceEpoch, proxyUrl: null, hasProxy: stored.hasProxy),
+      stored.copyWith(
+        quotaUsedPercent: usedPercent,
+        quotaUpdatedMs: stamp,
+        quotaSource: usedPercent == null ? null : source,
+        proxyUrl: null,
+        hasProxy: stored.hasProxy,
+      ),
       trustedTransition: true,
     );
+  }
+
+  /// 手动额度守卫:仅无抓取源渠道、门开、已认证、非 needsAuth/
+  /// 冷却/忙/隔离;抓取额度禁止手动覆盖;值域 0..100。
+  Future<AccountRecord> recordManualQuota(AccountRecord record, int usedPercent) => _serialized(() async {
+    if (usedPercent < 0 || usedPercent > 100) throw StateError('QUOTA_VALUE_INVALID');
+    final stored = await _bound(record);
+    AccountChannelGate.require(stored.channel);
+    if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
+    if (stored.channel == AccountChannel.cue ||
+        stored.channel == AccountChannel.xiaodou ||
+        stored.channel == AccountChannel.gemini ||
+        stored.channel == AccountChannel.dot) {
+      throw StateError('QUOTA_MANUAL_NOT_ALLOWED');
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!stored.authenticated ||
+        stored.needsAuth ||
+        stored.cooldownUntilMs > now ||
+        stored.busyUntilMs > now ||
+        AntiBanPolicy.isQuarantined(stored.channel)) {
+      throw StateError('QUOTA_MANUAL_GUARD');
+    }
+    if (stored.quotaSource == 'fetched' && !stored.quotaStale(now)) {
+      throw StateError('QUOTA_FETCHED_NOT_MANUAL');
+    }
+    return _recordQuota(stored, usedPercent, source: 'manual');
   });
+
+  /// 抓取额度落盘(syncQuota 专用):CAS+抓取开始时刻打戳,
+  /// 旧抓取不得覆盖新值刷新 TTL。usedPercent=null 清未知。
+  Future<AccountRecord> recordFetchedQuota(
+    AccountRecord record,
+    int? usedPercent, {
+    required int expectedQuotaUpdatedMs,
+    required int fetchStartedMs,
+  }) => _serialized(
+    () => _recordQuota(
+      record,
+      usedPercent,
+      source: 'fetched',
+      expectedQuotaUpdatedMs: expectedQuotaUpdatedMs,
+      stampMs: fetchStartedMs,
+    ),
+  );
+
+  /// 兼容旧入口:等同手动额度守卫,不再是无守卫万能写。
+  Future<AccountRecord> recordQuota(AccountRecord record, int? usedPercent) async {
+    if (usedPercent == null) {
+      return _serialized(() => _recordQuota(record, null, source: null));
+    }
+    return recordManualQuota(record, usedPercent);
+  }
 
   /// 使用生产者:最近使用+忙碌截止落盘(间隔/并发依据)。
   Future<AccountRecord> markUsed(
@@ -578,6 +667,9 @@ final class AccountStore {
         needsAuth: true,
         busyUntilMs: 0,
         cooldownUntilMs: nowMs + 120000,
+        quotaUsedPercent: null,
+        quotaUpdatedMs: 0,
+        quotaSource: null,
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
@@ -597,6 +689,7 @@ final class AccountStore {
     if (record.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
     final stored = await _bound(record);
     if (!stored.needsAuth) throw StateError('AUTH_RECOVERY_NOT_NEEDED');
+    if (source == AuthSource.verified) await _requireCaptureMarker(stored);
     return _upsert(
       stored.copyWith(
         enabled: false,
@@ -606,12 +699,26 @@ final class AccountStore {
         needsAuth: false,
         busyUntilMs: 0,
         cooldownUntilMs: 0,
+        quotaUsedPercent: null,
+        quotaUpdatedMs: 0,
+        quotaSource: null,
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
       trustedTransition: true,
     );
   });
+
+  /// verified 凭据核实:source 自称不作数,vault 须有捕获标记
+  /// (captureCookieToVault 原生精确 cookie 捕获后写入并重读核实)。
+  Future<void> _requireCaptureMarker(AccountRecord stored) async {
+    final descriptor = descriptorForAccount(stored);
+    if (descriptor == null) throw StateError('VERIFIED_NO_DESCRIPTOR');
+    final marker = await _vault.get(stored.id, 'cookie:${descriptor.cookieDomain}');
+    if (marker == null || !marker.startsWith('native-captured:') || marker.length <= 'native-captured:'.length) {
+      throw StateError('VERIFIED_CAPTURE_MARKER_MISSING');
+    }
+  }
 
   /// 风险确认生产者:人工确认后才写 riskAcknowledgedMs。
   Future<AccountRecord> acknowledgeRisk(AccountRecord record, int nowMs) => _serialized(() async {
@@ -638,12 +745,16 @@ final class AccountStore {
     }
     final stored = await _bound(record);
     if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
+    if (source == AuthSource.verified) await _requireCaptureMarker(stored);
     return _upsert(
       stored.copyWith(
         authenticated: true,
         authSource: source,
         authCookieExact: source == AuthSource.verified,
         enabled: false,
+        quotaUsedPercent: null,
+        quotaUpdatedMs: 0,
+        quotaSource: null,
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
@@ -681,6 +792,9 @@ final class AccountStore {
         needsAuth: true,
         busyUntilMs: 0,
         cooldownUntilMs: nowMs + 120000,
+        quotaUsedPercent: null,
+        quotaUpdatedMs: 0,
+        quotaSource: null,
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
@@ -697,9 +811,16 @@ final class AccountStore {
       if (r.enabled ||
           r.authenticated ||
           r.authSource != AuthSource.none ||
+          r.authCookieExact ||
           r.needsAuth ||
           r.riskAcknowledgedMs != 0 ||
-          r.hasProxy) {
+          r.hasProxy ||
+          r.quotaUsedPercent != null ||
+          r.quotaUpdatedMs != 0 ||
+          r.quotaSource != null ||
+          r.cooldownUntilMs != 0 ||
+          r.busyUntilMs != 0 ||
+          r.lastUsedMs != 0) {
         throw StateError('IMPORT_RECORD_NOT_FRESH');
       }
       if (!isValidAccountId(r.id) || !isValidAccountId(r.profileId)) {

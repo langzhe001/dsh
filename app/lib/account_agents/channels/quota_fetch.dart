@@ -11,7 +11,7 @@
 import 'dart:convert';
 
 import '../gate/account_channel_gate.dart';
-import 'channel_adapter.dart' show ChannelErrorKind, ChannelFlow;
+import 'channel_adapter.dart' show ChannelFlow;
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
@@ -125,9 +125,24 @@ abstract final class QuotaFetch {
     };
   }
 
-  /// 抓取并落盘:门开+verified+无代理+间隔下限;解析不出百分比
-  /// 不改缓存返回 null;auth 失效抛错由调用方停号,不轮换。
+  static final _inFlight = <String, Future<int?>>{};
+
+  /// 抓取并落盘:门开+verified+无代理+间隔下限+并发 join;
+  /// 完成时 CAS+复查,旧抓取不覆盖新值;错误中央停号落盘。
   static Future<int?> syncQuota(
+    AccountStore store,
+    AccountRecord account, {
+    QuotaTransport? transport,
+    int? nowMs,
+  }) {
+    final running = _inFlight[account.id];
+    if (running != null) return running;
+    final future = _syncQuota(store, account, transport: transport, nowMs: nowMs);
+    _inFlight[account.id] = future;
+    return future.whenComplete(() => _inFlight.remove(account.id));
+  }
+
+  static Future<int?> _syncQuota(
     AccountStore store,
     AccountRecord account, {
     QuotaTransport? transport,
@@ -135,7 +150,6 @@ abstract final class QuotaFetch {
   }) async {
     if (!supports(account.channel)) return null;
     AccountChannelGate.require(account.channel);
-    // 以落盘记录为准,不信调用方过期快照(渠道/认证/代理/冷却)。
     final stored = (await store.list()).where((a) => a.id == account.id).firstOrNull;
     if (stored == null || stored.channel != account.channel) {
       throw StateError('额度抓取账号不存在或渠道不符');
@@ -150,43 +164,46 @@ abstract final class QuotaFetch {
       throw StateError('代理尚未接线:拒绝直连抓取防出口泄漏');
     }
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    if (stored.cooldownUntilMs > now || stored.busyUntilMs > now) {
-      throw StateError('账号冷却/忙碌中,额度抓取停抓不撞风控');
+    if (now > DateTime.now().millisecondsSinceEpoch + 5 * 60 * 1000) {
+      throw StateError('额度抓取时钟异常,拒绝');
+    }
+    if (stored.cooldownUntilMs > now || stored.busyUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
+      throw StateError('账号冷却/忙碌/隔离中,额度抓取停抓不撞风控');
     }
     final last = _lastFetchMs[stored.id] ?? 0;
-    if (now - last < minFetchIntervalMs) return stored.quotaUsedPercent;
-    _lastFetchMs[stored.id] = now;
+    if (last > 0 && now >= last && now - last < minFetchIntervalMs) {
+      // 限频只回新鲜缓存,过期/未知不冒充同步结果。
+      return stored.quotaStale(now) ? null : stored.quotaUsedPercent;
+    }
+    final expectedStamp = stored.quotaUpdatedMs;
     final t = transport ?? AccountProfileStoreBridge.quotaFetch;
     final String json;
     try {
       json = await t(stored);
     } catch (e) {
-      // auth/429/风控/封禁落盘停号冷却,不只抛给 UI 了事。
-      final kind = ChannelFlow.classifyNativeError('$e');
-      if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
-        AntiBanPolicy.quarantineChannel(stored.channel);
-      }
-      await (switch (kind) {
-        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(stored, now),
-        ChannelErrorKind.rateLimited ||
-        ChannelErrorKind.captcha ||
-        ChannelErrorKind.riskControl => store.recordRiskHit(stored, now),
-        _ => Future.value(stored),
-      }).then((_) {
-        AntiBanPolicy.clearQuarantine(stored.channel);
-        return stored;
-      }).catchError((Object persistError) {
-        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
-      });
+      _lastFetchMs[stored.id] = now;
+      await ChannelFlow.persistStop(store, stored, ChannelFlow.classifyNativeError('$e'), originalError: e);
       rethrow;
     }
-    final used = parseUsedPercent(stored.channel, json);
-    if (used == null) {
-      // 解析未知清旧缓存,旧低额度不得继续冒充当前额度。
-      await store.recordQuota(stored, null);
+    _lastFetchMs[stored.id] = now;
+    // 完成复查:门/auth/冷却/隔离中途变化则不落盘旧结果。
+    AccountChannelGate.require(stored.channel);
+    final fresh = (await store.list()).where((a) => a.id == stored.id).firstOrNull;
+    if (fresh == null ||
+        fresh.needsAuth ||
+        !fresh.authenticated ||
+        fresh.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch ||
+        AntiBanPolicy.isQuarantined(stored.channel)) {
+      throw StateError('额度抓取期间账号状态变化,结果丢弃');
+    }
+    final int? used;
+    try {
+      used = parseUsedPercent(stored.channel, json);
+    } catch (_) {
+      await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
       return null;
     }
-    await store.recordQuota(stored, used);
+    await store.recordFetchedQuota(stored, used, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
     return used;
   }
 }

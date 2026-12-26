@@ -20,7 +20,7 @@ AccountRecord _muse({AuthSource source = AuthSource.verified, String id = 'acct-
   authCookieExact: true,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: 10,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,
   createdMs: 1,
 );
 

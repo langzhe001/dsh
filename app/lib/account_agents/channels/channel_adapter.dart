@@ -303,10 +303,8 @@ abstract final class ChannelFlow {
   /// 关键词一律映射停号类,不得落 network 绕过冷却落盘。
   static ChannelErrorKind classifyNativeError(String raw) {
     final s = raw.toUpperCase();
-    if (s.contains('NEEDS_AUTH') || s.contains('HTTP_401') || s.contains('HTTP_403') ||
-        s.contains('HANDSHAKE_401') || s.contains('HANDSHAKE_403')) {
-      return ChannelErrorKind.auth;
-    }
+    // 部分分类优先级:封号 > 验证码 > 429 > 风控 > auth > 协议。
+    // NEEDS_AUTH 字样不得掩盖同串的封号/429(部分文本+错误终态)。
     if (s.contains('BANNED') || s.contains('ACCOUNT_DISABLED') || s.contains('DEACTIVATED')) {
       return ChannelErrorKind.banned;
     }
@@ -319,10 +317,41 @@ abstract final class ChannelFlow {
         s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT')) {
       return ChannelErrorKind.riskControl;
     }
+    if (s.contains('NEEDS_AUTH') || s.contains('HTTP_401') || s.contains('HTTP_403') ||
+        s.contains('HANDSHAKE_401') || s.contains('HANDSHAKE_403')) {
+      return ChannelErrorKind.auth;
+    }
     if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP_426')) {
       return ChannelErrorKind.protocolChanged;
     }
     return ChannelErrorKind.network;
+  }
+
+  /// 中央停号落盘:风险类先持令牌持久隔离整渠道,落盘成功才按
+  /// 令牌解除(持久状态接管);落盘失败隔离保留跨重启。
+  /// network/unknown 不隔离、不误清他人隔离。冷却以落盘时刻计。
+  static Future<void> persistStop(
+    AccountStore store,
+    AccountRecord account,
+    ChannelErrorKind kind, {
+    Object? originalError,
+  }) async {
+    if (kind == ChannelErrorKind.network || kind == ChannelErrorKind.unknown) return;
+    final token = await AntiBanPolicy.quarantineChannel(account.channel);
+    try {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await switch (kind) {
+        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, now),
+        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, now),
+        ChannelErrorKind.rateLimited ||
+        ChannelErrorKind.captcha ||
+        ChannelErrorKind.riskControl => store.recordRiskHit(account, now),
+        _ => Future.value(account),
+      };
+    } catch (persistError) {
+      throw StateError('停号落盘失败(fail-closed,渠道已持久隔离):$persistError;原错误:$originalError');
+    }
+    await AntiBanPolicy.clearQuarantine(account.channel, token);
   }
 
   static bool shouldCooldown(ChannelErrorKind kind) =>

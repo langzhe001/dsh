@@ -345,10 +345,7 @@ abstract final class XiaodouSender {
           outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
     }
     // 部分文本+429/风控错误码:先抛停号类,不当成功掩盖冷却。
-    if (acc.errorCode == 429 ||
-        (acc.errorMsg != null &&
-            ChannelFlow.classifyNativeError(acc.errorMsg!) != ChannelErrorKind.network &&
-            ChannelFlow.classifyNativeError(acc.errorMsg!) != ChannelErrorKind.unknown)) {
+    if (acc.errorCode == 429 || acc.errorMsg != null) {
       throw XiaodouSendException(
         acc.errorMsg ?? '小豆限流 429',
         outcome: TurnOutcome.submitted,
@@ -371,8 +368,14 @@ abstract final class XiaodouSender {
             startedSec: startedMs ~/ 1000,
           );
           if (found != null && found.length > text.length) text = found;
-        } catch (_) {
-          break; // 轮询失败不掩盖已提交事实
+        } catch (e) {
+          // 轮询 429/auth/风控不得吞:重抛停号带部分文本。
+          final kind = ChannelFlow.classifyNativeError('$e');
+          if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
+            throw XiaodouSendException('小豆轮询失败: $e',
+                outcome: TurnOutcome.submitted, kind: kind, partialText: text);
+          }
+          break; // 网络抖动不掩盖已提交事实
         }
       }
     }
@@ -429,24 +432,7 @@ abstract final class XiaodouSender {
       await store.markUsed(account, now, reservationToken: reservation.token);
       return await sendOnce(account, prompt, transport: transport, pollTransport: pollTransport);
     } on XiaodouSendException catch (e) {
-      final errNow = DateTime.now().millisecondsSinceEpoch;
-      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
-        AntiBanPolicy.quarantineChannel(account.channel);
-      }
-      await (switch (e.kind) {
-        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
-        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
-        ChannelErrorKind.rateLimited ||
-        ChannelErrorKind.captcha ||
-        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
-        _ => Future.value(account),
-      }).then((_) {
-        AntiBanPolicy.clearQuarantine(account.channel);
-        return account;
-      }).catchError((Object persistError) {
-        // 隔离保留:落盘成功前整渠道停选,不换号续打。
-        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
-      });
+      await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);

@@ -18,7 +18,7 @@ AccountRecord _account({bool enabled = true, bool authenticated = true}) => Acco
   authenticated: authenticated,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: 30,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,
   createdMs: 1,
 );
 

@@ -6,7 +6,10 @@
 //   其他账号续打(同出口换号撞风控正是封号形态,A-81)
 // - 单账号并发 1(忙碌截止)、请求最小间隔带抖动、粘性选号
 // - 未确认封号风险/未认证的账号不得进入自动化
+import 'dart:convert';
 import 'dart:math';
+
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
@@ -32,10 +35,58 @@ abstract final class AntiBanPolicy {
 
   /// 停号落盘失败的渠道级内存隔离:落盘成功前整渠道停选,
   /// 防换号续打;落盘成功后移除由持久状态接管。
-  static final _quarantinedChannels = <AccountChannel>{};
-  static void quarantineChannel(AccountChannel c) => _quarantinedChannels.add(c);
-  static void clearQuarantine(AccountChannel c) => _quarantinedChannels.remove(c);
-  static bool isQuarantined(AccountChannel c) => _quarantinedChannels.contains(c);
+  static final _quarantinedChannels = <AccountChannel, Set<String>>{};
+  static const _quarantineKey = 'account_agents.quarantine.v1';
+  static bool isQuarantined(AccountChannel c) => (_quarantinedChannels[c]?.isNotEmpty ?? false);
+
+  static String _newToken() {
+    final r = Random.secure();
+    return List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  static Future<void> _persistQuarantine() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = jsonEncode({for (final e in _quarantinedChannels.entries) e.key.name: e.value.toList()});
+    if (!await prefs.setString(_quarantineKey, encoded) || prefs.getString(_quarantineKey) != encoded) {
+      throw StateError('QUARANTINE_PERSIST_FAILED');
+    }
+  }
+
+  /// 隔离令牌持久:停号落盘失败的隔离跨重启保留;令牌所有权,
+  /// 并发他路/unknown 错误不得误清他人隔离。落盘成功后持令牌清。
+  static Future<String> quarantineChannel(AccountChannel c) async {
+    final token = _newToken();
+    (_quarantinedChannels[c] ??= {}).add(token);
+    await _persistQuarantine();
+    return token;
+  }
+
+  static Future<void> clearQuarantine(AccountChannel c, String token) async {
+    if (!(_quarantinedChannels[c]?.remove(token) ?? false)) return;
+    if (_quarantinedChannels[c]!.isEmpty) _quarantinedChannels.remove(c);
+    await _persistQuarantine();
+  }
+
+  /// 启动/列表时恢复持久隔离(合并内存,不覆盖在飞令牌)。
+  static Future<void> loadQuarantine() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_quarantineKey);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      for (final e in decoded.entries) {
+        final channel = AccountChannel.values.where((c) => c.name == e.key).firstOrNull;
+        if (channel == null || e.value is! List) continue;
+        (_quarantinedChannels[channel] ??= {}).addAll((e.value as List).whereType<String>());
+      }
+    } catch (_) {
+      // 损坏隔离记录 fail-closed:全渠道隔离待人工清理,不放行。
+      for (final c in AccountChannel.values) {
+        (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record');
+      }
+    }
+  }
 
   static void _pruneReservations(int nowMs) => _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
 
@@ -68,18 +119,19 @@ abstract final class AntiBanPolicy {
   }
 
   static AccountHealth health(AccountRecord a, int nowMs) {
-    if (_quarantinedChannels.contains(a.channel)) return AccountHealth.quarantined;
+    if (isQuarantined(a.channel)) return AccountHealth.quarantined;
     if (a.needsAuth) return AccountHealth.needsAuth;
     if (!a.enabled) return AccountHealth.disabled;
     if (a.riskAcknowledgedMs == 0) return AccountHealth.unacknowledged;
     if (a.cooldownUntilMs > nowMs) return AccountHealth.cooling;
     if (!a.authenticated) return AccountHealth.unauthenticated;
-    if (a.busyUntilMs > nowMs) return AccountHealth.busy;
     // 额度未知 fail-closed:中央层一律不可用,不按 50% 估放行;
     // 过期额度(>24h)按未知。须抓取/人工确认后才可发送。
+    // 额度判定先于 busy:忙碌不得掩盖未知/耗尽(收养豁免只豁免忙)。
     if (a.quotaUsedPercent == null || a.quotaStale(nowMs)) return AccountHealth.quotaUnknown;
     final quota = a.quotaUsedPercent!.clamp(0, 100);
     if (quota >= quotaStopPercent) return AccountHealth.exhausted;
+    if (a.busyUntilMs > nowMs) return AccountHealth.busy;
     if (quota >= quotaWarnPercent) return AccountHealth.warnQuota;
     return AccountHealth.ok;
   }
@@ -95,18 +147,23 @@ abstract final class AntiBanPolicy {
 
   /// 额度分档(原 evaluate_account_quota):<85 tier0,85-99 tier1,
   /// 未知 tier3(按 50% 估),>=100 depleted 不可选。
-  static int quotaTier(AccountRecord a) {
+  static int quotaTier(AccountRecord a, [int? nowMs]) {
+    if (nowMs != null && a.quotaStale(nowMs)) return 3;
     final q = a.quotaUsedPercent?.clamp(0, 100);
     if (q == null) return 3;
     if (q >= quotaStopPercent) return 4;
     return q >= quotaWarnPercent ? 1 : 0;
   }
 
-  static int effectiveUsedPercent(AccountRecord a) => (a.quotaUsedPercent ?? unknownQuotaAssumedPercent).clamp(0, 100);
+  static int effectiveUsedPercent(AccountRecord a, [int? nowMs]) =>
+      (nowMs != null && a.quotaStale(nowMs) ? unknownQuotaAssumedPercent : (a.quotaUsedPercent ?? unknownQuotaAssumedPercent))
+          .clamp(0, 100);
 
   /// 粘性可用:原 sticky_ok = 已用 <85(未知不粘)。
-  static bool stickyOk(AccountRecord a) =>
-      a.quotaUsedPercent != null && a.quotaUsedPercent!.clamp(0, 100) < quotaWarnPercent;
+  static bool stickyOk(AccountRecord a, [int? nowMs]) =>
+      a.quotaUsedPercent != null &&
+      !(nowMs != null && a.quotaStale(nowMs)) &&
+      a.quotaUsedPercent!.clamp(0, 100) < quotaWarnPercent;
 
   /// 选号(原 select_auto_channel_account):渠道门关整轮停选;
   /// 同渠道任一启用账号冷却中整轮停选不轮换续打;粘性账号
@@ -131,7 +188,10 @@ abstract final class AntiBanPolicy {
     ];
     // 冲突组也停轮:任一同渠道记录冷却/NeedsAuth 整轮停选,
     // 不得靠重复冲突藏起封号账号绕停轮。
-    if (channelAccounts.any((a) => a.cooldownUntilMs > nowMs || (a.needsAuth && a.enabled))) return null;
+    if (isQuarantined(channel)) return null;
+    // 停轮语义:needsAuth 落盘即禁用,不得再要求 enabled 才停轮
+    // (否则停号成功之时正是停轮失效之时,换号续打)。
+    if (channelAccounts.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
     // 去重:同 id 或同 profile 冲突整组排除,完全相同只留一份。
     final byId = <String, List<AccountRecord>>{};
     for (final a in channelAccounts) {
@@ -160,10 +220,10 @@ abstract final class AntiBanPolicy {
         if (a.id != stickyId) continue;
         // 粘性耗尽/警告(>=85 含 100)落入排序另选;冷却/忙/未认证/
         // NeedsAuth/禁用停选不静默换号。
-        if (usable(a, nowMs) && eligible(a) && stickyOk(a) && intervalOk(a, nowMs)) {
+        if (usable(a, nowMs) && eligible(a) && stickyOk(a, nowMs) && intervalOk(a, nowMs)) {
           return a;
         }
-        if (usable(a, nowMs) && eligible(a) && stickyOk(a) && !intervalOk(a, nowMs)) return null;
+        if (usable(a, nowMs) && eligible(a) && stickyOk(a, nowMs) && !intervalOk(a, nowMs)) return null;
         if (health(a, nowMs) == AccountHealth.exhausted) break;
         if (_reservations.containsKey(a.id)) return null;
         if (excludedIds.contains(a.id)) break;
@@ -180,8 +240,8 @@ abstract final class AntiBanPolicy {
       final keys = <int Function(AccountRecord)>[
         (a) => a.cooldownUntilMs > nowMs ? 1 : 0,
         (a) => a.busyUntilMs > nowMs ? 1 : 0,
-        quotaTier,
-        effectiveUsedPercent,
+        (a) => quotaTier(a, nowMs),
+        (a) => effectiveUsedPercent(a, nowMs),
         (a) => a.lastUsedMs,
       ];
       for (final k in keys) {
@@ -231,18 +291,24 @@ abstract final class AntiBanPolicy {
     }
     // 预留后复查停轮:同渠道任一冷却/NeedsAuth/隔离即拒绝,
     // 本号健康非 ok/warnQuota(busy 为本轮占号豁免)拒绝。
-    if (_quarantinedChannels.contains(channel)) return null;
-    if (accounts.any((a) => a.channel == channel && (a.cooldownUntilMs > nowMs || (a.needsAuth && a.enabled)))) {
+    // 收养回退全查:门/custom origin/停轮/冲突/verified 精确 cookie/
+    // 代理/间隔,不得比 pickAndReserve 宽松(收养不是绕守卫的后门)。
+    if (!AccountChannelGate.allows(channel)) return null;
+    if (isQuarantined(channel)) return null;
+    if (accounts.any((a) => a.channel == channel && (a.cooldownUntilMs > nowMs || a.needsAuth))) {
       return null;
     }
-    for (final a in accounts) {
-      if (a.id == accountId && a.channel == channel) {
-        final h = health(a, nowMs);
-        if (h != AccountHealth.ok && h != AccountHealth.warnQuota && h != AccountHealth.busy) return null;
-        return (a, reservation);
-      }
-    }
-    return null;
+    final matches = [for (final a in accounts) if (a.id == accountId && a.channel == channel) a];
+    if (matches.length != 1) return null;
+    final a = matches.single;
+    if (accounts.any((x) => x.id != a.id && x.profileId == a.profileId)) return null;
+    if (channel == AccountChannel.custom && !AccountChannelGate.allowsCustomOrigin(a.customSiteOrigin)) return null;
+    if (a.authSource != AuthSource.verified || !a.authCookieExact || a.hasProxy) return null;
+    final h = health(a, nowMs);
+    if (h != AccountHealth.ok && h != AccountHealth.warnQuota && h != AccountHealth.busy) return null;
+    // 间隔:本轮已 markUsed(busy 中)豁免;未忙则须满足最小间隔。
+    if (h != AccountHealth.busy && !intervalOk(a, nowMs)) return null;
+    return (a, reservation);
   }
 
   /// 风控命中后的冷却截止;命中即停号,不自动重试。

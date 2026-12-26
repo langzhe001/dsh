@@ -34,10 +34,11 @@ typedef HarkTransport = Future<(int, String)> Function(
 });
 
 class HarkSendException implements Exception {
-  HarkSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  HarkSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown, this.partialText = ''});
   final String message;
   final TurnOutcome outcome;
   final ChannelErrorKind kind;
+  final String partialText;
   @override
   String toString() => 'HarkSendException($outcome,$kind): $message';
 }
@@ -57,7 +58,6 @@ class _Msg {
   String content;
   bool streaming;
   String lastDelta = '';
-  final seenDeltas = <String>{};
 }
 
 abstract final class HarkSender {
@@ -92,9 +92,10 @@ abstract final class HarkSender {
     final messages = <String, _Msg>{};
     // 2) 预轮询基线(原版 2 次尝试):基线失败绝不发送——
     // 无基线时旧 assistant 回复会被误认本轮回复(假回复)。
+    final seenFrames = <String>{};
     var baselineOk = false;
     for (var i = 0; i < 2 && !baselineOk; i++) {
-      baselineOk = await _poll(t, account, cid, managerId, messages);
+      baselineOk = await _poll(t, account, cid, managerId, messages, seenFrames: seenFrames);
     }
     if (!baselineOk) {
       throw HarkSendException('Hark 预轮询基线失败,未发送防假回复',
@@ -122,8 +123,14 @@ abstract final class HarkSender {
         body: body,
       );
     } catch (e) {
-      // POST 已发出但结果未知:按已提交对待,禁止重发/DOM 回退。
-      throw HarkSendException('Hark 发送请求失败: $e', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+      // 原生 needs-auth 在提交前核查抛出=确认未提交;其余 POST
+      // 已发出结果未知按已提交对待,禁止重发/DOM 回退。429 分类保留。
+      final kind = ChannelFlow.classifyNativeError('$e');
+      throw HarkSendException(
+        'Hark 发送请求失败: $e',
+        outcome: kind == ChannelErrorKind.auth ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
+        kind: kind,
+      );
     }
     if (sendStatus < 200 || sendStatus >= 300) {
       // 明确拒绝码=确认未提交(原版 checkpoint(false) 同集);
@@ -141,7 +148,7 @@ abstract final class HarkSender {
     var lastText = '';
     while (DateTime.now().isBefore(deadline)) {
       try {
-        await _poll(t, account, cid, managerId, messages, submitted: true);
+        await _poll(t, account, cid, managerId, messages, submitted: true, seenFrames: seenFrames);
       } on HarkSendException catch (e) {
         // 已提交阶段:auth/429/风控停号如实抛 submitted 落盘冷却,
         // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
@@ -156,14 +163,19 @@ abstract final class HarkSender {
       }
       await Future<void>.delayed(pollInterval);
     }
-    throw HarkSendException('Hark 回复轮询超时(已提交,不重发)', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+    throw HarkSendException('Hark 回复轮询超时(已提交,不重发)',
+        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText);
   }
 
   static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
     try {
       return await t(a, method: 'GET', path: path, query: query);
+    } on HarkSendException {
+      rethrow;
     } catch (e) {
-      throw HarkSendException('Hark 请求失败: $e', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+      // 原生 HARK_NEEDS_AUTH/429 等码不得改写成 network 吞掉停号。
+      final kind = ChannelFlow.classifyNativeError('$e');
+      throw HarkSendException('Hark 请求失败: $e', outcome: TurnOutcome.notSubmitted, kind: kind);
     }
   }
 
@@ -192,6 +204,7 @@ abstract final class HarkSender {
     String managerId,
     Map<String, _Msg> messages, {
     bool submitted = false,
+    Set<String>? seenFrames,
   }) async {
     final (status, body) = await _get(t, a, '$_api/sync/poll', {
       'conversationId': cid,
@@ -218,6 +231,8 @@ abstract final class HarkSender {
     if (decoded == null) return false;
     final frames = decoded['frames'];
     if (frames is! List) return false;
+    // 先全量校验再应用:畸形帧不得半应用污染基线后重试重复拼接。
+    final parsed = <Map<String, dynamic>>[];
     for (final fr in frames) {
       final v = fr is String ? _jsonOrNull(fr) : (fr is Map ? fr.cast<String, dynamic>() : null);
       if (v == null) return false;
@@ -231,6 +246,12 @@ abstract final class HarkSender {
       } else {
         return false;
       }
+      parsed.add(v);
+    }
+    for (final v in parsed) {
+      // 基线去重按帧指纹:重放帧整帧跳过;合法重复 delta 文本
+      // 在不同帧中照常拼接,不按内容误杀。
+      if (seenFrames != null && !seenFrames.add(jsonEncode(v))) continue;
       _applyFrame(v, messages);
     }
     return true;
@@ -239,13 +260,11 @@ abstract final class HarkSender {
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m) {
     final mid = (m['id']?.toString() ?? id ?? '').trim();
     if (mid.isEmpty) return;
-    final prev = messages[mid];
     final msg = _Msg(
       m['role']?.toString() ?? '',
       (m['content'] ?? m['text'] ?? m['message'] ?? '').toString(),
       m['isStreaming'] == true,
     );
-    if (prev != null) msg.seenDeltas.addAll(prev.seenDeltas);
     messages[mid] = msg;
   }
 
@@ -281,14 +300,9 @@ abstract final class HarkSender {
                 if (c is String) {
                   existing.content = c;
                   // 有全文时同 patch delta 不再追加,防双计。
-                  if (fields['delta'] is String) existing.seenDeltas.add(fields['delta'] as String);
-                }
-                if (fields['delta'] is String) {
+                } else if (fields['delta'] is String) {
                   final d = fields['delta'] as String;
-                  // frames 重放同一 delta 不得重复拼接成假长回复。
-                  // 重放去重:同一 delta 文本在本消息内只拼一次
-                  // (frames 重放/乱序重发不得拼成假长回复)。
-                  if (d.isNotEmpty && existing.seenDeltas.add(d)) {
+                  if (d.isNotEmpty) {
                     existing.content += d;
                     existing.lastDelta = d;
                   }
@@ -364,24 +378,7 @@ abstract final class HarkSender {
       return await sendOnce(account, prompt, transport: transport);
     } on HarkSendException catch (e) {
       // 错误生产者:auth/banned->NeedsAuth,429/风控->冷却,协议->停用。
-      final errNow = DateTime.now().millisecondsSinceEpoch;
-      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
-        AntiBanPolicy.quarantineChannel(account.channel);
-      }
-      await (switch (e.kind) {
-        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
-        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
-        ChannelErrorKind.rateLimited ||
-        ChannelErrorKind.captcha ||
-        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
-        _ => Future.value(account),
-      }).then((_) {
-        AntiBanPolicy.clearQuarantine(account.channel);
-        return account;
-      }).catchError((Object persistError) {
-        // 隔离保留:落盘成功前整渠道停选,不换号续打。
-        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
-      });
+      await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);

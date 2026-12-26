@@ -15,7 +15,7 @@ AccountRecord rec(String id, {int lastUsed = 0, int quota = 10, String label = '
   enabled: true,
   authenticated: true,
   quotaUsedPercent: quota,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: 1000000,
   lastUsedMs: lastUsed,
   riskAcknowledgedMs: 1,
   createdMs: 0,

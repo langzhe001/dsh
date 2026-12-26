@@ -25,7 +25,7 @@ AccountRecord rec(
   authenticated: !needsAuth,
   needsAuth: needsAuth,
   quotaUsedPercent: quota,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: 1000000,
   cooldownUntilMs: cooldown,
   riskAcknowledgedMs: 1,
   createdMs: 0,
@@ -139,11 +139,15 @@ void main() {
     final seeded = await store.seedForTest(rec('a', cooldown: now + 5000));
     expect(() => store.upsert(seeded.copyWith(cooldownUntilMs: 0)), throwsStateError);
     expect(() => store.upsert(seeded.copyWith(quotaUsedPercent: 0)), throwsStateError);
-    final quota = await store.recordQuota(seeded, 42);
+    AccountChannelGate.rememberForTest(
+      const AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true),
+    );
+    final quota = await store.recordManualQuota(seeded, 42);
     expect(quota.quotaUsedPercent, 42);
-    final reservation = AntiBanPolicy.reserve(quota, now + 10000)!;
-    final used = await store.markUsed(quota, now + 10000, reservationToken: reservation.token);
-    expect(used.lastUsedMs, now + 10000);
+    final reservation = AntiBanPolicy.reserve(quota, DateTime.now().millisecondsSinceEpoch + 10000)!;
+    final usedAt = DateTime.now().millisecondsSinceEpoch + 10000;
+    final used = await store.markUsed(quota, usedAt, reservationToken: reservation.token);
+    expect(used.lastUsedMs, usedAt);
     final vault = AccountVault(prefs: prefs);
     expect(() => vault.deleteAccount('a\u0000b'), throwsArgumentError);
     expect(() => vault.hasAny(''), throwsArgumentError);

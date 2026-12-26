@@ -20,7 +20,7 @@ AccountRecord _hark({AuthSource source = AuthSource.verified, bool hasProxy = fa
   authCookieExact: true,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: 10,
-  quotaUpdatedMs: 9999999999999,
+  quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,
   createdMs: 1,
 );
 
