@@ -72,6 +72,10 @@ class _Msg {
   bool deltaOrigin = false;
   // final 吸收:显式终态+非空内容后,迟到 delta/全文/streaming 不再改写。
   bool isFinal = false;
+  // 角色别名封堵:任一层 sender/author/kind/type 指示 system/
+  // tool/function/developer/user 即永久封堵,assistant 标注
+  // 不洗白扩展冒充。
+  bool roleBlocked = false;
 }
 
 /// 占位合并:base 与先到 pending 按最大重叠拼接,不重复不丢字。
@@ -225,6 +229,8 @@ abstract final class HarkSender {
     final deadline = DateTime.now().add(pollDeadline);
     var settled = 0;
     var lastText = '';
+    var maxText = '';
+    bool? lastStreaming;
     while (DateTime.now().isBefore(deadline)) { gateStep();
       var pollOk = false;
       try {
@@ -242,18 +248,28 @@ abstract final class HarkSender {
       // 稳定终态:终态/未知标记稳定 3 轮;streaming=true 标记卡死时
       // 文本稳定 6 轮也收尾,不等到超时把完整回复降 partial。
       final needStable = streaming == false ? 3 : 12; // 流式/未知标记稳定截断不冒充完整,须更长稳定窗
-      if (!pollOk) {
-        settled = 0; // 畸形/失败轮询不凑 settled
+      // 空截/回截单调:文本曾达 max 后变空或回截为其前缀,
+      // 不凑稳定不认截断版完整,max 保留作 partial 证据。
+      final truncated = maxText.isNotEmpty &&
+          text.length < maxText.length &&
+          (text.isEmpty || maxText.startsWith(text));
+      if (text.length > maxText.length) maxText = text;
+      if (!pollOk || truncated) {
+        settled = 0; // 畸形/失败/截断轮询不凑 settled
+        if (truncated) lastText = maxText;
       } else if (text.isNotEmpty && text == lastText) {
+        // streaming 标记翻转重置稳定计数,不跨状态凑轮。
+        if (streaming != lastStreaming) settled = 0;
         if (++settled >= needStable) return text;
       } else {
         settled = 0;
         lastText = text;
       }
+      lastStreaming = streaming;
       await Future<void>.delayed(pollInterval);
     }
     throw HarkSendException('Hark 回复轮询超时(已提交,不重发)',
-        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId, beforeText, prompt));
+        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: maxText.isNotEmpty ? maxText : (lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId, beforeText, prompt)));
   }
 
   static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
@@ -514,7 +530,9 @@ abstract final class HarkSender {
     }
     final incoming = pickContent();
     final prev = messages[mid];
-    final roleIn = m['role']?.toString() ?? '';
+    final blockedIn = _blockedRoleOf(m);
+    final roleIn = blockedIn ?? m['role']?.toString() ?? '';
+    if (prev != null && blockedIn != null) prev.roleBlocked = true;
     if (prev != null && prev.isFinal) {
       // final 吸收:迟到 delta/streaming/异文不改写终态,角色仅
       // 占位未定角色时补齐。无序终快照例外:快照/entry 全文
@@ -575,6 +593,7 @@ abstract final class HarkSender {
     );
     if (msg.streaming == false && msg.content.trim().isNotEmpty) msg.isFinal = true;
     msg.deltaOrigin = prev?.deltaOrigin ?? false;
+    msg.roleBlocked = (prev?.roleBlocked ?? false) || blockedIn != null;
     // pending 已合并进 content;占位在 base 到达后解除。
     messages[mid] = msg;
   }
@@ -613,12 +632,19 @@ abstract final class HarkSender {
                   fields['text'] is String && (fields['text'] as String).isNotEmpty ||
                   fields['message'] is String && (fields['message'] as String).isNotEmpty ||
                   fields['delta'] is String && (fields['delta'] as String).isNotEmpty ||
-                  fields['role'] is String && (fields['role'] as String).isNotEmpty;
+                  fields['role'] is String && (fields['role'] as String).isNotEmpty ||
+                  fields['sender'] is String && (fields['sender'] as String).isNotEmpty ||
+                  fields['author'] is String && (fields['author'] as String).isNotEmpty;
               if (existing == null && id != null && hasPayload) {
                 existing = _Msg('', '', null)
                   ..placeholder = true
                   ..deltaOrigin = true;
                 messages[id] = existing;
+              }
+              final blockedField = _blockedRoleOf(fields);
+              if (existing != null && blockedField != null) {
+                existing.roleBlocked = true;
+                existing.role = blockedField;
               }
               if (existing != null && existing.isFinal) {
                 // final 吸收:迟到 delta/streaming/异文不改写终态;
@@ -695,21 +721,62 @@ abstract final class HarkSender {
   // 长文包含关系(重放换 id、加前后缀冒充)不认作本轮回复;
   // responseId 直达候选不走此过滤,真回复与基线同文仍可认。
   static String _normRole(String role) => role.trim().toLowerCase();
+  // 角色扩展别名:sender/author/actor/kind/type 任一指示非
+  // assistant 角色(system/tool/function/developer/user 及其
+  // 复合变体 system-message/tool_result)即封堵。
+  static String? _blockedRoleOf(Map<String, dynamic> m) {
+    for (final k in const ['role', 'sender', 'author', 'actor', 'kind', 'type', 'origin']) {
+      final v = m[k];
+      if (v is! String) continue;
+      final toks = v
+          .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'),
+              (mm) => '${mm[1]} ${mm[2]}')
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z]+'), ' ')
+          .split(' ')
+          .toSet();
+      for (final bad in const ['system', 'tool', 'function', 'developer', 'user', 'human']) {
+        if (toks.contains(bad)) return bad;
+      }
+    }
+    return null;
+  }
   // 回声归一:引号/括号/标点包裹的 prompt 原文仍是回声。
   static String _normEcho(String text) {
-    const strip = ' \t\n「『」』【】《》()[]<>"“”。.!！?？:：;；,，';
-    var t = text.trim();
+    var t = text
+        .replaceAll(RegExp(r'[\u200b\u200c\u200d\ufeff]'), '')
+        .replaceAll('＂', '"')
+        .replaceAll('＇', "'")
+        .trim();
+    // markdown/引用包裹与角色标签前缀剥离(**prompt**、> prompt、
+    // 用户:prompt、You said: prompt 仍是回声)。
+    t = t.replaceAll(RegExp(r'^(?:>\s*)+'), '');
+    t = t.replaceFirst(
+        RegExp(r'^(?:user|human|you said|prompt|用户|提问|问题)\s*[:：]\s*',
+            caseSensitive: false),
+        '');
+    const strip = ' \t\n「『」』【】《》()[]<>"“”。.!！?？:：;；,，*_`#~';
     while (t.isNotEmpty && strip.contains(t[0])) {
       t = t.substring(1).trimLeft();
     }
     while (t.isNotEmpty && strip.contains(t[t.length - 1])) {
       t = t.substring(0, t.length - 1).trimRight();
     }
-    return t.replaceAll(RegExp(r'\s+'), ' ');
+    return t.replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
   }
-  static bool _isEcho(String text, String prompt) =>
-      prompt.trim().isNotEmpty &&
-      _normEcho(text) == _normEcho(prompt);
+  static bool _isEcho(String text, String prompt) {
+    if (prompt.trim().isEmpty) return false;
+    final t = _normEcho(text);
+    final pr = _normEcho(prompt);
+    if (pr.isEmpty) return false;
+    if (t == pr) return true;
+    // 空格/重复/短包裹变体:去空格相等、prompt 重复、prompt
+    // 加短前后缀标签(<=12 字)仍是回声,不认作新回复。
+    if (t.replaceAll(' ', '') == pr.replaceAll(' ', '')) return true;
+    if (t == '$pr $pr' || t == '$pr$pr') return true;
+    if (t.contains(pr) && t.length <= pr.length + 12) return true;
+    return false;
+  }
   static bool _isBaselineLongText(String text, Map<String, String> beforeText) =>
       beforeText.values.any((b) {
         final base = b.trim();
@@ -737,6 +804,7 @@ abstract final class HarkSender {
     final d = messages[responseId];
     // direct 占位 partial 同候选门:prompt 回声/基线原文不冒充。
     if (d != null &&
+        !d.roleBlocked &&
         const {'assistant', ''}.contains(_normRole(d.role)) &&
         d.content.trim().isNotEmpty &&
         !_isEcho(d.content, prompt) &&
@@ -745,7 +813,7 @@ abstract final class HarkSender {
       return d.content.trim();
     }
     for (final e in messages.entries) {
-      if (_normRole(e.value.role) == 'assistant' && e.value.content.trim().isNotEmpty &&
+      if (!e.value.roleBlocked && _normRole(e.value.role) == 'assistant' && e.value.content.trim().isNotEmpty &&
           !_isEcho(e.value.content, prompt) &&
           (!beforeIds.contains(e.key) || _emptyBaseline(e.key, beforeIds, beforeText, responseId)) &&
           !_isBaselineLongText(e.value.content.trim(), beforeText)) {
@@ -768,6 +836,7 @@ abstract final class HarkSender {
     // 无回声不变式:direct 文本与 prompt 原文相同是用户回声,
     // 哪怕占位/assistant 标注也不认作新回复。
     if (direct != null &&
+        !direct.roleBlocked &&
         const {'assistant', ''}.contains(_normRole(direct.role)) &&
         direct.content.trim().isNotEmpty &&
         !_isEcho(direct.content, prompt) &&
@@ -795,8 +864,10 @@ abstract final class HarkSender {
       if (_isEcho(m.content, prompt)) continue; // 候选回声不认
       // 候选角色严格:assistant 或无角色 delta 占位;system/
       // tool/user(大小写变体)冒充角色不认。
-      final eligible = _normRole(m.role) == 'assistant' ||
-          ((m.placeholder || m.deltaOrigin) && _normRole(m.role).isEmpty);
+      final eligible = !m.roleBlocked &&
+          (_normRole(m.role) == 'assistant' ||
+              ((m.placeholder || m.deltaOrigin) &&
+                  _normRole(m.role).isEmpty));
       if (!eligible) continue;
       final cand = (m.content.trim(), m.streaming);
       if (m.streaming == false) {
@@ -816,6 +887,7 @@ abstract final class HarkSender {
     // 原文/prompt 回声不得冒充无回声新回复;真 delta 占位
     // (非基线非回声)仍可认,终态由稳定轮数定。
     if (direct != null &&
+        !direct.roleBlocked &&
         const {'assistant', ''}.contains(_normRole(direct.role)) &&
         direct.content.trim().isNotEmpty &&
         !_isEcho(direct.content, prompt) &&

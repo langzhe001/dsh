@@ -626,8 +626,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 val status = conn.responseCode
                 val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-                val text = stream?.readBytes()?.take(2 * 1024 * 1024)
-                    ?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+                val text = readCapped(stream, 2 * 1024 * 1024)
                 conn.disconnect()
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.success(mapOf("status" to status, "body" to text))
@@ -670,7 +669,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
         val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.readBytes()?.take(4 * 1024 * 1024)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+        val text = readCapped(stream, 4 * 1024 * 1024)
         conn.disconnect()
         return status to text
     }
@@ -943,7 +942,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val status = conn.responseCode
                 if (status !in 200..299) {
-                    val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(8192) } ?: ""
+                    val err = readCapped(conn.errorStream, 8192)
                     conn.disconnect()
                     // 已提交:structuredStop 的 PRE_ 升 POST_,不冒充未提交。
                     structuredStop(status, err, "XIAODOU")?.let {
@@ -1066,7 +1065,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
         val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.readBytes()?.take(2 * 1024 * 1024)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+        val text = readCapped(stream, 2 * 1024 * 1024)
         conn.disconnect()
         return status to text
     }
@@ -1271,18 +1270,44 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      * 代理未接线由 Dart 侧拒绝发送。未真机联调,实验性。
      */
 
+    // 响应 body 限读:只读上限字节,不 readBytes 全量入内存
+    // 再 take(巨 body OOM);截断语义与原 take 一致。
+    private fun readCapped(stream: java.io.InputStream?, cap: Int): String {
+        if (stream == null) return ""
+        val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        var remaining = cap
+        while (remaining > 0) {
+            val n = stream.read(chunk, 0, minOf(chunk.size, remaining))
+            if (n < 0) break
+            buf.write(chunk, 0, n)
+            remaining -= n
+        }
+        return buf.toString(Charsets.UTF_8.name())
+    }
+
     // 原生/Dart 统一 200 body 停判:良性 status/code 白名单,
     // 结构错误(error/errors/error_code/status_code/success:false/
     // 数字码)一律停;2xx 非 JSON 协议停,不续撞下一 RPC。
     private fun structuredStop(status: Int, body: String, prefix: String): String? {
+        // body 上限与 Dart 同表(4M):超限不解析不归一,
+        // fail-closed 协议停。
+        if (body.length > 4 * 1024 * 1024) return "PRE_${prefix}_PROTOCOL"
         // denied/expired 不良性(权限拒/会话过期须停);loading/ack 良性。
         val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","dismissed","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","loading","loaded","ack","acknowledged","heartbeat","connected","connecting","reconnecting","syncing","fetching","typing","received","seen","unread","draft","online","normal","default","alive","ping","pong","subscribed","trial","")
         // norm 单遍归一:camelCase 拆词(captchaSolvedFailed ->
         // captcha solved failed、quotaDone -> quota done、
         // cfRay -> cf ray),下划线/连字符/空白折叠为单空格。
         // 单遍扫描无正则回溯,大标量 CPU 线性有界。
-        fun norm(v: Any?): String {
-            val raw = v.toString()
+        fun norm(v: Any?, cap: Int = 8192): String {
+            // 巨串归一头尾帽:键名/标量归一拷贝有界,头尾停号
+            // 词不漏;全文扫描调用方显式传大 cap(已限 256K)。
+            val full = v.toString()
+            val raw = if (full.length > cap) {
+                full.take(cap / 2) + " " + full.takeLast(cap / 2)
+            } else {
+                full
+            }
             val sb = StringBuilder(raw.length + 8)
             var prev: Char? = null
             for (i in raw.indices) {
@@ -1308,7 +1333,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // (captcha_solved/quota_done/not_required)才良性;
         // captcha_not_solved/quota_not_done/unsolved/failed
         // 否定之否定必须停,已解决键假值同样停。
-        val resolvedTokens = setOf("solved", "passed", "verified", "done", "completed", "complete", "success", "successful", "successfully", "finished", "met")
+        val resolvedTokens = setOf("solved", "passed", "verified", "done", "completed", "complete", "success", "successful", "successfully", "finished", "met", "resolved")
         val subjectHints = mapOf(
             "captcha" to "captcha", "verification" to "captcha",
             "verify" to "captcha", "human" to "captcha",
@@ -1326,12 +1351,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val hardNeg = setOf("unsolved", "unverified", "unpassed", "incomplete", "unfinished", "failed", "failure", "failing", "unmet")
             val subject = subjectHintOf(toks)
             if (subject == null) {
-                // 无主否定:裸 unsolved/failed 或窄复合以否定词
-                // 收尾(taskFailed)停协议;failedCount/failureRate
+                // 无主/外否定与 Dart 同表:裸 unsolved/failed、
+                // 窄复合以否定词收尾(taskFailed)、not solved/
+                // never verified 停协议;failedCount/failureRate
                 // 等指标名不误停。
-                return if (toks.isNotEmpty() && toks.size <= 3 &&
+                if (toks.isNotEmpty() && toks.size <= 3 &&
                     toks.last() in hardNeg
-                ) "protocol" else null
+                ) return "protocol"
+                if (toks.size <= 4) {
+                    for (i in toks.indices) {
+                        if (toks[i] !in setOf("not", "no", "never")) continue
+                        if (toks.drop(i + 1).any { it in resolvedTokens }) {
+                            return "protocol"
+                        }
+                    }
+                }
+                return null
             }
             if (toks.any { it in hardNeg }) return subject
             for (i in toks.indices) {
@@ -1380,24 +1415,63 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // 字符串/键名按 UTF-8 字节数扣费——大字符串填充与
         // success/type/wrapper 嵌套指数重入都耗尽预算
         // fail-closed 判协议,正常大 body 线性扫描不误杀。
-        fun utf8Len(t: String): Int {
-            var n = 0
-            for (c in t) {
-                n += when {
-                    c.code < 0x80 -> 1
-                    c.code < 0x800 -> 2
-                    c.isHighSurrogate() || c.isLowSurrogate() -> 2
-                    else -> 3
-                }
-            }
-            return n
-        }
-        var budget = 8192L + 16L * utf8Len(body)
+        // 扣费按字符数 O(1):不逐字扫 UTF-8 长度放大巨串成本,
+        // 预算同按字符数计,比例与原字节口径同量级。
+        var budget = 8192L + 16L * body.length
         fun spend(cost: Int = 1): Boolean {
             budget -= maxOf(1, cost)
             return budget >= 0
         }
-        fun spendText(t: String): Boolean = spend(1 + utf8Len(t))
+        fun spendText(t: String): Boolean = spend(1 + t.length)
+        // 百分号解码与 Dart 同表:有效 %XX 解码、畸形 % 原样
+        // 保留继续(%63aptcha%zz 不整串放弃);无有效编码回
+        // null,解码后严格变短递归有界。
+        fun percentDecode(tr: String): String? {
+            if (!tr.contains('%') || tr.length > 65536) return null
+            val bytes = java.io.ByteArrayOutputStream()
+            var decodedAny = false
+            var i = 0
+            while (i < tr.length) {
+                if (tr[i] == '%' && i + 2 < tr.length) {
+                    val hex = tr.substring(i + 1, i + 3).toIntOrNull(16)
+                    if (hex != null) {
+                        bytes.write(hex)
+                        decodedAny = true
+                        i += 3
+                        continue
+                    }
+                }
+                bytes.write(tr[i].toString().toByteArray(Charsets.UTF_8))
+                i++
+            }
+            if (!decodedAny) return null
+            return bytes.toString(Charsets.UTF_8.name())
+        }
+        // 弱 WAF 全文分块扫描与 Dart 同表:中长 body 弱 WAF
+        // 嵌中段/跨头尾界形不靠头尾截断放行,分块重叠防跨界。
+        fun weakWafScan(text: String): Boolean {
+            val phrases = listOf(
+                "just a moment", "just moment", "attention required",
+                "challenge platform", "cf ray", "ray id",
+                "request blocked", "blocked by", "security check",
+                "web application firewall", "waf blocked",
+            )
+            var start = 0
+            while (start < text.length) {
+                val end = minOf(text.length, start + 16384 + 256)
+                val low = norm(text.substring(start, end), Int.MAX_VALUE)
+                if (phrases.any { low.contains(it) } ||
+                    Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
+                    (low.contains("cloudflare") &&
+                        (low.contains("challenge") || low.contains("blocked") ||
+                            low.contains("ray id") || low.contains("cf ray") ||
+                            low.contains("denied")))
+                ) return true
+                if (end >= text.length) break
+                start += 16384
+            }
+            return false
+        }
         fun benignValue(v: Any?, depth: Int = 0): Boolean {
             if (depth > 12 || !spend()) return false
             if (v == null || v == org.json.JSONObject.NULL) return true
@@ -1413,6 +1487,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             if (v is Number) return benignNumber(v.toDouble())
             if (!spendText(v.toString())) return false
             if (v.toString().length > 80) return false
+            val pctBenign = percentDecode(v.toString().trim())
+            if (pctBenign != null) return benignValue(pctBenign, depth + 1)
             val t = norm(v)
             val d = t.toDoubleOrNull()
             if (d != null && d == Math.floor(d)) return benignNumber(d)
@@ -1477,6 +1553,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 is Number -> benignNumber(x.toDouble())
                 else -> {
                     if (!spendText(x.toString())) return false
+                    val pctType = percentDecode(x.toString().trim())
+                    if (pctType != null) return typePure(pctType, depth + 1)
                     val raw = x.toString().trim()
                     val dv = raw.toDoubleOrNull()
                     if (dv != null) benignNumber(dv)
@@ -1527,8 +1605,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 else -> {
                     // success 标量与 Dart 同表:整数判定(200.5/429.5
                     // 非良性)、"false"/"0"/0 失败、原文定类见
-                    // successCheck;字符串按字节扣预算。
+                    // successCheck;长串不是成功码形不全量归一,
+                    // percent 解码后同判。
                     if (!spendText(v.toString())) return false
+                    if (v.toString().length > 80) return false
+                    val pctSuccess = percentDecode(v.toString().trim())
+                    if (pctSuccess != null) {
+                        return successBenignPure(pctSuccess, depth + 1)
+                    }
                     val t = norm(v)
                     val d = t.toDoubleOrNull()
                     if (d != null && d == Math.floor(d)) d == 1.0 || (d >= 200.0 && d < 300.0)
@@ -1640,6 +1724,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     return !benignNumber(dv)
                 }
                 if (!spendText(x.toString().take(4096))) return true
+                val pctTypeErr = percentDecode(x.toString().trim())
+                if (pctTypeErr != null) return typeErr(pctTypeErr, d + 1)
                 val raw = x.toString().trim()
                 val dv = raw.toDoubleOrNull()
                 if (dv != null) {
@@ -1668,6 +1754,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // WAF 不绕过);回 ""=已解析良性,null=非重编码。
             // 每层按全文扣预算,嵌套层数受预算封顶不栈溢。
             var reencodedHint: (Any?) -> String? = { null }
+            // unknownScalarHint 定义在 add 之后,预声明函数变量
+            // 供 add 标量 percent 路径调用(局部函数不可前引)。
+            var scalarHintFn: (Any?) -> String? = { null }
             // msgOnly 第二遍:已有结构错误时才收 message 类字段定类;
             // 同级错误证据(siblingErr)第一遍即放行 message 扫描。
             fun add(v: Any?, errCtx: Boolean, depth: Int, statusField: Boolean = false, msgOnly: Boolean = false, typeField: Boolean = false) {
@@ -1751,9 +1840,23 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     is org.json.JSONArray -> {
                         // 顶层列表超 512 协议停(与 Dart 同表);
                         // 嵌套大列表逐项预算扫描,末尾验证码不
-                        // 被广度帽遮蔽,正常大列表不假停。
+                        // 被广度帽遮蔽,正常大列表不假停。巨列表
+                        // (>64K)协议停且只扫头尾各 512,迭代有界。
                         if (depth == 0 && v.length() > 512) mark("protocol breadth")
-                        for (i in 0 until v.length()) add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
+                        if (v.length() > 65536) {
+                            mark("protocol breadth")
+                            for (i in 0 until 512) {
+                                add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
+                            }
+                            for (i in v.length() - 512 until v.length()) {
+                                add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
+                            }
+                        } else {
+                            for (i in 0 until v.length()) {
+                                add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
+                                if (budget < 0) break
+                            }
+                        }
                     }
                     is Boolean -> if (v && errCtx && !msgOnly) mark()
                     else -> {
@@ -1762,6 +1865,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         if (reScalar != null) {
                             if (reScalar.isNotEmpty()) mark(reScalar)
                             return
+                        }
+                        if (v is String && v.contains('%')) {
+                            val pctHint = scalarHintFn(v)
+                            if (pctHint != null) {
+                                mark(pctHint)
+                                return
+                            }
                         }
                         val b = if (statusField) benignValue(v, depth)
                             else if (errCtx) (norm(v) in errBenign || (v is Number && benignValue(v, depth)))
@@ -1875,33 +1985,32 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "completion", "summary", "title", "choices",
                 "message_text", "response_text",
             )
+            // 重编码/标量提示一次性缓存:同一字符串三遍扫描
+            // 只解析一次,逐项静默成本不随遍数放大;每回仍扣
+            // 预算,条目封顶防巨表。
+            val reencodedCache = mutableMapOf<String, String?>()
+            val scalarHintCache = mutableMapOf<String, String?>()
             fun unknownScalarHint(v: Any?): String? {
                 if (v !is String) return null
                 if (!spendText(v)) return "protocol budget"
+                if (scalarHintCache.containsKey(v)) return scalarHintCache[v]
+                val result = unknownScalarHintUncached(v)
+                if (scalarHintCache.size < 2048 && v.length <= 262144) {
+                    scalarHintCache[v] = result
+                }
+                return result
+            }
+            fun unknownScalarHintUncached(v: String): String? {
                 // 重编码(JSON 内嵌/引号标量)先按内层判,不被
                 // 80 字短串帽放行;列表元素重编码同此路。
                 reencodedHint(v)?.let { return it.ifEmpty { null } }
                 val tr = v.trim()
                 // 百分号重编码(request%20blocked/%63aptcha):
-                // 解码后同判,每层扣预算且长度递减不循环。
-                if (tr.contains('%') && tr.length <= 65536) {
-                    val bytes = java.io.ByteArrayOutputStream()
-                    var i = 0
-                    var decodedOk = true
-                    while (i < tr.length) {
-                        if (tr[i] == '%' && i + 2 < tr.length) {
-                            val hex = tr.substring(i + 1, i + 3).toIntOrNull(16)
-                            if (hex == null) { decodedOk = false; break }
-                            bytes.write(hex); i += 3
-                        } else {
-                            bytes.write(tr[i].toString().toByteArray(Charsets.UTF_8))
-                            i++
-                        }
-                    }
-                    if (decodedOk) {
-                        val decoded = bytes.toString(Charsets.UTF_8.name())
-                        if (decoded != tr) unknownScalarHint(decoded)?.let { return it }
-                    }
+                // 解码后同判,每层扣预算且长度递减不循环;
+                // 畸形 % 不整串放弃。
+                val pctDecoded = percentDecode(tr)
+                if (pctDecoded != null && pctDecoded != tr) {
+                    unknownScalarHint(pctDecoded)?.let { return it }
                 }
                 if (tr.isEmpty() || tr.length > 80) return null
                 val t = norm(tr)
@@ -1915,17 +2024,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         "waf", "challenge", "firewall",
                     )
                 ) return "security check"
-                // 解析失败的 JSON 形标量含停号词不放行。
-                if (tr.startsWith("{") || tr.startsWith("[")) {
-                    return when {
-                        t.contains("captcha") || t.contains("unsolved") -> "captcha"
-                        t.contains("quota") -> "quota exceeded"
-                        t.contains("cf ray") || t.contains("request blocked") ||
-                            t.contains("just moment") || t.contains("waf") ->
-                            "security check"
-                        else -> null
-                    }
-                }
+                // 畸形 JSON 形已由 reencodedHint 回退定类/协议停。
                 val toks = t.split(" ").filter { it.isNotEmpty() }.toSet()
                 return when {
                     "captcha" in toks || t.contains("验证码") ||
@@ -1957,30 +2056,119 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     else -> null
                 }
             }
+            scalarHintFn = { unknownScalarHint(it) }
             reencodedHint = { v ->
                 if (v !is String) null else {
                     val tr = v.trim()
-                    when {
-                        tr.startsWith("{") || tr.startsWith("[") ->
-                            if (!spendText(v)) "protocol budget" else try {
-                                hintOf(
-                                    if (tr.startsWith("{")) {
-                                        org.json.JSONObject(tr)
+                    val jsonShape = tr.startsWith("{") || tr.startsWith("[")
+                    if (!jsonShape && !tr.startsWith("\"")) {
+                        null
+                    } else if (!spendText(v)) {
+                        "protocol budget"
+                    } else if (reencodedCache.containsKey(v)) {
+                        reencodedCache[v]
+                    } else {
+                        val result: String? = try {
+                            val parsed: Any? = when {
+                                tr.startsWith("{") -> org.json.JSONObject(tr)
+                                tr.startsWith("[") -> org.json.JSONArray(tr)
+                                else -> org.json.JSONTokener(tr).nextValue()
+                            }
+                            when (parsed) {
+                                is org.json.JSONObject, is org.json.JSONArray ->
+                                    hintOf(parsed)
+                                is String -> {
+                                    // 引号数字码('"429"')按码定类。
+                                    val n = parsed.trim().toDoubleOrNull()
+                                    if (n != null && n == Math.floor(n) &&
+                                        !benignValue(parsed)
+                                    ) {
+                                        when (n.toInt()) {
+                                            429 -> "rate limit"
+                                            401, 403 -> "login required"
+                                            else -> "protocol"
+                                        }
                                     } else {
-                                        org.json.JSONArray(tr)
-                                    },
-                                )
-                            } catch (e: Throwable) { null }
-                        tr.startsWith("\"") && tr.length >= 2 ->
-                            if (!spendText(v)) "protocol budget" else try {
-                                val inner = org.json.JSONTokener(tr).nextValue()
-                                if (inner is String) {
-                                    reencodedHint(inner) ?: unknownScalarHint(inner) ?: ""
-                                } else {
-                                    null
+                                        reencodedHint(parsed)
+                                            ?: unknownScalarHint(parsed) ?: ""
+                                    }
                                 }
-                            } catch (e: Throwable) { null }
-                        else -> null
+                                is Boolean -> if (parsed) "" else "protocol"
+                                is Number -> if (benignValue(parsed)) {
+                                    ""
+                                } else {
+                                    when (parsed.toInt()) {
+                                        429 -> "rate limit"
+                                        401, 403 -> "login required"
+                                        else -> "protocol"
+                                    }
+                                }
+                                else -> ""
+                            }
+                        } catch (e: Throwable) {
+                            // 单引 JSON 换引重试;畸形/长 JSON 形
+                            // 解析失败 fail-closed:扫头尾停号词
+                            // 定类,无词亦协议停,不被长度帽放行。
+                            var singleQuoted: String? = null
+                            if (jsonShape && tr.contains('\'')) {
+                                try {
+                                    singleQuoted = hintOf(
+                                        if (tr.startsWith("{")) {
+                                            org.json.JSONObject(
+                                                tr.replace('\'', '"'),
+                                            )
+                                        } else {
+                                            org.json.JSONArray(
+                                                tr.replace('\'', '"'),
+                                            )
+                                        },
+                                    )
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            singleQuoted ?: if (!jsonShape) {
+                                null // 普通引号文本非重编码
+                            } else if (tr.contains(':') || tr.contains('"') ||
+                                tr.contains('\'') || tr.contains(',')
+                            ) {
+                                val scan = if (tr.length > 8192) {
+                                    tr.take(4096) + " " + tr.takeLast(4096)
+                                } else {
+                                    tr
+                                }
+                                val t = norm(scan, Int.MAX_VALUE)
+                                when {
+                                    t.contains("captcha") ||
+                                        t.contains("unsolved") ||
+                                        t.contains("验证码") -> "captcha"
+                                    t.contains("account disabled") ||
+                                        t.contains("banned") ||
+                                        t.contains("封禁") -> "banned"
+                                    Regex("(^|[^0-9])429([^0-9]|$)")
+                                        .containsMatchIn(t) ||
+                                        t.contains("rate limit") ||
+                                        t.contains("too many") -> "rate limit"
+                                    weakWafScan(scan) -> "security check"
+                                    t.contains("quota") -> "quota exceeded"
+                                    t.contains("unauthorized") ||
+                                        t.contains("session expired") ||
+                                        t.contains("login required") ||
+                                        t.contains("needs auth") ||
+                                        Regex("(^|[^0-9])(401|403)([^0-9]|$)")
+                                            .containsMatchIn(t) ->
+                                        "login required"
+                                    else -> "protocol"
+                                }
+                            } else {
+                                null
+                            }
+                        }
+                        if (reencodedCache.size < 2048 &&
+                            v.length <= 262144
+                        ) {
+                            reencodedCache[v] = result
+                        }
+                        result
                     }
                 }
             }
@@ -2006,9 +2194,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     is Number -> child2.toDouble() != 0.0
                                     is org.json.JSONObject -> child2.length() > 0
                                     is org.json.JSONArray -> child2.length() > 0
-                                    else -> norm(child2) !in setOf(
-                                        "", "false", "0", "0.0", "no", "none", "null", "off",
-                                    )
+                                    else -> child2.toString().trim().length > 16 ||
+                                        norm(child2) !in setOf(
+                                            "", "false", "0", "0.0", "no", "none", "null", "off",
+                                        )
                                 }
                                 val nk2 = norm(k2)
                                 ownResolved = truthy2 &&
@@ -2047,9 +2236,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     is Number -> child.toDouble() != 0.0
                                     is org.json.JSONObject -> child.length() > 0
                                     is org.json.JSONArray -> child.length() > 0
-                                    else -> norm(child) !in setOf(
-                                        "", "false", "0", "0.0", "no", "none", "null", "off",
-                                    )
+                                    else -> child.toString().trim().length > 16 ||
+                                        norm(child) !in setOf(
+                                            "", "false", "0", "0.0", "no", "none", "null", "off",
+                                        )
                                 }
                                 // WAF 字段本身即证据:cf_ray/ray_id/
                                 // challenge_platform 值 null/false 亦停;
@@ -2064,8 +2254,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     nk in setOf("cf ray", "ray id", "challenge platform") ->
                                         if (truthy || !effSuppressRay) mark("security check")
                                     negHint != null -> if (truthy) mark(negHint)
-                                    exactSubject != null ->
-                                        if (!truthy && exactSubject.isNotEmpty()) mark(exactSubject)
+                                    exactSubject != null -> {
+                                        // 已解决键值本身是否定词
+                                        // (captcha_solved:"failed")
+                                        // 同假值停,不因真值放行。
+                                        val valueNegated = child is String &&
+                                            norm(child) in setOf(
+                                                "not", "never", "failed",
+                                                "failure", "failing",
+                                                "unsolved", "unverified",
+                                                "unpassed", "incomplete",
+                                                "unfinished", "unmet",
+                                            )
+                                        if ((!truthy || valueNegated) &&
+                                            exactSubject.isNotEmpty()
+                                        ) mark(exactSubject)
+                                    }
                                     // 裸键 waf/quota 只认整名
                                     // (quota_remaining 等不误停)。
                                     truthy && (nk == "waf" || nk == "quota" ||
@@ -2097,10 +2301,18 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     is org.json.JSONArray -> {
                         // 顶层/未知键列表超 512 协议停;wrapper
                         // (data/items 等)大列表逐项扫描不假停。
+                        // 巨列表(>64K)协议停且只扫头尾各 512。
                         if (v.length() > 512 && key !in wrapperKeys &&
                             key !in contentKeys
                         ) mark("protocol breadth")
-                        for (i in 0 until v.length()) {
+                        val indices = if (v.length() > 65536) {
+                            mark("protocol breadth")
+                            (0 until 512) + (v.length() - 512 until v.length())
+                        } else {
+                            0 until v.length()
+                        }
+                        for (i in indices) {
+                            if (budget < 0) break
                             val child = v.opt(i)
                             if (child is org.json.JSONObject ||
                                 child is org.json.JSONArray
@@ -2168,9 +2380,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         } else {
             ""
         }
-        val low = hint + " " + norm(scanBody)
+        val low = hint + " " + norm(scanBody, Int.MAX_VALUE)
         val num = Regex("(^|[^0-9])(401|403|426|429)([^0-9]|$)").find(low)?.groupValues?.get(2)?.toIntOrNull()
-        val waf = Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
+        val waf = weakWafScan(scanBody) ||
+            Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
             low.contains("web application firewall") || low.contains("just a moment") || low.contains("just moment") || low.contains("ray id") ||
             low.trim() in setOf("waf", "blocked", "challenge", "firewall", "cloudflare", "cf ray") ||
             low.contains("attention required") || low.contains("challenge platform") ||
@@ -2490,7 +2703,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
         val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.readBytes()?.take(1024 * 1024)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+        val text = readCapped(stream, 1024 * 1024)
         conn.disconnect()
         return status to text
     }
@@ -3475,9 +3688,21 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 return ok && domDestroyed.get()
             }
+            // teardown 交接重试:finish 后 SW/WebView 销毁未
+            // 确认周期重试直到结算,不只靠 Dart destroyMatching
+            // 再次调用(无 watchdog 孤儿永久待结算)。
+            val teardownRetry = object : Runnable {
+                override fun run() {
+                    if (!teardownDom()) handler.postDelayed(this, 1000)
+                }
+            }
             fun finish(value: String?, error: String?): Boolean {
                 val first = done.compareAndSet(false, true)
                 val ok = teardownDom()
+                if (!ok) {
+                    handler.removeCallbacks(teardownRetry)
+                    handler.postDelayed(teardownRetry, 1000)
+                }
                 if (first) {
                     if (error != null) {
                         result.error(error, error, domPartial.take(20000))
@@ -4728,8 +4953,11 @@ private object WebViewScopeRegistry {
             }
             val holder = Holder(baseKey(entry) + "#" + (++seq), entry)
             entries[holder.id] = holder
-            // 同 base 墓碑随新登记清除。
-            destroyedKeys.removeAll { it.startsWith(baseKey(entry) + "|") }
+            // 同 base 墓碑只清精确 origin 键:异 origin 墓碑
+            // 保留结算他 scope,不被新面/假孤整组清掉致待永久。
+            destroyedKeys.remove(
+                tombKey(baseKey(entry), entry.channel, entry.origin),
+            )
             return holder.id
         }
     }
@@ -4741,12 +4969,16 @@ private object WebViewScopeRegistry {
         synchronized(entries) {
             val holder = Holder(baseKey(entry) + "#" + (++seq), entry)
             entries[holder.id] = holder
-            // 活孤儿使同 base 墓碑失效(不得凭墓碑假结算跳过
-            // 真毁);待结算只清同键,不跨 epoch 误清他代际。
-            destroyedKeys.removeAll { it.startsWith(baseKey(entry) + "|") }
-            pendingDestroys.remove(
+            // 活孤儿只使同 base 精确 origin 墓碑失效(不得凭
+            // 墓碑假结算跳过真毁,亦不整组清异 origin 墓碑);
+            // 待结算清同 base 全 origin:活句柄在场,销毁请求
+            // 经 destroyMatching 真毁结算,不留异 origin 待永久。
+            destroyedKeys.remove(
                 tombKey(baseKey(entry), entry.channel, entry.origin),
             )
+            pendingDestroys.keys.removeAll {
+                it.substringBefore("|") == baseKey(entry)
+            }
             return holder.id
         }
     }
@@ -4771,9 +5003,16 @@ private object WebViewScopeRegistry {
             val base = id.substringBefore("#")
             val channel = base.split(":").getOrNull(1) ?: ""
             // 陈旧句柄 id 的墓碑不得掩盖同 base 新活面:同 base
-            // 仍有登记时不记墓碑,销毁须走 destroyMatching 真毁。
+            // 同 origin(custom 精确)仍有登记时不记墓碑,销毁
+            // 须走 destroyMatching 真毁;异 origin 活面不堵
+            // 本 origin 墓碑结算。
             val liveSameBase = synchronized(entries) {
-                entries.values.any { baseKey(it.entry) == base }
+                entries.values.any {
+                    baseKey(it.entry) == base &&
+                        (channel != "custom" ||
+                            effectiveOrigin(channel, it.entry.origin) ==
+                                effectiveOrigin(channel, origin))
+                }
             }
             if (!liveSameBase) addTombstoneKey(tombKey(base, channel, origin))
         }
@@ -4792,7 +5031,15 @@ private object WebViewScopeRegistry {
         ) return
         val base = baseKey(kind, channel, accountId, profileId, epoch)
         synchronized(entries) {
-            if (entries.values.any { baseKey(it.entry) == base }) return
+            // custom 只认精确 origin 活面堵墓碑:异 origin 活面
+            // (含假孤)不堵本 origin 条件墓碑结算待永久。
+            if (entries.values.any {
+                    baseKey(it.entry) == base &&
+                        (channel != "custom" ||
+                            effectiveOrigin(channel, it.entry.origin) ==
+                                effectiveOrigin(channel, origin))
+                }
+            ) return
         }
         addTombstoneKey(tombKey(base, channel, origin))
     }
@@ -4805,25 +5052,24 @@ private object WebViewScopeRegistry {
         val wantKey = tombKey(wantBase, channel, origin)
         var toDestroy: List<Holder> = emptyList()
         synchronized(entries) {
+            // 销毁只拆面不扩大 origin:同 kind/渠道/账号/profile
+            // 精确代际活面不论登记 origin 与请求 origin 是否
+            // 一致都真毁(custom 换 origin 后旧面不因精确匹配
+            // 待永久);新代际活面永不误毁。
             toDestroy = entries.values.filter {
                 it.entry.kind == kind && it.entry.channel == channel &&
                     it.entry.accountId == accountId && it.entry.profileId == profileId &&
-                    it.entry.epoch == epoch &&
-                    // 精确 origin 匹配;非 custom 登记 origin 缺省
-                    // 按渠道匹配,不因 Dart 传 origin 而漏毁活面。
-                    (origin == null || it.entry.origin == origin ||
-                        (channel != "custom" && it.entry.origin == null))
+                    it.entry.epoch == epoch
             }
             if (toDestroy.isEmpty()) {
-                // 同组旧代际活孤儿优先真毁:精确墓碑不得掩盖
-                // 旧孤儿回 true 假结算,销毁失败保留登记重试。
+                // 同组旧代际活孤儿优先真毁(异 origin 同毁):
+                // 精确墓碑不得掩盖旧孤儿回 true 假结算,销毁
+                // 失败保留登记重试。
                 val olderLive = entries.values.filter {
                     it.entry.kind == kind && it.entry.channel == channel &&
                         it.entry.accountId == accountId &&
                         it.entry.profileId == profileId &&
-                        it.entry.epoch < epoch &&
-                        (origin == null || it.entry.origin == origin ||
-                            (channel != "custom" && it.entry.origin == null))
+                        it.entry.epoch < epoch
                 }
                 if (olderLive.isNotEmpty()) {
                     toDestroy = olderLive
@@ -4833,28 +5079,25 @@ private object WebViewScopeRegistry {
                     (channel != "custom" &&
                         destroyedKeys.any { it.startsWith(wantBase + "|") })
                 ) {
-                    // 精确墓碑认账:同 epoch 异 origin 活面仍在
-                    // 时不假结算;只有新代际活面时迟到重试回
-                    // true 且不误毁新面。
+                    // 精确墓碑认账:同 epoch 同 origin 活面仍在
+                    // 时不假结算;异 origin/新代际活面是他
+                    // scope,不堵本请求结算。
                     val sameEpochLive = entries.values.any {
                         it.entry.kind == kind && it.entry.channel == channel &&
                             it.entry.accountId == accountId &&
                             it.entry.profileId == profileId &&
-                            it.entry.epoch == epoch
+                            it.entry.epoch == epoch &&
+                            (channel != "custom" ||
+                                effectiveOrigin(channel, it.entry.origin) ==
+                                    effectiveOrigin(channel, origin))
                     }
+                    if (!sameEpochLive) pendingDestroys.remove(wantKey)
                     return !sameEpochLive
                 }
                 if (toDestroy.isEmpty()) {
-                    // 同 epoch 异 origin/更新代际活面不得冒充已销毁。
-                    if (entries.values.any {
-                            it.entry.kind == kind && it.entry.channel == channel &&
-                                it.entry.accountId == accountId &&
-                                it.entry.profileId == profileId
-                        }
-                    ) return false
-                    // 跨 epoch 墓碑同组认账:epoch 不符结算(翻转
-                    // 重开 Dart 新 scope/原生旧 epoch 墓碑)不
-                    // 永久死锁;墓碑只在真销毁确认后记。
+                    // 跨 epoch 墓碑同组认账先于新代际活面检查:
+                    // 旧面真毁墓碑在场时,新面已开不堵旧请求
+                    // 结算待永久;墓碑只在真销毁确认后记。
                     val wantGroup = tombGroup(wantKey)
                     if (destroyedKeys.any { tombGroup(it) == wantGroup }) {
                         // 显式跨 epoch 认账只清本请求待结算,
@@ -4862,6 +5105,13 @@ private object WebViewScopeRegistry {
                         pendingDestroys.remove(wantKey)
                         return true
                     }
+                    // 更新代际活面不得冒充已销毁。
+                    if (entries.values.any {
+                            it.entry.kind == kind && it.entry.channel == channel &&
+                                it.entry.accountId == accountId &&
+                                it.entry.profileId == profileId
+                        }
+                    ) return false
                     // 无活面无墓碑:记待结算回 false(fail-closed
                     // 防登记竞态),永不靠过期回 true;条件墓碑
                     // (markDestroyedBase/teardown 确认)才结算。
@@ -4871,7 +5121,13 @@ private object WebViewScopeRegistry {
                 }
             }
         }
-        return destroyHolders(toDestroy)
+        val ok = destroyHolders(toDestroy)
+        if (ok) {
+            // 真毁结算清本请求待结算(墓碑键为活面 origin,
+            // 与请求 origin 异键时待结算不残留待永久)。
+            synchronized(entries) { pendingDestroys.remove(wantKey) }
+        }
+        return ok
     }
 
     private fun destroyHolders(holders: List<Holder>): Boolean {
@@ -6660,10 +6916,13 @@ private object ServiceWorkerGuard {
 
     /** 安装失败保留的全拦客户端清理:无活守卫时重试恢复
      *  默认客户端,成功才算 SW 已卸载;失败保留状态可重试,
-     *  调用方不得记墓碑假结算。 */
+     *  调用方不得记墓碑假结算。已有活守卫时客户端已交接
+     *  给活守卫(单守卫按其门判、多守卫全拦),失败孤儿
+     *  结算不摘客户端——否则重开守卫在场时 clear 永久
+     *  拒绝自锁,孤儿与新面互等。 */
     @Synchronized
     fun clearFailedInstall(): Boolean {
-        if (guards.isNotEmpty()) return false
+        if (guards.isNotEmpty()) return true
         if (!installed) return true
         return try {
             ServiceWorkerController.getInstance().setServiceWorkerClient(null)
@@ -6695,6 +6954,16 @@ private class AccountLoginView(
     // 门看门狗:关门即销毁登录页(页面 WS/fetch 不续跑),不等 dispose。
     private val gateWatchdog = object : Runnable {
         override fun run() {
+            if (loginDestroyed) return
+            // teardown 交接重试:SW 卸载/失败清理/WebView 销毁
+            // 任一未确认时 watchdog 不退出,周期重试 teardown
+            // 直到结算(孤儿不因无面/门开无 watchdog 待永久)。
+            if (teardownPending) {
+                if (!teardownLogin(!gateOpenNow())) {
+                    handler.postDelayed(this, 500)
+                }
+                return
+            }
             if (webView == null && children.isEmpty() &&
                 orphanedWebViews.isEmpty()
             ) return
@@ -6708,6 +6977,10 @@ private class AccountLoginView(
     private var loginDestroyed = false
     private var swUninstalled = false
     private var swInstallFailed = false
+    // 登记前失败待条件墓碑:teardown 确认后以登记字段结算,
+    // watchdog 异步重试成功亦走此路,不只 init 同步路径。
+    private var pendingBaseTombstone: (() -> Unit)? = null
+    private var teardownPending = false
     // 建面半成品销毁失败保留句柄,teardown 重试;未确认销毁前
     // 不记墓碑假结算。
     private val orphanedWebViews = mutableListOf<WebView>()
@@ -6775,7 +7048,12 @@ private class AccountLoginView(
             webView == null && children.isEmpty() && orphanedWebViews.isEmpty()
         ) {
             loginDestroyed = true
-            WebViewScopeRegistry.markDestroyed(scopeKey, gateOrigin)
+            if (scopeKey != null) {
+                WebViewScopeRegistry.markDestroyed(scopeKey, gateOrigin)
+            } else {
+                pendingBaseTombstone?.invoke()
+                pendingBaseTombstone = null
+            }
             if (showMessage && !gateMessageShown) {
                 gateMessageShown = true
                 container.addView(TextView(context).apply {
@@ -6784,6 +7062,7 @@ private class AccountLoginView(
                 })
             }
         }
+        teardownPending = !loginDestroyed
         return loginDestroyed
     }
 
@@ -6922,67 +7201,79 @@ private class AccountLoginView(
                 setPadding(48, 48, 48, 48)
             })
         } else {
-            var swOk = true
+            // 登录序与 DOM 同表:先登记 scope 再装 SW 守卫再
+            // 建面加载。任一步失败都有登记句柄可 destroyMatching
+            // 重试 + watchdog 交接,不出现装守卫后注册被拒的
+            // 孤守卫自锁(重开守卫在场 clear 永久拒绝)。
+            var registered = false
             try {
-                uninstallSw = ServiceWorkerGuard.install { url, isMainFrame ->
-                    gateOpenNow() && allowedUrl(url, allowedHosts, isMainFrame)
-                }
+                scopeKey = WebViewScopeRegistry.register(
+                    WebViewScopeRegistry.Entry(
+                        "login", channel ?: "", accountId ?: "",
+                        profileId!!, gateEpochAtStart, origin = gateOrigin,
+                    ) { destroyForGate() },
+                )
+                registered = true
             } catch (e: Exception) {
-                swOk = false
-                swInstallFailed = true
-            }
-            if (!swOk) {
-                // SW 安装失败:清理确认才条件墓碑;未确认登记
-                // 孤儿句柄供 destroyMatching 重试真清理,不假结算。
-                if (teardownLogin(false)) {
-                    markLoginDestroyedBase()
-                } else {
+                // 旧面未确认/待结算拒绝新面:未装守卫未建面,
+                // teardown 确认后条件墓碑结算;未确认孤儿登记
+                // + watchdog 重试,不与活旧面并发加载。
+                pendingBaseTombstone = { markLoginDestroyedBase() }
+                if (!teardownLogin(false)) {
                     scopeKey = WebViewScopeRegistry.registerOrphan(
                         WebViewScopeRegistry.Entry(
                             "login", channel ?: "", accountId ?: "",
-                            profileId!!, gateEpochAtStart, origin = gateOrigin,
-                        ) { destroyForGate() },
-                    )
-                }
-                container.addView(TextView(context).apply {
-                    text = "隔离登录不可用:流量守卫安装失败。已拒绝加载,不会使用共享 profile。"
-                    setPadding(48, 48, 48, 48)
-                })
-            } else {
-                try {
-                    scopeKey = WebViewScopeRegistry.register(
-                        WebViewScopeRegistry.Entry(
-                            "login", channel ?: "", accountId ?: "", profileId!!, gateEpochAtStart,
+                            profileId!!, gateEpochAtStart,
                             origin = gateOrigin,
                         ) { destroyForGate() },
                     )
-                    val wv = makeWebView(profileId!!, allowedHosts)
-                    webView = wv
-                    container.addView(wv, FrameLayout.LayoutParams(-1, -1))
-                    wv.loadUrl(loginUrl!!)
-                    handler.postDelayed(gateWatchdog, 250)
+                    pendingBaseTombstone = null
+                    handler.postDelayed(gateWatchdog, 500)
+                }
+                container.addView(TextView(context).apply {
+                    text = "隔离登录不可用:旧登录页销毁未确认。已拒绝加载,不会使用共享 profile。"
+                    setPadding(48, 48, 48, 48)
+                })
+            }
+            if (registered) {
+                var swOk = true
+                try {
+                    uninstallSw = ServiceWorkerGuard.install { url, isMainFrame ->
+                        gateOpenNow() && allowedUrl(url, allowedHosts, isMainFrame)
+                    }
                 } catch (e: Exception) {
-                    // 旧面未确认/待结算拒绝新面,或建面失败:teardown
-                    // 确认后才条件墓碑结算;teardown 失败(SW/孤儿
-                    // 面未确认)不记墓碑假结算,句柄保留 dispose/
-                    // destroyMatching 重试,不与活旧面并发加载。
-                    val tornDown = teardownLogin(false)
-                    if (scopeKey == null && tornDown) markLoginDestroyedBase()
-                    if (scopeKey == null && !tornDown) {
-                        // teardown 未确认且无登记:孤儿登记保留
-                        // 句柄,destroyMatching 可重试真销毁。
-                        scopeKey = WebViewScopeRegistry.registerOrphan(
-                            WebViewScopeRegistry.Entry(
-                                "login", channel ?: "", accountId ?: "",
-                                profileId!!, gateEpochAtStart,
-                                origin = gateOrigin,
-                            ) { destroyForGate() },
-                        )
+                    swOk = false
+                    swInstallFailed = true
+                }
+                if (!swOk) {
+                    // SW 安装失败:登记在场,teardown 清理确认才
+                    // 墓碑结算;未确认 watchdog 交接重试 +
+                    // destroyMatching 可重试,不假结算。
+                    if (!teardownLogin(false)) {
+                        handler.postDelayed(gateWatchdog, 500)
                     }
                     container.addView(TextView(context).apply {
-                        text = "隔离登录不可用:旧登录页销毁未确认或创建失败。已拒绝加载,不会使用共享 profile。"
+                        text = "隔离登录不可用:流量守卫安装失败。已拒绝加载,不会使用共享 profile。"
                         setPadding(48, 48, 48, 48)
                     })
+                } else {
+                    try {
+                        val wv = makeWebView(profileId!!, allowedHosts)
+                        webView = wv
+                        container.addView(wv, FrameLayout.LayoutParams(-1, -1))
+                        wv.loadUrl(loginUrl!!)
+                        handler.postDelayed(gateWatchdog, 250)
+                    } catch (e: Exception) {
+                        // 建面失败:teardown 确认后墓碑结算;
+                        // 未确认登记保留 + watchdog 交接重试。
+                        if (!teardownLogin(false)) {
+                            handler.postDelayed(gateWatchdog, 500)
+                        }
+                        container.addView(TextView(context).apply {
+                            text = "隔离登录不可用:创建失败。已拒绝加载,不会使用共享 profile。"
+                            setPadding(48, 48, 48, 48)
+                        })
+                    }
                 }
             }
         }
@@ -7094,6 +7385,11 @@ private class AccountLoginView(
     override fun getView(): View = container
 
     override fun dispose() {
-        teardownLogin(false)
+        // dispose 后 teardown 未确认交接 watchdog 续重试,
+        // 不因页面销毁丢句柄永久待结算。
+        if (!teardownLogin(false)) {
+            handler.removeCallbacks(gateWatchdog)
+            handler.postDelayed(gateWatchdog, 500)
+        }
     }
 }

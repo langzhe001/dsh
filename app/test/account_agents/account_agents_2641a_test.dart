@@ -226,7 +226,7 @@ void main() {
         .readAsStringSync();
     expect(kt, contains('registerOrphan'));
     expect(kt, contains('orphanedWebViews'));
-    expect(kt, contains('if (scopeKey == null && tornDown)'));
+    expect(kt, contains('pendingBaseTombstone = { markLoginDestroyedBase() }'));
     expect(kt, contains('tombGroup'));
     expect(kt, contains('negatedResolvedHint'));
     expect(kt, contains('exactResolvedSubjectHint'));

@@ -152,78 +152,109 @@ class CueStreamAccumulator {
   // 的非良性字符串/非空容器/非零数同认(history:{...}、
   // replay:'<id>' 形不绕过);嵌套父层(parent/meta/source 等)
   // 里的标记与 type/kind='history' 同认,父历史不因只查本层漏。
-  static bool _historyMarked(Map<String, dynamic> ev, [int depth = 0]) {
-    if (depth > 12) return false; // 深层父链标记不因浅帽漏
-    const strong = [
-      'fromSnapshot', 'from_snapshot', 'isSnapshot', 'is_snapshot',
-      'isHistory', 'is_history', 'history', 'historical',
-      'isHistorical', 'is_historical', 'fromHistory', 'from_history',
-      'replayed', 'isReplay', 'is_replay', 'replay', 'historyReplay',
-      'history_replay', 'isHistoryReplay', 'is_history_replay',
-      'historicalReplay', 'replayOf', 'replay_of',
-    ];
-    const weak = [
-      'noRender', 'no_render', 'userCanceled', 'fromCache',
-      'from_cache', 'cached', 'isCached', 'is_cached',
-    ];
+  static String _normKey(Object? k) =>
+      '$k'.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+  static bool _historyMarked(Map<String, dynamic> ev) {
+    // 迭代深扫(父链 13 层以上同认):camelCase 键归一后含
+    // history/replay/snapshot、list 值(tags/flags/labels)含
+    // 历史词或标记对象、嵌套任意层标记一律认;节点帽防洪,
+    // 超帽 fail-closed 认标记不放行冒充。
     bool truthy(Object? v) =>
         v == true ||
         (v is num && v != 0) ||
         (v is String &&
-            const {'true', 'yes', '1', 'on', 'y'}.contains(v.trim().toLowerCase()));
-    for (final k in strong) {
-      final v = ev[k];
-      if (truthy(v)) return true;
-      if (v is Map && v.isNotEmpty) return true;
-      if (v is List && v.isNotEmpty) return true;
-      if (v is String &&
-          !const {'', 'false', 'no', '0', 'none', 'off', 'null'}
-              .contains(v.trim().toLowerCase())) {
-        return true;
-      }
-    }
-    if (weak.any((k) => truthy(ev[k]))) return true;
-    // 弱标记字符串形态:source/kind/origin/channel/mode=
-    // 'history'/'replay'/'snapshot' 及复合(history-replay)同认,
-    // 不只认嵌套父层 map 里的 type/kind。
+            const {'true', 'yes', '1', 'on', 'y'}
+                .contains(v.trim().toLowerCase()));
+    bool benign(Object? v) =>
+        v == null ||
+        v == false ||
+        (v is num && v == 0) ||
+        (v is Map && v.isEmpty) ||
+        (v is List && v.isEmpty) ||
+        (v is String &&
+            const {'', 'false', 'no', '0', 'none', 'off', 'null', 'live',
+              'fresh', 'new', 'current', 'nocache', 'no-cache'}
+                .contains(v.trim().toLowerCase()));
     bool historyWord(Object? v) {
       if (v is! String) return false;
-      final toks = v
+      final camel = v.replaceAllMapped(
+          RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}');
+      final toks = camel
           .toLowerCase()
           .replaceAll(RegExp(r'[^a-z]+'), ' ')
           .split(' ')
           .toSet();
-      return toks.intersection(const {
+      if (toks.intersection(const {
         'history', 'historical', 'replay', 'replayed', 'snapshot',
         'cache', 'cached', 'archive', 'archived',
-      }).isNotEmpty;
+      }).isNotEmpty) {
+        return true;
+      }
+      final n = _normKey(v);
+      return n.contains('history') || n.contains('replay') ||
+          n.contains('snapshot') || n.contains('archived');
     }
-    for (final k in const [
+
+    const wordKeys = {
       'source', 'kind', 'origin', 'channel', 'mode', 'visibility',
-      'provenance', 'delivery', 'phase',
-    ]) {
-      if (historyWord(ev[k])) return true;
-    }
-    if (weak.any((k) => historyWord(ev[k]))) return true;
-    for (final k in const [
-      'parent', 'parentEvent', 'parent_event', 'meta', 'metadata',
-      'source', 'origin', 'context', 'envelope', 'wrapper',
-    ]) {
-      final v = ev[k];
-      if (v is Map) {
-        final m = v.cast<String, dynamic>();
-        for (final tk in const ['type', 'kind', 'source', 'origin']) {
-          final tv = m[tk]?.toString().trim().toLowerCase() ?? '';
-          if (const {'history', 'historical', 'replay', 'replayed', 'snapshot', 'cache', 'cached'}
-              .contains(tv)) {
+      'provenance', 'delivery', 'phase', 'type', 'status', 'state',
+      'tag', 'tags', 'flag', 'flags', 'label', 'labels', 'category',
+      'categories',
+    };
+    var nodes = 0;
+    final stack = <Object?>[ev];
+    while (stack.isNotEmpty) {
+      if (++nodes > 20000) return true;
+      final cur = stack.removeLast();
+      if (cur is Map) {
+        for (final e in cur.entries) {
+          final nk = _normKey(e.key);
+          final v = e.value;
+          final strongKey = (nk.contains('history') ||
+                  nk.contains('historical') ||
+                  nk.contains('replay') ||
+                  nk.contains('snapshot')) &&
+              !nk.endsWith('length') &&
+              !nk.endsWith('count') &&
+              !nk.endsWith('size') &&
+              !nk.endsWith('total');
+          if (strongKey && !benign(v)) return true;
+          final weakKey = (nk.contains('cache') ||
+                  nk.contains('archive') ||
+                  nk == 'norender' ||
+                  nk == 'usercanceled' ||
+                  nk == 'usercancelled') &&
+              nk != 'cachecontrol' &&
+              nk != 'cachekey';
+          if (weakKey && (truthy(v) || historyWord(v) ||
+              ((nk.contains('archivedat') || nk.contains('cachedat') ||
+                      nk.contains('fromcache') || nk.contains('iscached')) &&
+                  !benign(v)))) {
             return true;
           }
+          if (wordKeys.contains(nk)) {
+            if (historyWord(v)) return true;
+            // 嵌套 list 标记表(tags:[[history]])同样认。
+            final flat = <Object?>[v];
+            var flatNodes = 0;
+            while (flat.isNotEmpty && ++flatNodes <= 256) {
+              final fv = flat.removeLast();
+              if (historyWord(fv)) return true;
+              if (fv is List) flat.addAll(fv);
+            }
+          }
+          if (v is Map || v is List) stack.add(v);
         }
-        if (_historyMarked(m, depth + 1)) return true;
+      } else if (cur is List) {
+        for (final v in cur) {
+          if (v is Map || v is List) stack.add(v);
+        }
       }
     }
     return false;
   }
+
   String? errorMsg;
   ChannelErrorKind? structuredKind;
   // 帧数/字节上限在 sid 核实前计数:他会话帧洪泛也计入,超限
@@ -258,13 +289,13 @@ class CueStreamAccumulator {
   // 会话 uid 一致;多别名取值冲突(或别名非标量)判协议错误,
   // 不取其一冒充本会话。socket 连接 id(sid)不是会话别名,不认。
   static const _sidKeys = ['sessionId', 'sessionUid', 'session_id', 'sessionID', 'session_uid'];
-  static Set<String> _sidValues(Map m) => {
-        for (final k in _sidKeys)
-          if (m[k] != null && '${m[k]}'.trim().isNotEmpty) '${m[k]}'.trim(),
-      };
-  static bool _sidMalformed(Map m) =>
-      _sidKeys.any((k) => m[k] is Map || m[k] is List);
-
+  // sid 别名归一集:camel/snake/大小写/conversation/chatSession
+  // 等变体同认,不靠别名形态冒充本会话(socket sid 非会话别名)。
+  static const _sidNormKeys = {
+    'sessionid', 'sessionuid', 'conversationid', 'conversationuid',
+    'chatsessionid', 'agentsessionid', 'sessionkey',
+  };
+  static bool _isSidKey(Object? k) => _sidNormKeys.contains(_normKey(k));
   String get combinedText =>
       _order.map((id) => (_streams[id] ?? '').trim()).where((s) => s.isNotEmpty).join('\n\n');
 
@@ -314,22 +345,78 @@ class CueStreamAccumulator {
     }
     final d = raw is num ? raw.toDouble() : double.tryParse('${raw ?? ''}');
     if (d == null || !d.isFinite) return null;
-    final v = d.toInt();
-    return sendStartedMs > 100000000000 && v > 1000000000 && v < 100000000000 ? v * 1000 : v;
-  }
-  int? _evTs(Map<String, dynamic> ev, Map<String, dynamic>? outer) {
-    // ev/outer 任一层旧 ts 即陈旧:取最早 present 值判定,
-    // 信封旧 ts 不因 inner 无 ts 漏过。
-    int? best;
-    for (final m in [ev, ?outer]) {
-      for (final k in const [
-        'timestamp', 'ts', 'createdAt', 'created_at', 'time', 'sentAt',
-      ]) {
-        final v = _tsMs(m[k]);
-        if (v != null && (best == null || v < best)) best = v;
+    var v = d.toInt();
+    if (sendStartedMs > 100000000000) {
+      // 秒/微秒/纳秒 epoch 归一毫秒,旧 ts 不靠单位形态绕窗。
+      if (v > 1000000000 && v < 100000000000) v = v * 1000;
+      while (v > 100000000000000) {
+        v = v ~/ 1000;
       }
     }
-    return best;
+    return v;
+  }
+
+  static const _tsNormKeys = {
+    'timestamp', 'ts', 'createdat', 'created', 'createdtime',
+    'eventtime', 'eventtimestamp', 'sentat', 'sendtime', 'time',
+    'date', 'datetime', 'timestampms', 'tsms', 'timems', 'epoch',
+    'epochms', 'updatedat', 'occurredat', 'emittedat',
+  };
+
+  // 嵌套 sid/ts 全扫:delta/meta/parent/envelope/wrapper/origin
+  // 等任意层别名与旧 ts 同认;skipKeys 子树(notify 兄弟 item)
+  // 不扫,防他会话兄弟污染本帧。节点帽超限 fail-closed 标记。
+  ({Set<String> sids, bool malformed, int? earliestTs, bool overflow})
+      _scanSidTs(Object? root, {Set<String> skipKeys = const {}}) {
+    final sids = <String>{};
+    var malformed = false;
+    int? earliest;
+    var nodes = 0;
+    final stack = <Object?>[root];
+    while (stack.isNotEmpty) {
+      if (++nodes > 20000) {
+        return (sids: sids, malformed: true, earliestTs: earliest, overflow: true);
+      }
+      final cur = stack.removeLast();
+      if (cur is Map) {
+        for (final e in cur.entries) {
+          final nk = _normKey(e.key);
+          if (skipKeys.contains(nk)) continue;
+          if (_isSidKey(e.key)) {
+            if (e.value is Map || e.value is List) {
+              malformed = true;
+            } else if (e.value != null && '${e.value}'.trim().isNotEmpty) {
+              sids.add('${e.value}'.trim());
+            }
+          }
+          if (_tsNormKeys.contains(nk)) {
+            final v = _tsMs(e.value);
+            if (v != null && (earliest == null || v < earliest)) {
+              earliest = v;
+            }
+          }
+          if (e.value is Map || e.value is List) stack.add(e.value);
+        }
+      } else if (cur is List) {
+        for (final v in cur) {
+          if (v is Map || v is List) stack.add(v);
+        }
+      }
+    }
+    return (sids: sids, malformed: malformed, earliestTs: earliest, overflow: false);
+  }
+
+  int? _evTs(Map<String, dynamic> ev, Map<String, dynamic>? outer) {
+    // ev/outer 任意嵌套层旧 ts 即陈旧:取最早 present 值判定,
+    // 信封/父层旧 ts 不因 inner 无 ts 漏过。
+    final a = _scanSidTs(ev).earliestTs;
+    final b = outer == null
+        ? null
+        : _scanSidTs(outer, skipKeys: const {'event', 'events', 'items'})
+            .earliestTs;
+    if (a == null) return b;
+    if (b == null) return a;
+    return a < b ? a : b;
   }
 
   int _notifyItemsSeen = 0;
@@ -386,8 +473,12 @@ class CueStreamAccumulator {
     }
     // sid 别名先核再记深度/结构:他会话深嵌套帧不污染本轮分类;
     // 别名冲突判协议,不取与 uid 相同的一个别名放行。
-    final sids = _sidValues(obj);
-    if (_sidMalformed(obj) || sids.length > 1) {
+    // 外层嵌套(meta/parent/envelope) sid 别名同核,event 子树
+    // 另核、notify 兄弟 item 不扫。
+    final outerScan =
+        _scanSidTs(obj, skipKeys: const {'event', 'events', 'items'});
+    final sids = outerScan.sids;
+    if (outerScan.malformed || sids.length > 1) {
       _noteStructured({'type': 'error', 'message': 'protocol session id conflict'});
       return;
     }
@@ -395,9 +486,8 @@ class CueStreamAccumulator {
     // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态
     // (sid 已核,他会话帧不污染结构分类);陈旧帧连分类都不改写。
     if (settled && errorMsg != null) {
-      final ev0 = obj['event'];
-      final ts = _tsMs(obj['timestamp'] ?? obj['ts'] ?? obj['createdAt'] ??
-          (ev0 is Map ? ev0['timestamp'] : null));
+      final ts = _scanSidTs(obj, skipKeys: const {'events', 'items'})
+          .earliestTs;
       if (!_isStaleTs(ts)) _noteStructured(obj);
       return;
     }
@@ -408,7 +498,7 @@ class CueStreamAccumulator {
       // ack 前错误延迟判定:先缓冲,ack 后(或 finish)再定终态,
       // 历史错误不抢先停本轮。终态须 sid 匹配:无 sid 错误只在
       // 判定时刻记结构分类,不采信其文本定终态。
-      final ts = _tsMs(obj['timestamp'] ?? obj['ts'] ?? obj['createdAt']);
+      final ts = _scanSidTs(obj).earliestTs;
       if (ts != null && ts < sendStartedMs - 2000) return;
       if (_historyMarked(obj)) return; // 历史错误不入本轮/不占缓冲
       if (_terminalSuccess) { _noteStructured(obj); return; }
@@ -443,15 +533,17 @@ class CueStreamAccumulator {
     final evMap = ev.cast<String, dynamic>();
     // 嵌套 sid 别名:内层别名冲突判协议,与会话不符即拒,空别名
     // 不掩盖外层不符。核实前不 note 外层:他会话 inner 不污染。
-    final evSids = _sidValues(evMap);
-    if (_sidMalformed(evMap) || evSids.length > 1 ||
+    final evScan =
+        _scanSidTs(evMap, skipKeys: const {'events', 'items'});
+    final evSids = evScan.sids;
+    if (evScan.malformed || evSids.length > 1 ||
         (sids.isNotEmpty && evSids.isNotEmpty && sids.single != evSids.single)) {
       _noteStructured({'type': 'error', 'message': 'protocol session id conflict'});
       return;
     }
     if (evSids.isNotEmpty && evSids.single != sessionUid.trim()) return;
     // 深度帽在 sid 核实后:超深记协议错误,防畸形帧栈溢出。
-    if (depth > 4) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
+    if (depth > 8) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
     if (evMap['type'] == 'eventsNotifyEventsAfter') {
       // 信封层历史标记:外层 obj 或 notify 事件本身带历史/重放
       // 标记时整批增量都是历史重放,不逐 item 放行冒充新回复。
@@ -462,10 +554,28 @@ class CueStreamAccumulator {
       _noteEnvelope(evMap, const {'events', 'items'});
       // notify 帧不 note 外层全嵌套(含他会话 item);逐 item
       // sid 过滤后由 _pushSingle/递归 note 本会话 inner。
-      final arr = evMap['events'] ?? evMap['items'];
-      if (arr is! List) {
-        if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
-        return;
+      // events 与 items 双表合并处理:只取其一会丢另一表终态/
+      // 停号冒充成功;单表非列表记协议但另一表照常处理,
+      // 单对象表降级为单 item 并记协议不静默丢。
+      final arr = <Object?>[];
+      var notifyMalformed = false;
+      for (final key in const ['events', 'items']) {
+        final v = evMap[key];
+        if (v == null) continue;
+        if (v is List) {
+          arr.addAll(v);
+        } else if (v is Map) {
+          notifyMalformed = true;
+          arr.add(v);
+        } else {
+          notifyMalformed = true;
+        }
+      }
+      if (notifyMalformed || arr.isEmpty) {
+        if (!_terminalSuccess) {
+          _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+        }
+        if (arr.isEmpty) return;
       }
       {
         // 数量帽不静默截断:超 200 记协议错误(终态帧可能被截),
@@ -473,15 +583,32 @@ class CueStreamAccumulator {
         if (arr.length > 200 && !_terminalSuccess) {
           _noteStructured({'type': 'error', 'message': 'protocol notify cap'});
         }
-        for (final item in arr.take(200)) {
+        for (final rawItem in arr.take(200)) {
           if (++_notifyItemsSeen > 2000) {
             if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol notify cap'});
             break;
           }
-          if (item is! Map) {
+          // 非对象 item 降级展开:JSON 字符串/列表裹对象展开
+          // 后同门核查,不展开即丢停号;展开不了记协议。
+          Object? itemRaw = rawItem;
+          for (var unwrap = 0; unwrap < 4 && itemRaw is! Map; unwrap++) {
+            if (itemRaw is String) {
+              try {
+                itemRaw = jsonDecode(itemRaw);
+              } catch (_) {
+                break;
+              }
+            } else if (itemRaw is List && itemRaw.length == 1) {
+              itemRaw = itemRaw.first;
+            } else {
+              break;
+            }
+          }
+          if (itemRaw is! Map) {
             if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
             continue;
           }
+          final item = itemRaw;
           if (item.containsKey('event') && item['event'] is! Map) {
             if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
             continue;
@@ -492,8 +619,11 @@ class CueStreamAccumulator {
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
           // item/inner 两层别名合并核查:任一层冲突或两层取值不一
           // 判协议,不取 inner 覆盖 item 冒充本会话。
-          final itemSids = {..._sidValues(item), ..._sidValues(inner)};
-          if (_sidMalformed(item) || _sidMalformed(inner) || itemSids.length > 1) {
+          final itemScan = _scanSidTs(item, skipKeys: const {'event'});
+          final innerScan =
+              _scanSidTs(inner, skipKeys: const {'events', 'items'});
+          final itemSids = {...itemScan.sids, ...innerScan.sids};
+          if (itemScan.malformed || innerScan.malformed || itemSids.length > 1) {
             _noteStructured({'type': 'error', 'message': 'protocol session id conflict'});
             continue;
           }
@@ -593,19 +723,17 @@ class CueStreamAccumulator {
     final type = ev['type']?.toString() ?? '';
     final ts = _evTs(ev, outer);
     final stale = _isStaleTs(ts);
-    // sid 别名增量核查:delta/meta/parent 层别名与本会话不符
-    // 即他会话帧,内容/终态都不认(无 sidVerified 不成功)。
+    // sid 别名增量核查:ev/outer 任意嵌套层(delta/meta/parent/
+    // envelope/wrapper/origin)别名与本会话不符即他会话帧,
+    // 内容/终态都不认;冲突/畸形判协议不取其一冒充。
     if (sessionUid.trim().isNotEmpty) {
-      final nestedSids = <String>{};
-      var nestedMalformed = false;
-      for (final k in const ['delta', 'meta', 'metadata', 'parent', 'source', 'context']) {
-        final v = ev[k];
-        if (v is Map) {
-          if (_sidMalformed(v)) nestedMalformed = true;
-          nestedSids.addAll(_sidValues(v));
-        }
-      }
-      if (nestedMalformed || nestedSids.length > 1) {
+      final evScan = _scanSidTs(ev, skipKeys: const {'events', 'items'});
+      final outerScan = outer == null
+          ? null
+          : _scanSidTs(outer, skipKeys: const {'event', 'events', 'items'});
+      final nestedSids = {...evScan.sids, ...?outerScan?.sids};
+      if (evScan.malformed || (outerScan?.malformed ?? false) ||
+          nestedSids.length > 1) {
         _noteStructured(
             {'type': 'error', 'message': 'protocol session id conflict'});
         return;

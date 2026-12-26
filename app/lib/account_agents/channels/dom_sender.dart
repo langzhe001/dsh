@@ -133,7 +133,29 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
       t.contains('INDUCED') ||
       t.contains('STALE') ||
       t.contains('SAME_TEXT') ||
-      t.contains('WALL'))) {
+      t.contains('WALL') ||
+      // 变体码:新鲜窗/遮挡采样(1/9 收)/宽限交替/晚基线/编辑
+      // 重写/可见性裁剪一律协议停,不落 network 当成功重试。
+      t.contains('OCCLUS') ||
+      t.contains('WINDOW') ||
+      t.contains('FRESH') ||
+      t.contains('SAMPLE') ||
+      t.contains('COVERAGE') ||
+      t.contains('VISIB') ||
+      t.contains('VIEWPORT') ||
+      t.contains('OFFSCREEN') ||
+      t.contains('OVERLAP') ||
+      t.contains('TRANSPAREN') ||
+      t.contains('OPACITY') ||
+      t.contains('INTERSECT') ||
+      t.contains('GRACE') ||
+      t.contains('ALTERNAT') ||
+      t.contains('LATE') ||
+      t.contains('MUTAT') ||
+      t.contains('REWRITE') ||
+      t.contains('REPLAC') ||
+      t.contains('SHOWN') ||
+      t.contains('RATIO'))) {
     // 遮挡采样(pointer-events:none 子/clip 裁剪)判未 shown、
     // 基线 shown 窗相同文本、超时宽限墙面:协议停号带部分
     // 文本,不落 network/unknown 当成功或反复重试。guest/
@@ -188,7 +210,31 @@ abstract final class DomSender {
     }
     // 基线身份防冒充:新鲜收集的最后一条若与 prompt 原文相同,
     // 是用户气泡回声/历史条目冒充 assistant,不认作回复。
-    if (trimmed == prompt.trim()) {
+    String normEcho(String x) {
+      var t = x.replaceAll(RegExp(r'[\u200b\u200c\u200d\ufeff]'), '').trim();
+      t = t.replaceAll(RegExp(r'^(?:>\s*)+'), '');
+      t = t.replaceFirst(
+          RegExp(r'^(?:user|human|you said|prompt|用户|提问|问题)\s*[:：]\s*',
+              caseSensitive: false),
+          '');
+      const strip = ' \t\n「『」』【】《》()[]<>"“”。.!！?？:：;；,，*_`#~';
+      while (t.isNotEmpty && strip.contains(t[0])) {
+        t = t.substring(1).trimLeft();
+      }
+      while (t.isNotEmpty && strip.contains(t[t.length - 1])) {
+        t = t.substring(0, t.length - 1).trimRight();
+      }
+      return t.replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+    }
+
+    final echoT = normEcho(trimmed);
+    final echoP = normEcho(prompt);
+    if (trimmed == prompt.trim() ||
+        (echoP.isNotEmpty &&
+            (echoT == echoP ||
+                echoT.replaceAll(' ', '') == echoP.replaceAll(' ', '') ||
+                (echoT.contains(echoP) &&
+                    echoT.length <= echoP.length + 12)))) {
       throw DomSendException('DOM 收集到用户回声冒充回复(已提交,不重发)',
           outcome: TurnOutcome.submitted,
           kind: ChannelErrorKind.protocolChanged,
@@ -219,6 +265,52 @@ abstract final class DomSender {
         throw DomSendException('DOM WAF 长墙(嵌套 ray/error)',
             outcome: TurnOutcome.submitted,
             kind: ChannelErrorKind.riskControl,
+            partialText: trimmed);
+      }
+      // 墙嵌中段:单一谈及放行(正文讨论),两个以上不同强墙
+      // 短语同现(变体归一后)即墙面拼入中段,按类停号。
+      final normAll = lowAll
+          .replaceAll(RegExp(r"['’]"), '')
+          .replaceAll(RegExp(r'[-_]+'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ');
+      const captchaPhrases = [
+        'complete the captcha', 'complete captcha', 'captcha required',
+        'captcha verification', 'verify you are human',
+        'verify youre human', 'verify you are a human',
+        'confirm you are human', 'prove you are human',
+        'verify you are not a robot', 'verify youre not a robot',
+        'human verification required', 'verification required',
+        'please complete verification', 'drag the slider',
+        'slide to verify', 'complete the verification',
+      ];
+      const authPhrases = [
+        'continue as guest', 'guest mode', 'guest limit',
+        'guest quota', 'log in to continue', 'login to continue',
+        'sign in to continue', 'please log in', 'please sign in',
+        'sign in required', 'login required', 'free limit reached',
+        'usage limit reached', 'reached the guest limit',
+      ];
+      final captchaHits =
+          captchaPhrases.where(normAll.contains).length +
+              const ['请完成验证码', '完成人机验证', '人机校验', '滑动验证',
+                '拖动滑块', '请完成验证', '点击完成验证']
+                  .where(trimmed.contains)
+                  .length;
+      final authHits = authPhrases.where(normAll.contains).length +
+          const ['游客模式', '访客模式', '登录后继续', '游客上限', '访客上限',
+            '请先登录', '游客额度', '访客额度', '登录后查看']
+              .where(trimmed.contains)
+              .length;
+      if (captchaHits >= 2 || (captchaHits >= 1 && authHits >= 1)) {
+        throw DomSendException('DOM 验证码墙(中段组合)',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.captcha,
+            partialText: trimmed);
+      }
+      if (authHits >= 2) {
+        throw DomSendException('DOM 登录/游客墙(中段组合)',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.auth,
             partialText: trimmed);
       }
       if (wallIn(const [
@@ -276,6 +368,13 @@ abstract final class DomSender {
           low.contains('human verification') ||
           low.contains('complete verification') ||
           low.contains('security verification') ||
+          low.contains("verify you're human") ||
+          low.contains('confirm you are human') ||
+          low.contains('prove you are human') ||
+          low.contains('slide to verify') ||
+          trimmed.contains('人机校验') ||
+          trimmed.contains('滑动验证') ||
+          trimmed.contains('点击完成验证') ||
           trimmed.contains('请完成验证码') ||
           trimmed.contains('人机验证') ||
           trimmed.contains('滑块验证') ||
@@ -327,6 +426,14 @@ abstract final class DomSender {
           low.contains('please login') ||
           low.contains('login required') ||
           low.contains('sign in required') ||
+          low.contains('sign-in required') ||
+          low.contains('log-in to continue') ||
+          low.contains('guest quota') ||
+          low.contains('free limit reached') ||
+          low.contains('usage limit reached') ||
+          trimmed.contains('游客额度') ||
+          trimmed.contains('访客额度') ||
+          trimmed.contains('登录后查看') ||
           trimmed.contains('游客模式') ||
           trimmed.contains('访客模式') ||
           trimmed.contains('登录后继续') ||

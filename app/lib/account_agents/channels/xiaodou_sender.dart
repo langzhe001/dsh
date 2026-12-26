@@ -87,6 +87,7 @@ class XiaodouSseAccumulator {
   int _preAckPatchOps = 0;
   int _preAckPatchChars = 0;
   bool _boundExceeded = false;
+  bool get boundExceeded => _boundExceeded;
   void _noteBoundExceeded(String what) {
     if (_boundExceeded) return;
     _boundExceeded = true;
@@ -114,27 +115,27 @@ class XiaodouSseAccumulator {
       text.trim() == prompt!.trim();
 
   void _holdPending(String? qid, String text, List<dynamic>? blocks) {
+    // END 封印后冲突 qid 不再入待槽等第二 END flush 重封。
+    if (finished &&
+        _sealedAtEnd &&
+        qid != null &&
+        _sealedQid != null &&
+        qid != _sealedQid &&
+        qid != questionId) {
+      structuredKind = structuredKind == null
+          ? ChannelErrorKind.protocolChanged
+          : ChannelFlow.mergeKind(
+              structuredKind!, ChannelErrorKind.protocolChanged);
+      errorMsg ??= '小豆封印后冲突待槽';
+      return;
+    }
     // 待槽界:异 qid 槽数封顶,洪泛不无界累积。
     if (!_pendingFulls.containsKey(qid) && _pendingFulls.length >= 64) {
       _noteBoundExceeded('待槽');
       return;
     }
-    // 前缀待丢:新待全文是既有槽文本前缀(截断副本)直接丢;
-    // 既有槽是新文本前缀时被新长文取代,不留截断槽冒充。
-    final t = text.trim();
-    if (t.isNotEmpty) {
-      for (final e in _pendingFulls.entries) {
-        final ot = e.value.text.trim();
-        if (e.key != qid && ot.length > t.length && ot.startsWith(t)) {
-          return;
-        }
-      }
-      _pendingFulls.removeWhere((k, v) =>
-          k != qid &&
-          v.text.trim().isNotEmpty &&
-          t.length > v.text.trim().length &&
-          t.startsWith(v.text.trim()));
-    }
+    // 前缀关系只在同 qid 槽内比长短:跨 qid 前缀逐出会删真槽/
+    // 丢真全文(异 qid 长文以真文为前缀冒充),异 qid 互不逐。
     // 只与同 qid 槽比长短;无 id 不继承他人 qid,异 qid 不互逐。
     final old = _pendingFulls[qid];
     if (old == null || text.trim().length >= old.text.trim().length) {
@@ -178,8 +179,9 @@ class XiaodouSseAccumulator {
       if (sealedText.isNotEmpty &&
           text.trim().isNotEmpty &&
           !text.trim().startsWith(sealedText) &&
-          !sealedText.contains(text.trim()) &&
-          boundQid != _sealedQid) {
+          !sealedText.contains(text.trim())) {
+        // 同封 qid 同样只许延伸:同 qid 非延伸更长全文是重写,
+        // 不因 qid 相同放行覆写封印文本。
         structuredKind = structuredKind == null
             ? ChannelErrorKind.protocolChanged
             : ChannelFlow.mergeKind(
@@ -208,7 +210,7 @@ class XiaodouSseAccumulator {
   /// 待槽释放:成对 ACK 冻结后同 qid/无 id 全文应用,异 qid 丢弃;
   /// END 收尾(atEnd)时无矛盾证据(半对 qid 不冲突)也应用——
   /// 裸 END/无 ACK 流的待全文不因缺 ACK 整段丢失。
-  void _flushPendingFull({bool atEnd = false}) {
+  void _flushPendingFull({bool atEnd = false, bool alreadySealed = false}) {
     if (_pendingFulls.isEmpty) return;
     if (!atEnd && questionId == null) return;
     // 选槽只认配对证据:成对 ACK qid > 半对 qid(END 时)>
@@ -234,6 +236,20 @@ class XiaodouSseAccumulator {
       }
       return;
     }
+    // flush 不覆 END 封印:封印后挂起的冲突 qid 待槽不应用、
+    // 不改写 _sealedQid(第二 END flush 重封冒充)。
+    if (_sealedAtEnd &&
+        p.qid != null &&
+        _sealedQid != null &&
+        p.qid != _sealedQid &&
+        p.qid != questionId) {
+      structuredKind = structuredKind == null
+          ? ChannelErrorKind.protocolChanged
+          : ChannelFlow.mergeKind(
+              structuredKind!, ChannelErrorKind.protocolChanged);
+      errorMsg ??= '小豆 flush 冲突 qid 覆封印';
+      return;
+    }
     if (p.qid != null) _fullQid = p.qid;
     // 前缀待丢:待全文只是已累积补丁的前缀截断,不应用其
     // blocks 回滚/封印短文,只封 qid。
@@ -241,6 +257,21 @@ class XiaodouSseAccumulator {
     final prefixOnly = p.text.trim().isNotEmpty &&
         existing.length > p.text.trim().length &&
         existing.startsWith(p.text.trim());
+    // flush 覆写门:待全文与已累积补丁互非延伸/包含且补丁非空
+    // 时不覆写补丁(冲突全文冒充),记协议停保留补丁文本。
+    final flushConflict = existing.isNotEmpty &&
+        p.text.trim().isNotEmpty &&
+        !p.text.trim().startsWith(existing) &&
+        !existing.contains(p.text.trim()) &&
+        alreadySealed;
+    if (flushConflict) {
+      structuredKind = structuredKind == null
+          ? ChannelErrorKind.protocolChanged
+          : ChannelFlow.mergeKind(
+              structuredKind!, ChannelErrorKind.protocolChanged);
+      errorMsg ??= '小豆 flush 冲突全文覆写封印';
+      return;
+    }
     if (!prefixOnly) {
       if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
       if (p.blocks != null) {
@@ -249,7 +280,7 @@ class XiaodouSseAccumulator {
     }
     if (atEnd) {
       _sealedAtEnd = true;
-      _sealedQid = p.qid ?? target;
+      _sealedQid ??= p.qid ?? target; // 已封印不重封改 qid
     }
   }
   // 半对 ACK 的 qid 只作轮询 reply_id 精确匹配证据,不与后到
@@ -332,7 +363,7 @@ class XiaodouSseAccumulator {
 
   static String extractBlocksText(List<dynamic> blocks) {
     final parts = StringBuffer();
-    for (final raw in blocks) {
+    for (final raw in blocks.take(512)) {
       if (raw is! Map) continue;
       final b = raw.cast<String, dynamic>();
       final content = b['content'];
@@ -378,7 +409,7 @@ class XiaodouSseAccumulator {
   }
 
   void _applyBlocks(List<dynamic> blocks, {required bool overwrite, required bool prefixReplace}) {
-    for (var i = 0; i < blocks.length; i++) {
+    for (var i = 0; i < blocks.length && i < 512; i++) {
       final raw = blocks[i];
       if (raw is! Map) continue;
       final b = raw.cast<String, dynamic>();
@@ -442,6 +473,7 @@ class XiaodouSseAccumulator {
       // 终态不重复触发、不丢 partial。END 顶层字段不丢 payload:
       // content/text/content_block/message(对象或字符串)/error
       // 嵌套对象与顶层 user_type 一并消费。
+      final wasSealedAtEnd = _sealedAtEnd;
       finished = true;
       final endData = rawData.trim();
       if (endData.isNotEmpty) {
@@ -546,7 +578,7 @@ class XiaodouSseAccumulator {
       // 第二份冲突不覆写;有文本时封印文本只许延伸。
       _sealedAtEnd = true;
       _sealedQid ??= _fullQid ?? questionId ?? pendingQuestionId;
-      _flushPendingFull(atEnd: true);
+      _flushPendingFull(atEnd: true, alreadySealed: wasSealedAtEnd);
       return;
     }
     final data = rawData.trim();
@@ -562,20 +594,51 @@ class XiaodouSseAccumulator {
       return;
     }
     if (decoded is! Map) {
-      // 裸形 ACK(标量/列表裹标量等)不崩不静默:列表首元素为
-      // 对象才展开,其余畸形记协议停 fail-closed。
-      if (ev == 'SSE_ACK') {
-        final inner = decoded is List && decoded.isNotEmpty ? decoded.first : null;
-        if (inner is Map) {
-          pushEvent(ev, jsonEncode(inner));
-        } else {
-          structuredKind = structuredKind == null
-              ? ChannelErrorKind.protocolChanged
-              : ChannelFlow.mergeKind(
-                  structuredKind!, ChannelErrorKind.protocolChanged);
-          errorMsg ??= '小豆裸形 ACK 畸形';
-        }
+      // 裸形帧不静默丢:列表裹对象展开同门;裸 FULL 文本按无 id
+      // 全文入待槽/封印门(错误词先分类停);裸错误帧定终态;
+      // 其余畸形记协议停 fail-closed。心跳裸帧良性忽略。
+      if (isHeartbeat) return;
+      if (decoded is List && decoded.isNotEmpty && decoded.first is Map) {
+        pushEvent(ev, jsonEncode(decoded.first));
+        return;
       }
+      if (isErrorEvent) {
+        final code = decoded is num
+            ? decoded.toInt()
+            : int.tryParse('${decoded ?? ''}'.trim());
+        if (code != null) _noteErrorCode(code);
+        errorMsg ??= decoded is String && decoded.trim().isNotEmpty
+            ? decoded.trim()
+            : '小豆流式回复失败';
+        finished = true;
+        return;
+      }
+      if (decoded is String && decoded.trim().isNotEmpty &&
+          (ev == 'FULL_MSG_NOTIFY' || ev == 'MESSAGE')) {
+        final kind =
+            ChannelFlow.classifyResponse(200, jsonEncode(decoded.trim()));
+        // 具体停号类照停;通用 protocol 只认短错误词形态,
+        // 长裸回复文本不被标量分类误杀。
+        if (kind != ChannelErrorKind.unknown &&
+            kind != ChannelErrorKind.network &&
+            (kind != ChannelErrorKind.protocolChanged ||
+                RegExp(r'^[A-Za-z0-9_.\- ]+$').hasMatch(decoded.trim()))) {
+          structuredKind = structuredKind == null
+              ? kind
+              : ChannelFlow.mergeKind(structuredKind!, kind);
+          errorMsg ??= decoded.trim();
+          return;
+        }
+        if (!_isUserEcho(decoded, null)) {
+          _applyFullBound(null, decoded, null);
+        }
+        return;
+      }
+      structuredKind = structuredKind == null
+          ? ChannelErrorKind.protocolChanged
+          : ChannelFlow.mergeKind(
+              structuredKind!, ChannelErrorKind.protocolChanged);
+      errorMsg ??= ev == 'SSE_ACK' ? '小豆裸形 ACK 畸形' : '小豆裸形帧畸形';
       return;
     }
     final val = decoded.cast<String, dynamic>();
@@ -692,7 +755,20 @@ class XiaodouSseAccumulator {
       return;
     }
     var handledPatch = false;
-    final patches = val['patch_op'];
+    // 补丁别名与裸形:patchOps/ops 同认;单对象降级单补丁;
+    // patch_op 非列表/非对象畸形记协议不静默走 generic 绕门。
+    var patches = val['patch_op'] ?? val['patchOps'] ?? val['patch_ops'] ??
+        val['ops'];
+    if (patches is Map) patches = [patches];
+    if (patches != null && patches is! List) {
+      handledPatch = true;
+      structuredKind = structuredKind == null
+          ? ChannelErrorKind.protocolChanged
+          : ChannelFlow.mergeKind(
+              structuredKind!, ChannelErrorKind.protocolChanged);
+      errorMsg ??= '小豆补丁畸形';
+      patches = null;
+    }
     if (patches is List) {
       // preACK 补丁界强制:ACK 冻结前补丁量封顶,超界协议停
       // 不继续拼接无界文本冒充回复。
@@ -704,12 +780,28 @@ class XiaodouSseAccumulator {
           return;
         }
       }
-      for (final raw in patches) {
-        if (raw is! Map) continue;
+      for (final raw in patches.take(2000)) {
+        if (raw is! Map) {
+          // 非对象补丁项不静默丢:记协议停, handledPatch 防
+          // generic 通道绕补丁门拼接。
+          handledPatch = true;
+          structuredKind = structuredKind == null
+              ? ChannelErrorKind.protocolChanged
+              : ChannelFlow.mergeKind(
+                  structuredKind!, ChannelErrorKind.protocolChanged);
+          errorMsg ??= '小豆补丁项畸形';
+          continue;
+        }
         handledPatch = true;
         final p = raw.cast<String, dynamic>();
         final prefixReplace = (p['patch_type'] is num ? (p['patch_type'] as num).toInt() : int.tryParse('${p['patch_type'] ?? ''}')) != 1;
-        final pv = (p['patch_value'] is Map ? p['patch_value'] as Map : null)?.cast<String, dynamic>() ?? const <String, dynamic>{};
+        // 裸 patch_value 字符串即文本补丁,不因非对象丢弃/绕门。
+        final pvRaw = p['patch_value'] ?? p['patchValue'] ?? p['value'];
+        final pv = pvRaw is Map
+            ? pvRaw.cast<String, dynamic>()
+            : pvRaw is String && pvRaw.isNotEmpty
+                ? <String, dynamic>{'content': pvRaw}
+                : const <String, dynamic>{};
         // 镜像补丁只认同 qid:补丁带异 qid 不拼入本轮。
         final patchQid = _boundQid(p) ?? _boundQid(pv);
         final knownQid = questionId ?? pendingQuestionId;
@@ -739,6 +831,17 @@ class XiaodouSseAccumulator {
       // content_block 此前无 qid 核查直接拼接,是绕槽通道。
       final msg = val['message'];
       final msgUt = msg is Map ? strictUserType(msg['user_type']) : null;
+      // generic 封印延伸门:END 后 generic 全文/块与封印文本
+      // 互非延伸即冲突重写,不绕 _applyFullBound 覆写补丁。
+      bool sealOk(String txt) {
+        if (!finished || !_sealedAtEnd) return true;
+        final sealedText = combinedText.trim();
+        return sealedText.isEmpty ||
+            txt.trim().isEmpty ||
+            txt.trim().startsWith(sealedText) ||
+            sealedText.contains(txt.trim());
+      }
+
       bool authorized(String? bound) =>
           // END 封印后 generic 通道同门:冲突 qid 不绕槽覆写补丁。
           !(finished &&
@@ -753,7 +856,13 @@ class XiaodouSseAccumulator {
         final txt = extractMessageText(m);
         if (!_isUserEcho(txt, msgUt)) {
           final blocks = m['content_block'];
-          if (authorized(bound)) {
+          if (!sealOk(txt)) {
+            structuredKind = structuredKind == null
+                ? ChannelErrorKind.protocolChanged
+                : ChannelFlow.mergeKind(
+                    structuredKind!, ChannelErrorKind.protocolChanged);
+            errorMsg ??= '小豆 generic 封印后冲突重写';
+          } else if (authorized(bound)) {
             if (blocks is List) {
               _applyBlocks(blocks, overwrite: true, prefixReplace: true);
             } else if (_blocks.isEmpty && txt.trim().isNotEmpty) {
@@ -769,7 +878,13 @@ class XiaodouSseAccumulator {
         final bound = _boundQid(val);
         final txt = extractBlocksText(blocks);
         if (!_isUserEcho(txt, userType)) {
-          if (authorized(bound)) {
+          if (!sealOk(txt)) {
+            structuredKind = structuredKind == null
+                ? ChannelErrorKind.protocolChanged
+                : ChannelFlow.mergeKind(
+                    structuredKind!, ChannelErrorKind.protocolChanged);
+            errorMsg ??= '小豆 generic 封印后冲突重写';
+          } else if (authorized(bound)) {
             _applyBlocks(blocks, overwrite: false, prefixReplace: false);
           } else if (questionId == null) {
             _holdPending(bound, txt, blocks);
@@ -821,7 +936,9 @@ String? findXiaodouReplyInRecent(
     }
     return false;
   }
-  final indexed = [for (var i = 0; i < messages.length; i++) (i, messages[i])];
+  // 轮询消息洪封顶:只扫前 512 条(recent 合法 limit 12)。
+  final capped = messages.length > 512 ? messages.sublist(0, 512) : messages;
+  final indexed = [for (var i = 0; i < capped.length; i++) (i, capped[i])];
   // qid+cid+时间窗三配对:待 qid(半对 ACK)轮询时会话 qid 池
   // 里异 cid/异时间窗的同 qid 消息不认;无 qid 命中才回退
   // 时间窗+cid 过滤。user_type 缺失时 reply_id=qid+cid+时间
@@ -910,6 +1027,7 @@ abstract final class XiaodouSender {
       if (e is PlatformException && e.details is String) {
         final acc = XiaodouSseAccumulator(prompt: prompt);
         for (final line in (e.details as String).split('\n')) {
+          if (acc.boundExceeded) break; // 原生洪:超界停扫不空转
           final tab = line.indexOf('\t');
           if (tab > 0) acc.pushEvent(line.substring(0, tab), line.substring(tab + 1));
         }
@@ -939,6 +1057,7 @@ abstract final class XiaodouSender {
     }
     final acc = XiaodouSseAccumulator(prompt: prompt);
     for (final (ev, data) in result.events) {
+      if (acc.boundExceeded) break; // 原生事件洪超界停收
       acc.pushEvent(ev, data);
     }
     if (acc.errorCode == 710012001 || acc.errorCode == 710012002) {
