@@ -3,6 +3,7 @@ import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/registry/account_registry.dart';
 import 'package:dsh_app/account_agents/store/account_deletion.dart';
+import 'package:dsh_app/account_agents/webview/account_profiles.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
 import 'package:dsh_app/account_agents/store/quota_and_export.dart';
@@ -150,7 +151,7 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     final vault = AccountVault(storage: _FakeSecureStorage(), prefs: prefs);
     final store = AccountStore(prefs: prefs, vault: vault);
-    await store.upsert(rec('a', proxy: 'http://u:p@127.0.0.1:1'));
+    await store.seedForTest(rec('a', proxy: 'http://u:p@127.0.0.1:1'));
     expect(await vault.get('a', AccountStore.proxyKind), isNotNull);
     final cleared = await store.upsert(rec('a', hasProxy: false));
     expect(cleared.hasProxy, isFalse);
@@ -159,7 +160,7 @@ void main() {
     final svc = AccountDeletionService(
       store: store,
       vault: vault,
-      profileExists: (_) async => false,
+      profileExists: (_) async => ProfileExistence.absent,
       profileDeleter: (_, _) async => true,
       mediaApplicable: false,
     );

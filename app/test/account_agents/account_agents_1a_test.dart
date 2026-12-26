@@ -61,10 +61,10 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final store = AccountStore(prefs: prefs);
-    await store.upsert(rec('a'));
+    await store.seedForTest(rec('a'));
     expect(
       () => store.upsert(
-        const AccountRecord(id: 'b', channel: AccountChannel.hark, label: 'b', profileId: 'p-a', createdMs: 0),
+        AccountRecord(id: 'b', channel: AccountChannel.hark, label: 'b', profileId: 'p-a', createdMs: 0),
       ),
       throwsStateError,
     );

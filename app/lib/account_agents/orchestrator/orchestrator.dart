@@ -4,6 +4,7 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart' show sha256;
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../channels/channel_adapter.dart';
@@ -55,6 +56,13 @@ class ApprovalRequest {
           'run_command': 'command_exec',
           'fill_credential': 'credential_fill',
           'autofill_password': 'credential_fill',
+          'transfer': 'payment',
+          'wire': 'payment',
+          'send_email': 'send_to_recipient',
+          'message': 'send_to_recipient',
+          'unlink': 'file_delete',
+          'bash': 'command_exec',
+          'terminal': 'command_exec',
         }[n] ??
         n;
   }
@@ -71,8 +79,20 @@ class ApprovalRequest {
   static Map<String, Object?> _deepFreeze(Map<String, Object?> args) =>
       Map<String, Object?>.unmodifiable({for (final e in args.entries) e.key: _freeze(e.value)});
 
+  static String _canonicalKey(String k) =>
+      const {
+        'pwd': 'password',
+        'passwd': 'password',
+        'api_key': 'apikey',
+        'apiKey': 'apikey',
+        'auth_token': 'token',
+      }[k] ??
+      k;
   static Object? _canonical(Object? v) => switch (v) {
-    Map m => {for (final k in (m.keys.map((e) => '$e').toList()..sort())) k: _canonical(m[k])},
+    Map m => {
+      for (final k in (m.keys.map((e) => _canonicalKey('$e')).toList()..sort()))
+        k: _canonical(m.entries.firstWhere((e) => _canonicalKey('${e.key}') == k).value),
+    },
     List l => [for (final e in l) _canonical(e)],
     _ => v,
   };
@@ -82,13 +102,30 @@ class ApprovalRequest {
 }
 
 class ApprovalQueue {
-  ApprovalQueue({SharedPreferences? prefs, this.auditOptIn = false}) : _prefsOverride = prefs;
+  ApprovalQueue({SharedPreferences? prefs, this.auditOptIn = false}) : _prefsOverride = prefs {
+    if (!kDebugMode && prefs != null) throw StateError('DI_SEALED');
+  }
   final SharedPreferences? _prefsOverride;
 
   /// 审计持久化 opt-in,默认关:关时决策只在内存。
   final bool auditOptIn;
   static const _auditKey = 'account_agents.approval_audit.v1';
   static const _pendingKey = 'account_agents.approval_pending.v1';
+  static const _consentKey = 'account_agents.approval_audit.opt_in';
+  static Future<void> setAuditConsent(bool enabled) async {
+    final p = await SharedPreferences.getInstance();
+    if (!await p.setBool(_consentKey, enabled) || p.getBool(_consentKey) != enabled) {
+      throw StateError('APPROVAL_CONSENT_PERSIST_FAILED');
+    }
+  }
+
+  Future<bool> _consentOk() async {
+    if (!auditOptIn) return false;
+    if (kDebugMode && _prefsOverride != null) return true;
+    final p = _prefsOverride ?? await SharedPreferences.getInstance();
+    return p.getBool(_consentKey) == true;
+  }
+
   // 跨实例单例状态:多队列实例共享 pending/decided/audit。
   static final _pending = <String, ApprovalRequest>{};
   static final _decided = <String, ApprovalOutcome>{};
@@ -101,7 +138,7 @@ class ApprovalQueue {
   List<Map<String, Object?>> get audit => List.unmodifiable([for (final e in _audit) Map<String, Object?>.of(e)]);
 
   Future<void> _persistAudit(ApprovalRequest r, ApprovalOutcome outcome, int nowMs) async {
-    if (!auditOptIn) return;
+    if (!await _consentOk()) return;
     final entry = {
       'id': r.id,
       'accountId': r.accountId,
@@ -130,8 +167,19 @@ class ApprovalQueue {
   }
 
   Future<void> loadAudit() async {
-    if (!auditOptIn) return;
+    if (!await _consentOk()) return;
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+    try {
+      await _loadAuditInner(prefs);
+    } catch (_) {
+      // 损坏恢复:隔离损坏键、pending 不供数、已决策不重放(fail-closed)。
+      await prefs.remove(_pendingKey);
+      await prefs.remove(_auditKey);
+      _pending.clear();
+    }
+  }
+
+  Future<void> _loadAuditInner(SharedPreferences prefs) async {
     final pendingRaw = prefs.getString(_pendingKey);
     if (pendingRaw != null && pendingRaw.isNotEmpty) {
       for (final e in jsonDecode(pendingRaw) as List) {
@@ -165,8 +213,22 @@ class ApprovalQueue {
     }
   }
 
+  static Object? _redactValue(String key, Object? v) {
+    final k = key.toLowerCase();
+    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization').hasMatch(k)) {
+      return '***redacted***';
+    }
+    if (v is Map) return {for (final e in v.entries) '${e.key}': _redactValue('${e.key}', e.value)};
+    if (v is List) return [for (final e in v) _redactValue(key, e)];
+    return v;
+  }
+
+  static Map<String, Object?> _redact(Map<String, Object?> args) => {
+    for (final e in args.entries) e.key: _redactValue(e.key, e.value),
+  };
+
   Future<void> _persistPending() async {
-    if (!auditOptIn) return;
+    if (!await _consentOk()) return;
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
     final encoded = jsonEncode([
       for (final r in _pending.values)
@@ -174,8 +236,9 @@ class ApprovalQueue {
           'id': r.id,
           'accountId': r.accountId,
           'toolId': r.toolId,
-          'args': r.args,
-          'summary': r.summary,
+          'args': _redact(r.args),
+          'argsHash': r.argsHash,
+          'summary': r.summary.replaceAll(RegExp(r'(password|token|cookie|secret)\\S*', caseSensitive: false), '***'),
           'expiryMs': r.expiryMs,
           'autoApproveAllowed': r.autoApproveAllowed,
         },
@@ -214,6 +277,22 @@ class ApprovalQueue {
     required String argsHash,
     required int nowMs,
     required bool approved,
+  }) {
+    final run = _lock.then(
+      (_) =>
+          _decideLocked(id, accountId: accountId, toolId: toolId, argsHash: argsHash, nowMs: nowMs, approved: approved),
+    );
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<ApprovalOutcome> _decideLocked(
+    String id, {
+    required String accountId,
+    required String toolId,
+    required String argsHash,
+    required int nowMs,
+    required bool approved,
   }) async {
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
@@ -235,7 +314,13 @@ class ApprovalQueue {
 
   /// 自动批准:neverAutoApprove/未声明可自动/过期一律 invalid,
   /// 且不消费 pending,留给人工决策。
-  Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs}) async {
+  Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs}) {
+    final run = _lock.then((_) => _tryAutoLocked(id, nowMs: nowMs));
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs}) async {
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.neverAutoApprove || !r.autoApproveAllowed || r.expiryMs <= nowMs) {
@@ -270,7 +355,12 @@ abstract final class Orchestrator {
     final deduped = <RegistryMember>[];
     for (final group in byId.values) {
       final f = group.first;
-      if (group.every((m) => m.channel == f.channel && m.account!.profileId == f.account!.profileId)) {
+      if (group.every(
+        (m) =>
+            m.channel == f.channel &&
+            m.label == f.label &&
+            m.account!.toJson().toString() == f.account!.toJson().toString(),
+      )) {
         deduped.add(f);
       }
     }
@@ -292,7 +382,8 @@ abstract final class Orchestrator {
                   AntiBanPolicy.health(m.account!, nowMs) == AccountHealth.exhausted))
             m.id,
       };
-      final picked = AntiBanPolicy.pick(
+      // 间隔预留:pick 内含最小间隔,选后立即预留防并发同号。
+      final picked = AntiBanPolicy.pickAndReserve(
         accounts,
         nowMs,
         channel: entry.key,
@@ -304,7 +395,7 @@ abstract final class Orchestrator {
         },
       );
       if (picked == null) continue;
-      out.add(entry.value.firstWhere((m) => m.id == picked.id));
+      out.add(entry.value.firstWhere((m) => m.id == picked.$1.id));
     }
     return out;
   }

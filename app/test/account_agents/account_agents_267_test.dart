@@ -5,6 +5,7 @@ import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/registry/account_registry.dart';
 import 'package:dsh_app/account_agents/store/account_deletion.dart';
+import 'package:dsh_app/account_agents/webview/account_profiles.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
 import 'package:dsh_app/account_agents/store/quota_and_export.dart';
@@ -86,16 +87,16 @@ void main() {
     final vault = AccountVault(storage: _FakeSecureStorage(), prefs: prefs);
     final store = AccountStore(prefs: prefs, vault: vault);
     openGate();
-    final stored = await store.upsert(rec('a', proxy: 'http://user:pass@127.0.0.1:9'));
+    final stored = await store.seedForTest(rec('a', proxy: 'http://user:pass@127.0.0.1:9'));
     expect(stored.proxyUrl, isNull);
     expect(stored.hasProxy, isTrue);
     expect(await store.maskedProxy(stored), '****.1:9');
     // 伪造同 id 不同渠道读不到
     expect(() => store.resolveProxyUrl(rec('a', channel: AccountChannel.hark)), throwsStateError);
-    await Future.wait([for (var i = 0; i < 8; i++) store.upsert(rec('b$i'))]);
+    await Future.wait([for (var i = 0; i < 8; i++) store.seedForTest(rec('b$i'))]);
     expect((await store.list()).length, 9);
     // hasProxy 伪造被纠正;落盘 hasProxy=true 但 vault 被外部清空 -> 抛错
-    final forged = await store.upsert(rec('c', hasProxy: true));
+    final forged = await store.seedForTest(rec('c', hasProxy: true));
     expect(forged.hasProxy, isFalse);
     await vault.deleteKind('a', AccountStore.proxyKind);
     expect(() => store.resolveProxyUrl(stored), throwsStateError);
@@ -134,7 +135,7 @@ void main() {
     await AccountStore(
       prefs: prefs,
       vault: AccountVault(storage: _FakeSecureStorage(), prefs: prefs),
-    ).upsert(rec('a'));
+    ).seedForTest(rec('a'));
     expect(() => EncryptedExport.previewImport(exported, 'long-password-123'), throwsFormatException);
   });
 
@@ -143,11 +144,11 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     final vault = AccountVault(storage: _FakeSecureStorage(), prefs: prefs);
     final store = AccountStore(prefs: prefs, vault: vault);
-    await store.upsert(rec('a'));
+    await store.seedForTest(rec('a'));
     final svc = AccountDeletionService(
       store: store,
       vault: vault,
-      profileExists: (_) async => false,
+      profileExists: (_) async => ProfileExistence.absent,
       profileDeleter: (_, _) async => true,
       mediaApplicable: false,
     );

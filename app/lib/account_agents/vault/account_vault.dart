@@ -7,6 +7,7 @@ import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart' show SecretBox, SecretKey;
 import 'package:cryptography/dart.dart' show DartAesGcm;
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../secrets/secure_storage.dart';
@@ -14,7 +15,9 @@ import '../../secrets/secure_storage.dart';
 class AccountVault {
   AccountVault({AppSecureStorage? storage, SharedPreferences? prefs})
     : _storage = storage ?? const AppSecureStorage(),
-      _prefsOverride = prefs;
+      _prefsOverride = prefs {
+    if (!kDebugMode && (storage != null || prefs != null)) throw StateError('DI_SEALED');
+  }
 
   final AppSecureStorage _storage;
   final SharedPreferences? _prefsOverride;

@@ -62,7 +62,7 @@ void main() {
   });
 
   test('encrypted export allowlist + import preview', () async {
-    const account = AccountRecord(
+    final account = AccountRecord(
       id: 'a',
       channel: AccountChannel.muse,
       label: 'a',

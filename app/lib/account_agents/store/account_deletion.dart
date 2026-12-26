@@ -2,6 +2,8 @@
 // 删元数据,每步带回执。任一步失败保留元数据记录(已停用),
 // 可重试续删;绝不出现记录没了、凭据/profile 还留着的假删除。
 // 删除不查渠道门:关门状态下也必须能清理。
+import 'package:flutter/foundation.dart' show kDebugMode;
+
 import '../vault/account_vault.dart';
 import '../webview/account_profiles.dart';
 import 'account_store.dart';
@@ -44,16 +46,23 @@ class AccountDeletionService {
     required this._store,
     required this._vault,
     Future<bool> Function(String profileId, String accountId)? profileDeleter,
-    Future<bool> Function(AccountRecord account)? profileExists,
+    Future<ProfileExistence> Function(AccountRecord account)? profileExists,
+    Future<bool> Function(String accountId)? mediaExists,
     this._mediaDeleter,
     this._mediaApplicable = true,
   }) : _profileDeleter = profileDeleter ?? AccountProfileStoreBridge.delete,
-       _profileExists = profileExists ?? AccountProfileStoreBridge.exists;
+       _profileExists = profileExists ?? AccountProfileStoreBridge.exists,
+       _mediaExists = mediaExists {
+    if (!kDebugMode && (profileDeleter != null || profileExists != null || mediaExists != null)) {
+      throw StateError('DI_SEALED');
+    }
+  }
 
   final AccountStore _store;
   final AccountVault _vault;
   final Future<bool> Function(String profileId, String accountId) _profileDeleter;
-  final Future<bool> Function(AccountRecord account) _profileExists;
+  final Future<ProfileExistence> Function(AccountRecord account) _profileExists;
+  final Future<bool> Function(String accountId)? _mediaExists;
 
   /// 媒体清理器未接线时为 null:回执明示 notConfigured 且不删元数据,
   /// 不假装媒体已清。
@@ -81,9 +90,11 @@ class AccountDeletionService {
 
   Future<AccountDeletionReceipt> _delete(AccountRecord input, String token) async {
     _activeToken = token;
+    AccountStore.beginDeletion(input.id);
     try {
       return await _deleteInner(input, token);
     } finally {
+      AccountStore.endDeletion(input.id);
       _cancelledTokens.remove(token);
       if (_activeToken == token) _activeToken = null;
     }
@@ -107,7 +118,7 @@ class AccountDeletionService {
     final account = stored;
     // 1) 先停用并落盘,防删除途中被派活;失败即中止。
     try {
-      await _store.upsert(account.copyWith(enabled: false, busyUntilMs: 0, proxyUrl: null));
+      await _store.disableForDeletion(account);
       disabled = true;
     } catch (e) {
       errors.add('disable:$e');
@@ -138,10 +149,14 @@ class AccountDeletionService {
     // 核实不看 deleter 自报:删后 exists 复读为准。
     try {
       if (_cancelRequested) throw StateError('cancelled');
-      if (await _profileExists(account)) {
+      final before = await _profileExists(account);
+      if (before == ProfileExistence.unboundOrMismatch) {
+        throw StateError('profile_unbound_or_mismatch');
+      }
+      if (before == ProfileExistence.bound) {
         await _profileDeleter(account.profileId, account.id);
       }
-      profileDeleted = !await _profileExists(account);
+      profileDeleted = await _profileExists(account) == ProfileExistence.absent;
       if (!profileDeleted) errors.add('profile:verify_residual');
     } catch (e) {
       errors.add('profile:$e');
@@ -157,7 +172,10 @@ class AccountDeletionService {
       errors.add('media:cleaner_not_configured');
     } else {
       try {
-        mediaStatus = await _mediaDeleter(account.id) ? MediaCleanupStatus.deleted : MediaCleanupStatus.failed;
+        final ok = await _mediaDeleter(account.id);
+        // 媒体复核:deleter 自报不算,exists 复读仍在即失败。
+        final residual = _mediaExists == null ? !ok : await _mediaExists(account.id);
+        mediaStatus = ok && !residual ? MediaCleanupStatus.deleted : MediaCleanupStatus.failed;
         if (mediaStatus == MediaCleanupStatus.failed) errors.add('media:delete_returned_false');
       } catch (e) {
         mediaStatus = MediaCleanupStatus.failed;

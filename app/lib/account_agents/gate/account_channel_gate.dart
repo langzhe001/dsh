@@ -20,24 +20,43 @@ class AccountGateClosedException implements Exception {
 }
 
 class AccountChannelSwitches {
-  const AccountChannelSwitches({this.master = false, this.channels = const {}, this.loaded = false, this.epoch = 0});
+  const AccountChannelSwitches({
+    this.master = false,
+    this.channels = const {},
+    this.customOrigins = const {},
+    this.loaded = false,
+    this.epoch = 0,
+  });
   final bool master;
   final Set<AccountChannel> channels;
+
+  /// custom 逐 origin opt-in:渠道开不等于任意站点开。
+  final Set<String> customOrigins;
   final bool loaded;
   final int epoch;
 
   bool allows(AccountChannel channel) => loaded && master && channels.contains(channel);
 
-  AccountChannelSwitches copyWith({bool? master, Set<AccountChannel>? channels, bool? loaded, int? epoch}) {
+  AccountChannelSwitches copyWith({
+    bool? master,
+    Set<AccountChannel>? channels,
+    Set<String>? customOrigins,
+    bool? loaded,
+    int? epoch,
+  }) {
     final nextMaster = master ?? this.master;
     final nextChannels = channels ?? this.channels;
+    final nextOrigins = customOrigins ?? this.customOrigins;
     final flipped =
         nextMaster != this.master ||
         nextChannels.length != this.channels.length ||
-        !nextChannels.containsAll(this.channels);
+        !nextChannels.containsAll(this.channels) ||
+        nextOrigins.length != this.customOrigins.length ||
+        !nextOrigins.containsAll(this.customOrigins);
     return AccountChannelSwitches(
       master: nextMaster,
       channels: nextChannels,
+      customOrigins: nextOrigins,
       loaded: loaded ?? this.loaded,
       // 代际单调:显式传小 epoch 也不得回退,防旧缓存复活。
       epoch: flipped
@@ -74,6 +93,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   static String _encode(AccountChannelSwitches s) => jsonEncode({
     'master': s.master,
     'channels': [for (final c in s.channels) c.name],
+    'customOrigins': s.customOrigins.toList()..sort(),
     'epoch': s.epoch,
   });
 
@@ -84,12 +104,17 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       throw const FormatException('GATE_STATE_CORRUPT');
     }
     final names = j['channels'] as List;
+    final origins = j['customOrigins'] ?? const [];
+    if (origins is! List || origins.any((o) => o is! String || !o.startsWith('https://'))) {
+      throw const FormatException('GATE_STATE_CORRUPT');
+    }
     if (names.any((n) => n is! String || !AccountChannel.values.any((c) => c.name == n))) {
       throw const FormatException('GATE_STATE_CORRUPT');
     }
     return AccountChannelSwitches(
       master: j['master'] as bool,
       channels: {for (final n in names) AccountChannel.values.byName(n as String)},
+      customOrigins: {for (final o in origins) o as String},
       loaded: true,
       epoch: j['epoch'] as int,
     );
@@ -147,11 +172,19 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     } catch (e) {
       // 回滚态=旧∩新(偏关)+目标代际,并尝试把回滚态落盘,
       // 使磁盘与内存一致;落盘再失败内存仍偏关且代际不回退。
+      // 磁盘态也并入交集:写可能已落盘只是核实失败,三方交集偏关。
+      AccountChannelSwitches? disk;
+      try {
+        disk = _decode((await SharedPreferences.getInstance()).getString(_stateKey));
+      } catch (_) {}
       final rolledBack = AccountChannelSwitches(
-        master: prev.master && target.master,
-        channels: prev.channels.intersection(target.channels),
+        master: prev.master && target.master && (disk?.master ?? false),
+        channels: prev.channels.intersection(target.channels).intersection(disk?.channels ?? const {}),
+        customOrigins: prev.customOrigins
+            .intersection(target.customOrigins)
+            .intersection(disk?.customOrigins ?? const {}),
         loaded: true,
-        epoch: target.epoch < prev.epoch ? prev.epoch : target.epoch,
+        epoch: [prev.epoch, target.epoch, disk?.epoch ?? 0].reduce((a, b) => a > b ? a : b),
       );
       var rollbackPersisted = false;
       try {
@@ -172,6 +205,9 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   Future<void> setMaster(bool v) => _save((s) => s.copyWith(master: v));
   Future<void> setChannel(AccountChannel c, bool v) =>
       _save((s) => s.copyWith(channels: v ? {...s.channels, c} : ({...s.channels}..remove(c))));
+  Future<void> setCustomOrigin(String origin, bool v) => _save(
+    (s) => s.copyWith(customOrigins: v ? {...s.customOrigins, origin} : ({...s.customOrigins}..remove(origin))),
+  );
 }
 
 final accountChannelGateProvider = NotifierProvider<AccountChannelGateController, AccountChannelSwitches>(
@@ -185,10 +221,12 @@ abstract final class AccountChannelGate {
   /// 仅控制器可写内存态;代际单调合并,旧态不得覆盖新代际。
   static void _remember(AccountChannelSwitches s) {
     final cur = _memory;
-    _memory = (cur != null && s.epoch < cur.epoch)
+    // 等代际也交集:同 epoch 两份不同开态不得后写覆盖先写。
+    _memory = (cur != null && s.epoch <= cur.epoch)
         ? AccountChannelSwitches(
             master: cur.master && s.master,
             channels: cur.channels.intersection(s.channels),
+            customOrigins: cur.customOrigins.intersection(s.customOrigins),
             loaded: cur.loaded && s.loaded,
             epoch: cur.epoch,
           )
@@ -203,6 +241,11 @@ abstract final class AccountChannelGate {
 
   static int get epoch => _memory?.epoch ?? 0;
   static bool allows(AccountChannel channel) => _memory?.allows(channel) ?? false;
+  static bool allowsCustomOrigin(String? origin) =>
+      origin != null && allows(AccountChannel.custom) && (_memory?.customOrigins.contains(origin) ?? false);
+  static void requireCustomOrigin(String? origin) {
+    if (!allowsCustomOrigin(origin)) throw const AccountGateClosedException(AccountChannel.custom);
+  }
 
   /// 发起任何账号通道请求/读缓存前调用;关时抛类型化异常(不靠文案判门)。
   static void require(AccountChannel channel) {

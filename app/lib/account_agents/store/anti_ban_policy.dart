@@ -113,7 +113,10 @@ abstract final class AntiBanPolicy {
     final pool = <AccountRecord>[];
     for (final group in byId.values) {
       final first = group.first;
-      if (group.every((a) => a.profileId == first.profileId && a.customSiteOrigin == first.customSiteOrigin)) {
+      // 重复全字段冲突:任一字段不同整组排除,不只看 profile/origin。
+      if (group.every(
+        (a) => a.toJson().toString() == first.toJson().toString() && a.proxyConfigured == first.proxyConfigured,
+      )) {
         pool.add(first);
       }
     }
@@ -129,7 +132,11 @@ abstract final class AntiBanPolicy {
         if (a.id != stickyId) continue;
         // 粘性耗尽/警告(>=85 含 100)落入排序另选;冷却/忙/未认证/
         // NeedsAuth/禁用停选不静默换号。
-        if (usable(a, nowMs) && eligible(a) && stickyOk(a)) return a;
+        if (usable(a, nowMs) &&
+            eligible(a) &&
+            stickyOk(a) &&
+            (a.lastUsedMs == 0 || nowMs >= a.lastUsedMs + minRequestIntervalMs))
+          return a;
         if (health(a, nowMs) == AccountHealth.exhausted) break;
         if (excludedIds.contains(a.id) || _reservations.containsKey(a.id)) break;
         if (!usable(a, nowMs) || !eligible(a)) return null;
@@ -138,7 +145,7 @@ abstract final class AntiBanPolicy {
     }
     final candidates = [
       for (final a in pool)
-        if (usable(a, nowMs) && eligible(a)) a,
+        if (usable(a, nowMs) && eligible(a) && (a.lastUsedMs == 0 || nowMs >= a.lastUsedMs + minRequestIntervalMs)) a,
     ];
     if (candidates.isEmpty) return null;
     int cmp(AccountRecord x, AccountRecord y) {

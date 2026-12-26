@@ -114,7 +114,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val channels = setOf("muse", "hark", "cue", "xiaodou", "dot", "custom", "instinct", "grok")
                             if (channel !in channels || !idPattern.matches(name) || !idPattern.matches(accountId) ||
                                 domains.isEmpty() || domains.size > 8 ||
-                                domains.any { !domainPattern.matches(it) }
+                                domains.any { !domainPattern.matches(it) || it.split(".").all { p -> p.toIntOrNull() != null } || it == "localhost" || it.endsWith(".local") || it.endsWith(".internal") }
                             ) {
                                 return result.error("CHANNEL_BLOCKED", channel, null)
                             }
@@ -170,12 +170,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
                             val bound = decodeBinding(bindings().getString(name, null))
+                            val profile = store.getProfile(name)
                             val ok = bound != null && bound.accountId == accountId && bound.channel == channel &&
-                                store.getProfile(name) != null
+                                profile != null
                             if (call.method == "listProfiles") {
                                 result.success(if (ok) listOf(name) else emptyList<String>())
                             } else {
-                                result.success(ok)
+                                // 三态:bound/absent/unboundOrMismatch,后者不得当已清。
+                                result.success(
+                                    when {
+                                        ok -> "bound"
+                                        profile == null && bound == null -> "absent"
+                                        else -> "unboundOrMismatch"
+                                    },
+                                )
                             }
                         }
                         "captureCookies" -> {

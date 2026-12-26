@@ -5,6 +5,7 @@ import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/registry/account_registry.dart';
 import 'package:dsh_app/account_agents/store/account_deletion.dart';
+import 'package:dsh_app/account_agents/webview/account_profiles.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/anti_ban_policy.dart';
 import 'package:dsh_app/account_agents/vault/account_vault.dart';
@@ -184,7 +185,7 @@ void main() {
     AccountChannelGate.rememberForTest(const AccountChannelSwitches(loaded: true));
     expect(() => store.resolveProxyUrl(listed.single), throwsA(isA<AccountGateClosedException>()));
     // upsert 带代理:落盘形态无明文
-    await store.upsert(rec('n', proxy: 'http://u:p2@127.0.0.1:2'));
+    await store.seedForTest(rec('n', proxy: 'http://u:p2@127.0.0.1:2'));
     expect(prefs.getString('account_agents.accounts.v1'), isNot(contains('p2')));
     expect(await vault.get('n', AccountStore.proxyKind), 'http://u:p2@127.0.0.1:2');
   });
@@ -204,13 +205,13 @@ void main() {
     final vault = AccountVault(storage: _FakeSecureStorage(), prefs: prefs);
     final store = AccountStore(prefs: prefs, vault: vault);
     final account = rec('a', proxy: 'http://u:p@127.0.0.1:1');
-    await store.upsert(account);
+    await store.seedForTest(account);
     await vault.put('a', 'cookie:meta.ai', 'cookie-value');
 
     final blocked = AccountDeletionService(
       store: store,
       vault: vault,
-      profileExists: (_) async => true,
+      profileExists: (_) async => ProfileExistence.bound,
       profileDeleter: (_, _) async => true,
     );
     final r1 = await blocked.delete(account);
@@ -224,7 +225,7 @@ void main() {
     final full = AccountDeletionService(
       store: store,
       vault: vault,
-      profileExists: (_) async => false,
+      profileExists: (_) async => ProfileExistence.absent,
       profileDeleter: (_, _) async => true,
       mediaDeleter: (_) async => true,
     );

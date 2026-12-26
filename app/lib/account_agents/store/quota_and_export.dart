@@ -20,7 +20,7 @@ import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
 
 class QuotaWindow {
-  const QuotaWindow({required this.usedPercent, this.resetAtMs, this.windowSeconds});
+  QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds}) : usedPercent = usedPercent.clamp(0, 100);
   final int usedPercent;
   final int? resetAtMs;
   final int? windowSeconds;

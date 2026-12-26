@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../gate/account_channel_gate.dart';
@@ -15,7 +16,7 @@ import '../vault/account_vault.dart';
 const _unset = Object();
 
 class AccountRecord {
-  const AccountRecord({
+  AccountRecord({
     required this.id,
     required this.channel,
     required this.label,
@@ -29,12 +30,12 @@ class AccountRecord {
     this.authenticated = false,
     this.needsAuth = false,
     this.busyUntilMs = 0,
-    this.quotaUsedPercent,
+    int? quotaUsedPercent,
     this.cooldownUntilMs = 0,
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
     required this.createdMs,
-  });
+  }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100);
 
   final String id;
   final AccountChannel channel;
@@ -159,7 +160,9 @@ int? _clampQuota(int? q) => q?.clamp(0, 100);
 class AccountStore {
   AccountStore({SharedPreferences? prefs, AccountVault? vault})
     : _prefsOverride = prefs,
-      _vault = vault ?? AccountVault(prefs: prefs);
+      _vault = vault ?? AccountVault(prefs: prefs) {
+    if (!kDebugMode && (prefs != null || vault != null)) throw StateError('DI_SEALED');
+  }
   final SharedPreferences? _prefsOverride;
   final AccountVault _vault;
   static const _key = 'account_agents.accounts.v1';
@@ -180,6 +183,15 @@ class AccountStore {
     final raw = prefs.getString(_key);
     if (raw == null || raw.isEmpty) return [];
     final entries = [for (final e in jsonDecode(raw) as List) (e as Map).cast<String, dynamic>()];
+    // 碰撞先于迁移:重复 id/profile 时绝不先迁代理覆盖他人凭据。
+    final known = [
+      for (final e in entries)
+        if (AccountChannel.values.any((c) => c.name == e['channel'])) e,
+    ];
+    if (known.map((e) => e['id']).toSet().length != known.length ||
+        known.map((e) => e['profileId']).toSet().length != known.length) {
+      throw StateError('ACCOUNT_STORE_DUPLICATE_ID_OR_PROFILE');
+    }
     // 旧版明文 proxyUrl 迁移:vault 落盘成功后才抹除明文并回写;
     // 任一步失败抛错,绝不把带明文代理的记录供出去。
     var migrated = false;
@@ -234,8 +246,8 @@ class AccountStore {
   static bool validCustomOrigin(String? origin) {
     if (origin == null) return false;
     final uri = Uri.tryParse(origin);
-    return uri != null &&
-        uri.scheme == 'https' &&
+    if (uri == null || _isPrivateHost(uri.host.toLowerCase())) return false;
+    return uri.scheme == 'https' &&
         uri.host.contains('.') &&
         uri.userInfo.isEmpty &&
         (uri.path.isEmpty || uri.path == '/') &&
@@ -244,13 +256,56 @@ class AccountStore {
         origin == 'https://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
   }
 
+  /// 私网/回环/链路本地/保留地址与本地名一律拒绝(SSRF 面)。
+  static bool _isPrivateHost(String host) {
+    if (host == 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan'))
+      return true;
+    if (host.contains(':')) {
+      final h = host.replaceAll('[', '').replaceAll(']', '');
+      return h == '::1' ||
+          h.startsWith('fe8') ||
+          h.startsWith('fe9') ||
+          h.startsWith('fea') ||
+          h.startsWith('feb') ||
+          h.startsWith('fc') ||
+          h.startsWith('fd') ||
+          h.startsWith('::ffff:');
+    }
+    final parts = host.split('.');
+    if (parts.length == 4 && parts.every((x) => int.tryParse(x) != null)) {
+      final a = int.parse(parts[0]), b = int.parse(parts[1]);
+      return a == 0 ||
+          a == 10 ||
+          a == 127 ||
+          (a == 169 && b == 254) ||
+          (a == 172 && b >= 16 && b <= 31) ||
+          (a == 192 && b == 168) ||
+          (a == 100 && b >= 64 && b <= 127) ||
+          a >= 224;
+    }
+    // 纯数字/十六进制 IP 伪装形态拒绝。
+    if (RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(host)) return true;
+    return false;
+  }
+
+  /// 删除互斥:删除进行中 upsert 一律拒绝,防复活/重新启用。
+  static final _deleting = <String>{};
+  static void beginDeletion(String id) => _deleting.add(id);
+  static void endDeletion(String id) => _deleting.remove(id);
+
   /// 写入记录;proxyUrl 语义绑定:非空=写入 vault,显式 null 且
   /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
   /// 保留已有代理。元数据落盘失败时 vault 回滚到写前真值
   /// (旧值恢复/新写删除/已清恢复),不留元数据与 vault 不一致。
   Future<AccountRecord> upsert(AccountRecord record) => _serialized(() => _upsert(record));
 
-  Future<AccountRecord> _upsert(AccountRecord record) async {
+  /// 测试种子(debug 封死):绕转移守卫仅限测试构造既有状态。
+  Future<AccountRecord> seedForTest(AccountRecord record) {
+    if (!kDebugMode) throw StateError('DI_SEALED');
+    return _serialized(() => _upsert(record, trustedTransition: true));
+  }
+
+  Future<AccountRecord> _upsert(AccountRecord record, {bool trustedTransition = false}) async {
     if (record.id.isEmpty ||
         record.profileId.isEmpty ||
         record.id.length > 128 ||
@@ -273,6 +328,24 @@ class AccountStore {
             all[i].profileId != record.profileId ||
             all[i].customSiteOrigin != record.customSiteOrigin)) {
       throw StateError('ACCOUNT_REBIND_REJECTED');
+    }
+    if (_deleting.contains(record.id) && !trustedTransition) throw StateError('ACCOUNT_DELETION_IN_PROGRESS');
+    // 转移守卫:启用/认证/风险确认/needsAuth 恢复只能由生产者方法,
+    // 通用 upsert 不得伪造。新建记录不得直接启用/已认证。
+    if (!trustedTransition) {
+      final old = i >= 0 ? all[i] : null;
+      if (record.enabled && !(record.authenticated && !record.needsAuth && record.riskAcknowledgedMs > 0)) {
+        throw StateError('ACCOUNT_ENABLE_GUARD');
+      }
+      if (old == null && (record.enabled || record.authenticated || record.riskAcknowledgedMs > 0)) {
+        throw StateError('ACCOUNT_TRANSITION_GUARD');
+      }
+      if (old != null &&
+          ((old.needsAuth && !record.needsAuth) ||
+              (!old.authenticated && record.authenticated) ||
+              (record.riskAcknowledgedMs != old.riskAcknowledgedMs))) {
+        throw StateError('ACCOUNT_TRANSITION_GUARD');
+      }
     }
     if (all.any((a) => a.id != record.id && a.profileId == record.profileId)) {
       throw StateError('PROFILE_ALREADY_OWNED');
@@ -365,6 +438,7 @@ class AccountStore {
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
+      trustedTransition: true,
     );
   });
 
@@ -382,6 +456,26 @@ class AccountStore {
         proxyUrl: null,
         hasProxy: stored.hasProxy,
       ),
+      trustedTransition: true,
+    );
+  });
+
+  /// 风险确认生产者:人工确认后才写 riskAcknowledgedMs。
+  Future<AccountRecord> acknowledgeRisk(AccountRecord record, int nowMs) => _serialized(() async {
+    if (nowMs <= 0) throw StateError('RISK_ACK_INVALID');
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(riskAcknowledgedMs: nowMs, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
+
+  /// 删除停用生产者(删除互斥内唯一允许的写)。
+  Future<AccountRecord> disableForDeletion(AccountRecord record) => _serialized(() async {
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(enabled: false, busyUntilMs: 0, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
     );
   });
 

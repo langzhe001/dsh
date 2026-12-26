@@ -51,7 +51,12 @@ void main() {
     const s = AccountChannelSwitches(master: true, loaded: true, epoch: 5);
     expect(s.copyWith(master: false, epoch: 5).epoch, 6);
     AccountChannelGate.rememberForTest(
-      const AccountChannelSwitches(master: true, channels: {AccountChannel.custom}, loaded: true),
+      const AccountChannelSwitches(
+        master: true,
+        channels: {AccountChannel.custom},
+        customOrigins: {'https://example.com'},
+        loaded: true,
+      ),
     );
     expect(ChannelFlow.startBlock(rec('c', channel: AccountChannel.custom), now), ChannelStartBlock.customSiteMissing);
     expect(
@@ -73,7 +78,7 @@ void main() {
       prefs: prefs,
       vault: AccountVault(storage: _FakeSecureStorage(), prefs: prefs),
     );
-    await store.upsert(rec('a'));
+    await store.seedForTest(rec('a'));
     expect((await store.list()).map((a) => a.id), ['a']);
     expect(prefs.getString('account_agents.accounts.v1'), contains('futureChannel'));
     expect(() => store.upsert(rec('a', channel: AccountChannel.hark)), throwsStateError);
@@ -96,7 +101,7 @@ void main() {
       prefs: prefs,
       vault: AccountVault(storage: _FakeSecureStorage(), prefs: prefs),
     );
-    await store.upsert(rec('x'));
+    await store.seedForTest(rec('x'));
     final marked = await store.markNeedsAuth(rec('x'), now);
     expect(marked.needsAuth && !marked.enabled && !marked.authenticated, isTrue);
     expect(() => store.recoverAuth(marked, loginConfirmed: false), throwsStateError);

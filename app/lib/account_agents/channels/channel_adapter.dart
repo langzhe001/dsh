@@ -137,7 +137,8 @@ abstract final class ChannelFlow {
   static ChannelStartBlock? startBlock(AccountRecord account, int nowMs) {
     if (!AccountChannelGate.allows(account.channel)) return ChannelStartBlock.gateClosed;
     if (account.channel == AccountChannel.gemini) return ChannelStartBlock.manualOnly;
-    if (account.channel == AccountChannel.custom && descriptorForAccount(account) == null) {
+    if (account.channel == AccountChannel.custom &&
+        (descriptorForAccount(account) == null || !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
       return ChannelStartBlock.customSiteMissing;
     }
     return switch (AntiBanPolicy.health(account, nowMs)) {

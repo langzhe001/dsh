@@ -14,6 +14,8 @@ import '../gate/account_channel_gate.dart';
 import '../store/account_store.dart';
 import '../vault/account_vault.dart';
 
+enum ProfileExistence { bound, absent, unboundOrMismatch }
+
 abstract final class AccountProfileStoreBridge {
   static const _channel = MethodChannel('dsh/account_profiles');
 
@@ -26,6 +28,7 @@ abstract final class AccountProfileStoreBridge {
   /// 建 profile 并绑定账号:门开+非 gemini+描述符域下发原生。
   static Future<void> create(AccountRecord account) async {
     AccountChannelGate.require(account.channel);
+    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
     final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.cookieDomains.isEmpty) {
@@ -55,14 +58,20 @@ abstract final class AccountProfileStoreBridge {
         const [];
   }
 
-  /// 删除核实专用:原生绑定校验,不查门(关门也要能清理),不列全表。
-  static Future<bool> exists(AccountRecord account) async =>
-      await _channel.invokeMethod<bool>('existsProfile', {
-        'profileId': account.profileId,
-        'accountId': account.id,
-        'channel': account.channel.name,
-      }) ??
-      false;
+  /// 删除核实三态:bound=绑定存在,absent=确不存在,
+  /// unboundOrMismatch=存在但绑定不符/无绑定(不得当已清)。
+  static Future<ProfileExistence> exists(AccountRecord account) async {
+    final v = await _channel.invokeMethod<String>('existsProfile', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': account.channel.name,
+    });
+    return switch (v) {
+      'bound' => ProfileExistence.bound,
+      'absent' => ProfileExistence.absent,
+      _ => ProfileExistence.unboundOrMismatch,
+    };
+  }
 
   /// 门开+账号渠道匹配+URL 域在描述符白名单内时,原生捕获 cookie
   /// 加密落盘,只回掩码;vault 存标记不存原始 cookie。
@@ -73,6 +82,13 @@ abstract final class AccountProfileStoreBridge {
   }) async {
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
     AccountChannelGate.require(account.channel);
+    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+    // 捕获白名单:仅未认证(登录中)/正常/额度警告可捕获;
+    // 禁用/未确认/needsAuth/冷却/忙/耗尽一律拒绝。
+    final block = ChannelFlow.startBlock(account, DateTime.now().millisecondsSinceEpoch);
+    if (block != null && block != ChannelStartBlock.unauthenticated) {
+      throw StateError('COOKIE_CAPTURE_BLOCKED:${block.name}');
+    }
     final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.cookieDomains.isEmpty) {
       throw StateError('CHANNEL_NO_COOKIE_DESCRIPTOR');
