@@ -106,6 +106,9 @@ class MarketFetchException implements Exception {
   const MarketFetchException(this.message, {this.statusCode});
   final String message;
 
+  /// 社区开关门控拒绝:缓存回退不得吞掉它冒充目录。
+  bool get isGate => message == communityGateMessage;
+
   /// The HTTP status when the server answered with something other than 200.
   final int? statusCode;
 
@@ -359,6 +362,9 @@ Future<MarketCatalog> fetchCommunityMarket(
       }
       await cache?.write(source.id, (text: text, etag: file.etag, mirrorUrl: url.toString(), at: clock()));
       return catalog;
+    } on MarketFetchException catch (error) {
+      if (error.isGate) rethrow; // 门控拒绝不回退任意年龄缓存
+      failure = error;
     } on Object catch (error) {
       failure = error;
     }
@@ -572,9 +578,13 @@ class MarketCatalog {
 }
 
 /// Fetched once per app session (backed by disk cache); `ref.invalidate` reloads.
-final marketCatalogProvider = FutureProvider<MarketCatalog>((ref) {
+final marketCatalogProvider = FutureProvider<MarketCatalog>((ref) async {
   final source = ref.watch(communityMarketSourceProvider);
-  return ref.watch(communityMarketFetcherProvider)(source);
+  final fetcher = ref.watch(communityMarketFetcherProvider);
+  if (!await communityServiceAllowed(ref, CommunityService.market)) {
+    throw const MarketFetchException(communityGateMessage);
+  }
+  return fetcher(source);
 }, retry: (_, _) => null);
 
 // ── Official index ───────────────────────────────────────────────────────────
@@ -689,6 +699,9 @@ Future<MarketCatalog> fetchOfficialMarket({MarketFileFetcher get = fetchMarketFi
   for (final base in officialMarketBases) {
     try {
       return await _readOfficial(base, get, copy);
+    } on MarketFetchException catch (error) {
+      if (error.isGate) rethrow; // 门控拒绝不回退任意年龄缓存
+      failure = error;
     } on Object catch (error) {
       failure = error;
     }
@@ -714,10 +727,13 @@ final marketFileFetcherProvider = Provider<MarketFileFetcher>((ref) => fetchMark
 /// Read once per app session (the copy on the phone may answer:
 /// [fetchOfficialMarket]); the chat's 生成 entry reads it too (the media
 /// plugin it offers).
-final officialMarketProvider = FutureProvider<MarketCatalog>(
-  (ref) => ref.watch(officialMarketFetcherProvider)(),
-  retry: (_, _) => null,
-);
+final officialMarketProvider = FutureProvider<MarketCatalog>((ref) async {
+  final fetcher = ref.watch(officialMarketFetcherProvider);
+  if (!await communityServiceAllowed(ref, CommunityService.market)) {
+    throw const MarketFetchException(communityGateMessage);
+  }
+  return fetcher();
+}, retry: (_, _) => null);
 
 /// Community directory with the official entries merged in (so pinned versions
 /// and risk flags win for packages listed in both); community alone while the

@@ -47,7 +47,13 @@ Future<MarketEntry?> findMarketEntry(ProviderContainer container, String name) a
   } on MarketIndexException {
     // Same.
   }
-  return (await container.read(marketCatalogProvider.future)).byName[name];
+  try {
+    return (await container.read(marketCatalogProvider.future)).byName[name];
+  } on MarketFetchException {
+    return null; // 门控/不可达:深链弹未找到,不抛错
+  } on MarketIndexException {
+    return null;
+  }
 }
 
 /// Opens [uri]'s plugin in its detail sheet over the home route; a plugin

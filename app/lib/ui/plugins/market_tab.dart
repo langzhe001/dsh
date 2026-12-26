@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/community_services_state.dart';
 import '../../state/market_stats.dart';
 import '../../state/plugins_state.dart';
 import '../common/capsule_chip.dart';
@@ -78,7 +79,22 @@ class _MarketSliverState extends ConsumerState<MarketSliver> {
       ),
     );
 
-    final body = browse.view == MarketView.official
+    // 开关驱动提示(不按错误渲染):关时不显旧目录,开后关也不闪缓存。
+    final services = ref.watch(communityServicesProvider);
+    final body = !services.loaded
+        ? [SliverToBoxAdapter(child: PluginsLoading(l10n.pluginsMarketLoading))]
+        : !services.allows(CommunityService.market)
+        ? [
+            const SliverToBoxAdapter(
+              child: EmptyView(
+                icon: AppIcons.plugin,
+                title: '插件市场未开启',
+                message: communityGateMessage,
+                padding: EdgeInsets.fromLTRB(32, 32, 32, 8),
+              ),
+            ),
+          ]
+        : browse.view == MarketView.official
         ? _officialSlivers(context, browse.filterFor(MarketView.official))
         : _communitySlivers(context, browse.filterFor(MarketView.community));
 

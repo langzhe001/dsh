@@ -541,6 +541,9 @@ Future<MarketStatsSnapshot> fetchMarketStats({
       }
       await _writeStatsCopy(_StatsCopy(text: text, etag: file.etag, url: url.toString(), at: clock()));
       return snapshot;
+    } on HttpException catch (error) {
+      // 门控拒绝:不回退缓存冒充计数,直接返空(市场关连带工坊计数,大王已接受)。
+      if (error.message == communityGateMessage) return MarketStatsSnapshot.empty;
     } on Object {
       // Try next mirror; degrade silently if all fail.
     }
@@ -567,10 +570,13 @@ final marketStatsFetcherProvider = Provider<MarketStatsFetcher>((ref) {
 
 /// Public engagement stats snapshot. Never throws: degrades silently to
 /// [MarketStatsSnapshot.empty] when offline or unpublished.
-final marketStatsProvider = FutureProvider<MarketStatsSnapshot>(
-  (ref) => ref.watch(marketStatsFetcherProvider)(),
-  retry: (_, _) => null,
-);
+final marketStatsProvider = FutureProvider<MarketStatsSnapshot>((ref) async {
+  final fetcher = ref.watch(marketStatsFetcherProvider);
+  if (!await communityServiceAllowed(ref, CommunityService.market)) {
+    return MarketStatsSnapshot.empty;
+  }
+  return fetcher();
+}, retry: (_, _) => null);
 
 // ── Signed write API client (`/api/market/v1/*`) ─────────────────────────────
 

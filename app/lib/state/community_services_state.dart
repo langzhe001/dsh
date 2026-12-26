@@ -96,7 +96,10 @@ class CommunityServices {
 }
 
 class CommunityServicesController extends Notifier<CommunityServices> {
-  late Future<void> _loaded;
+  Future<void>? _loaded;
+
+  /// 存储值读入完成(开关判定前等待,免得开着的用户闪门控错误)。
+  Future<void> get ready => _loaded ?? Future<void>.value();
 
   @override
   CommunityServices build() {
@@ -127,7 +130,7 @@ class CommunityServicesController extends Notifier<CommunityServices> {
   /// 等存储值读入后再改再存,免得刚启动的拨动被迟到的加载覆盖,
   /// 也免得用默认值覆盖已存的其它开关。
   Future<void> _save(String key, bool value, CommunityServices Function() next) async {
-    await _loaded;
+    await ready;
     if (!ref.mounted) return;
     state = next();
     CommunityServicesGate.remember(state);
@@ -147,6 +150,22 @@ class CommunityServicesController extends Notifier<CommunityServices> {
 final communityServicesProvider = NotifierProvider<CommunityServicesController, CommunityServices>(
   CommunityServicesController.new,
 );
+
+/// [service] 是否允许运行:watch 开关(中途关闭即失效重判定),未加载先等待。
+/// 须在 provider 体内同步调用以登记 watch;判定在调用 fetcher 闭包之前做,
+/// 免得被门控的打开耗掉「首读可用缓存」额度。缓存也是数据源:关时不读缓存。
+Future<bool> communityServiceAllowed(Ref ref, CommunityService service) async {
+  // listen 而非 watch+等待:watch 重建会弃掉首个 Future,.future 读者会挂死;
+  // listen 在开关翻转时失效重判定,效果同 watch,首读等 loaded 后正常完成。
+  ref.listen(communityServicesProvider, (previous, next) {
+    if ((previous?.loaded ?? false) && previous?.allows(service) != next.allows(service)) {
+      ref.invalidateSelf();
+    }
+  });
+  await ref.read(communityServicesProvider.notifier).ready;
+  if (!ref.mounted) return false;
+  return ref.read(communityServicesProvider).allows(service);
+}
 
 /// 无 Riverpod 上下文处的门控:直接读存储的总开关与分开关,缺省全关。
 /// 关时给用户的统一提示。

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dsh_app/state/community_services_state.dart';
 import 'package:dsh_app/state/workshop_dependencies.dart';
 import 'package:dsh_app/update/update_http.dart';
 import 'package:dsh_app/workshop/workshop_client.dart';
@@ -156,12 +157,19 @@ class StateSourceIndex extends Notifier<int> {
   void select(int value) => state = value;
 }
 
+class _EnabledCommunity extends CommunityServicesController {
+  @override
+  CommunityServices build() =>
+      const CommunityServices(master: true, workshop: true, market: true, loaded: true);
+}
+
 ProviderContainer stateContainer({required StatePackages packages, required List<StateSource> sources,
   bool configured = true, WorkshopPackageChanged? changed,
   Future<StateClient> Function(StateSource)? loadClient,
   Future<WorkshopPackages> Function()? loadPackages,
   Future<WorkshopRepository> Function(StateSource)? loadRepository,
   List<Override> extraOverrides = const []}) => ProviderContainer(overrides: [
+    communityServicesProvider.overrideWith(_EnabledCommunity.new),
     _sourcesProvider.overrideWithValue(sources),
     workshopClientProvider.overrideWith((ref) async {
       final source = ref.watch(_sourcesProvider)[ref.watch(stateSourceIndexProvider)];

@@ -6,6 +6,7 @@ import '../l10n/l10n.dart';
 import '../workshop/workshop_client.dart';
 import '../workshop/workshop_models.dart';
 import '../workshop/workshop_repository.dart';
+import 'community_services_state.dart';
 import 'market_stats.dart';
 import 'workshop_dependencies.dart';
 
@@ -233,6 +234,16 @@ class WorkshopCatalogController extends Notifier<WorkshopCatalogState> {
 
   @override
   WorkshopCatalogState build() {
+    // 工坊开关关时缓存也是数据源:不读缓存目录,只显空态(同插件市场门控)。
+    final services = ref.watch(communityServicesProvider);
+    if (!services.loaded || !services.allows(CommunityService.workshop)) {
+      _generation++;
+      ref.onDispose(() => _generation++);
+      _localRefresh = null;
+      _ready = Future<void>.value();
+      _refreshing = null;
+      return WorkshopCatalogState(loading: !services.loaded, refreshing: !services.loaded);
+    }
     _client = ref.watch(workshopClientProvider.future);
     _repository = ref.watch(workshopRepositoryProvider.future);
     _appVersion = ref.watch(workshopAppVersionProvider);
@@ -316,6 +327,9 @@ class WorkshopCatalogController extends Notifier<WorkshopCatalogState> {
   Future<void> refresh() {
     if (!ref.mounted) return Future.value();
     final _ = state;
+    if (!ref.read(communityServicesProvider).allows(CommunityService.workshop)) {
+      return Future.value();
+    }
     if (_refreshing case final running?) return running;
     retryWorkshopDependencies(ref, includeLocal: true);
     final current = state;
@@ -336,6 +350,7 @@ class WorkshopCatalogController extends Notifier<WorkshopCatalogState> {
     // this notifier while an old request is still completing.
     final clientFuture = _client, repositoryFuture = _repository;
     final appVersion = _appVersion;
+    if (!ref.read(communityServicesProvider).allows(CommunityService.workshop)) return;
     try {
       final client = await clientFuture;
       if (!_current(generation)) return;

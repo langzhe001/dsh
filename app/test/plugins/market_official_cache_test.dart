@@ -143,6 +143,9 @@ void main() {
       final server = _Server();
       await fetchOfficialMarket(get: server.get);
       server.requests.clear();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('community_master', true);
+      await prefs.setBool('community_market', true);
       final container = ProviderContainer(overrides: [marketFileFetcherProvider.overrideWithValue(server.get)]);
       addTearDown(container.dispose);
       await container.read(officialMarketProvider.future);
