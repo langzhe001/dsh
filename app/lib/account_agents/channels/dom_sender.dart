@@ -83,20 +83,34 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
   // 已提交但仍须落盘冷却停号,不得映射 network 绕过持久停。
   // PlatformException 串形如 "PlatformException(POST_DOM_CAPTCHA, ...)":
   // 先提取阶段码再判定,不靠整串前缀。
-  final extracted = RegExp(r'(PRE|POST|DOM)_[A-Z0-9_]+').firstMatch(code)?.group(0) ?? code;
-  // 相序优先:POST_ 即已提交,含 NEEDS_AUTH 也不得判未提交回退重发;
-  // 无前缀 DOM_NEEDS_AUTH 为发送前登录失效才未提交。未知相一律 unknown。
-  final outcome = extracted.startsWith('POST_')
+  final tokens = RegExp(r'(PRE|POST|DOM)_[A-Z0-9_]+').allMatches(code).map((m) => m.group(0)!).toList();
+  final extracted = tokens.firstOrNull ?? code;
+  // 相序双向 fail-closed:任一 POST_ 证据即已提交(重复/冲突相位
+  // 不得被先到的 PRE_ 吞掉重发);PRE_ 仅在无部分文本且非超时
+  // 歧义时才确认未提交——点击后超时/已有回复文本的 PRE_ 按
+  // unknown/submitted 停,绝不回退重发。未知相一律 unknown。
+  final hasPost = tokens.any((t) => t.startsWith('POST_'));
+  final hasPre = tokens.any((t) => t.startsWith('PRE_'));
+  final ambiguousTimeout = tokens.any((t) => t.contains('TIMEOUT'));
+  final outcome = hasPost || partialText.trim().isNotEmpty
       ? TurnOutcome.submitted
-      : extracted.startsWith('PRE_') || extracted == 'DOM_NEEDS_AUTH'
+      : hasPre && !ambiguousTimeout
+      ? TurnOutcome.notSubmitted
+      : hasPre
+      ? TurnOutcome.unknown
+      : extracted == 'DOM_NEEDS_AUTH'
       ? TurnOutcome.notSubmitted
       : TurnOutcome.unknown;
   var kind = ChannelFlow.classifyNativeError('$code $message');
-  if (extracted.contains('CAPTCHA')) {
-    kind = ChannelErrorKind.captcha; // iframe 验证码墙停号冷却,不反复撞
-  } else if (extracted.contains('NO_COMPOSER') || extracted.contains('COMPOSER_TIMEOUT') || extracted.contains('PROFILE_BIND')) {
+  if (tokens.any((t) => t.contains('CAPTCHA'))) {
+    kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.captcha); // iframe/隐藏验证码墙停号冷却
+  } else if (tokens.any((t) => t.contains('NO_COMPOSER') || t.contains('COMPOSER_TIMEOUT') || t.contains('PROFILE_BIND'))) {
     // 站点改版/选择器失效:协议变更停号待人工,不反复撞。
-    kind = ChannelErrorKind.protocolChanged;
+    kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.protocolChanged);
+  }
+  if (tokens.any((t) => t.contains('LOGIN') || t.contains('NEEDS_AUTH'))) {
+    // 登录墙/登录模态截断:auth 停号,不落 network 反复撞墙。
+    kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.auth);
   }
   return DomSendException(message, outcome: outcome, kind: kind, partialText: partialText);
 }
@@ -133,11 +147,18 @@ abstract final class DomSender {
     // 的 JSON 对象才停号,正常 JSON 回复(code 0/200/无错误字段)放行。
     try {
       final v = jsonDecode(text.trim());
-      if (v is Map) {
-        final kind = ChannelFlow.structuredErrorKind(v.cast<String, dynamic>());
-        if (kind != null) {
-          throw DomSendException('DOM 结构化错误体', outcome: TurnOutcome.submitted, kind: kind);
+      ChannelErrorKind? kind;
+      if (v is Map) kind = ChannelFlow.structuredErrorKind(v.cast<String, dynamic>());
+      if (v is List) {
+        for (final e in v) {
+          if (e is Map) {
+            final k = ChannelFlow.structuredErrorKind(e.cast<String, dynamic>());
+            if (k != null) kind = kind == null ? k : ChannelFlow.mergeKind(kind, k);
+          }
         }
+      }
+      if (kind != null) {
+        throw DomSendException('DOM 结构化错误体', outcome: TurnOutcome.submitted, kind: kind);
       }
     } on DomSendException { rethrow; } catch (_) {}
     return text.trim();
@@ -177,6 +198,9 @@ abstract final class DomSender {
       throw DomSendException('账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
+    var gateEpoch = AccountChannelGate.epoch;
+    String? phaseToken;
+    var phaseSubmitting = false;
     try {
       if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw DomSendException('登录未经 cookie 核实(用户自证),拒绝 DOM 发送', outcome: TurnOutcome.notSubmitted);
@@ -188,17 +212,46 @@ abstract final class DomSender {
       if (block != null) {
         throw DomSendException('启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      try {
+        phaseToken = await AntiBanPolicy.beginSendPhase(account.channel, account.id);
+      } catch (_) {
+        throw DomSendException('发送相位占位/落盘失败,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      final gateEpoch = AccountChannelGate.epoch;
+      try {
+        await AntiBanPolicy.advanceSendPhase(phaseToken, 'submitting');
+        phaseSubmitting = true;
+      } catch (_) {
+        throw DomSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
+      }
+      gateEpoch = AccountChannelGate.epoch;
       final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw DomSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
       await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
+      try {
+        await AntiBanPolicy.endSendPhase(phaseToken, definite: true);
+      } catch (_) {
+        throw DomSendException('回复已得但相位清日志失败,按已提交停号不重发', outcome: TurnOutcome.submitted, partialText: result);
+      }
       return result;
     } on DomSendException catch (e) {
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
+      // 门在发送中翻转:未提交结论失效,按 unknown 持久停号不回退。
+      final flipped = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted;
+      final eff = flipped
+          ? DomSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
+          : e;
+      await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: eff.outcome != TurnOutcome.unknown); } catch (_) {}
+      }
+      throw eff;
+    } catch (_) {
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: !phaseSubmitting); } catch (_) {}
+      }
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

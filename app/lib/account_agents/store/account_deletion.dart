@@ -184,6 +184,12 @@ final class AccountDeletionService {
     // 核实不看 deleter 自报:删后 exists 复读为准。
     try {
       if (_cancelRequested) throw StateError('cancelled');
+      // 先销毁本账号 login/DOM scope,活面不得在 profile 删除后复活;
+      // 销毁失败如实记错(回执不完整),仍继续以 exists 复读为准。
+      if (!await AccountProfileStoreBridge.destroyWebViewScope('login', account.id) ||
+          !await AccountProfileStoreBridge.destroyWebViewScope('dom', account.id)) {
+        errors.add('webview:destroy_failed');
+      }
       final before = await _profileExists(account);
       if (before != ProfileExistence.absent) {
         // unboundOrMismatch 也尝试删除:原生对 cookie 残留可清,

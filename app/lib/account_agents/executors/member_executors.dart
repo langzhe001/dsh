@@ -3,7 +3,7 @@
 // 调用方声称就绪不作数,未注册成员 selectable 恒 false。
 // 骨架:接口+注册+派发已通;逐渠道私有协议发送未联调前
 // 不得注册账号渠道执行器冒充接通(D-10/D-16)。
-import '../gate/account_channel_gate.dart' show isValidAccountId;
+import '../gate/account_channel_gate.dart' show AccountChannel, isValidAccountId;
 import '../registry/account_registry.dart' show MemberKind;
 import '../store/anti_ban_policy.dart' show AccountReservation;
 
@@ -22,6 +22,7 @@ class MemberExecutor {
 abstract final class MemberExecutorRegistry {
   static final _executors = <String, MemberExecutor>{};
   static final _inFlight = <String>{};
+  static final _inFlightChannels = <AccountChannel>{}; // 同渠道兄账号占位
 
   static String _key(String id, MemberKind kind) => '${kind.name}:$id';
 
@@ -48,6 +49,7 @@ abstract final class MemberExecutorRegistry {
     MemberKind kind,
     String prompt, {
     AccountReservation? reservation,
+    AccountChannel? channel,
   }) {
     final executor = _executors[_key(id, kind)];
     if (executor == null) throw StateError('EXECUTOR_NOT_REGISTERED:$id');
@@ -58,10 +60,19 @@ abstract final class MemberExecutorRegistry {
     // 防编排重试/双击造成重复提交撞风控。
     final key = _key(id, kind);
     if (!_inFlight.add(key)) throw StateError('DISPATCH_DUPLICATE_IN_FLIGHT:$id');
+    // 同渠道兄账号一轮在飞时二次派发直接拒(绕编排串行链直调也拦)。
+    if (channel != null && !_inFlightChannels.add(channel)) {
+      _inFlight.remove(key);
+      throw StateError('DISPATCH_CHANNEL_IN_FLIGHT:${channel.name}');
+    }
+    void clear() {
+      _inFlight.remove(key);
+      if (channel != null) _inFlightChannels.remove(channel);
+    }
     try {
-      return executor.send(prompt, reservation: reservation).whenComplete(() => _inFlight.remove(key));
+      return executor.send(prompt, reservation: reservation).whenComplete(clear);
     } catch (_) {
-      _inFlight.remove(key); // 同步抛清锁,不永久堵该成员
+      clear(); // 同步抛清锁,不永久堵该成员/渠道
       rethrow;
     }
   }

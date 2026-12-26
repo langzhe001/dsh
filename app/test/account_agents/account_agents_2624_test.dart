@@ -226,6 +226,11 @@ void main() {
   });
 
   test('部分文本随派发结果回 UI', () async {
+    SharedPreferences.setMockInitialValues({});
+    await AntiBanPolicy.loadQuarantine();
+    await AntiBanPolicy.recoverQuarantine(AccountChannel.hark);
+    AccountChannelGate.rememberForTest(const AccountChannelSwitches(
+        master: true, channels: {AccountChannel.hark}, loaded: true, epoch: 2624));
     MemberExecutorRegistry.register(
       MemberExecutor(
         id: 'partial-1',

@@ -621,6 +621,9 @@ final class AccountStore {
         stored.needsAuth || stored.hasProxy ||
         stored.cooldownUntilMs > now || stored.busyUntilMs > now ||
         AntiBanPolicy.isQuarantined(stored.channel) || AntiBanPolicy.isQuotaBusy(stored.id) ||
+        AntiBanPolicy.isQuotaBusyChannel(stored.channel) ||
+        AntiBanPolicy.hasReservationForChannel(stored.channel) ||
+        AntiBanPolicy.hasUnresolvedSendPhase(stored.channel) ||
         AntiBanPolicy.isReserved(stored.id, now) ||
         all.any((a) => a.channel == stored.channel && a.id != stored.id && (a.needsAuth || a.cooldownUntilMs > now))) {
       throw StateError('QUOTA_MANUAL_GUARD');
@@ -657,6 +660,8 @@ final class AccountStore {
           stored.needsAuth || !stored.authenticated ||
           stored.authSource != AuthSource.verified || !stored.authCookieExact ||
           stored.hasProxy || stored.cooldownUntilMs > now || stored.busyUntilMs > now ||
+          AntiBanPolicy.hasReservationForChannel(stored.channel) ||
+          AntiBanPolicy.hasUnresolvedSendPhase(stored.channel) ||
           AntiBanPolicy.isQuarantined(stored.channel) ||
           all.any((a) => a.channel == stored.channel && a.id != stored.id &&
               (a.needsAuth || a.cooldownUntilMs > now))) {
@@ -700,6 +705,8 @@ final class AccountStore {
         all.any((a) => a.id != stored.id && a.profileId == stored.profileId) ||
         !stored.enabled || stored.riskAcknowledgedMs <= 0 || !stored.authenticated || stored.needsAuth ||
         stored.hasProxy || stored.busyUntilMs > nowMs || AntiBanPolicy.isQuotaBusy(stored.id) ||
+        AntiBanPolicy.isQuotaBusyChannel(stored.channel) ||
+        AntiBanPolicy.hasUnresolvedSendPhase(stored.channel) ||
         stored.quotaUsedPercent == null || stored.quotaStale(nowMs) || stored.quotaUsedPercent! >= 100 ||
         (stored.channel == AccountChannel.muse && stored.quotaUsedPercent! >= 85) ||
         !AntiBanPolicy.validQuotaSource(stored) ||

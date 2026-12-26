@@ -21,7 +21,7 @@ void main() {
     expect(ChannelFlow.structuredErrorKind(j('{"status":"waiting_for_approval"}')), isNull);
     expect(ChannelFlow.classifyResponse(200, '{"text":"captcha banned"}'), ChannelErrorKind.unknown);
   });
-  test('审批墓碑乱序重放+unknown清', () {
+  test('审批墓碑乱序重放+unknown不清', () {
     final acc = MuseStreamAccumulator();
     acc.pushLine('{"event":"approval.resolved","payload":{"approval_id":"a1"}}');
     acc.pushLine('{"event":"approval.request","payload":{"approval_id":"a1"}}');
@@ -29,14 +29,14 @@ void main() {
     acc.pushLine('{"event":"approval.request","payload":{}}');
     expect(acc.hasPendingApproval, isTrue);
     acc.pushLine('{"event":"approval.resolved","payload":{}}');
-    expect(acc.hasPendingApproval, isFalse);
+    expect(acc.hasPendingApproval, isTrue); // 2.6.35:无 id 终态不清 unknown 审批
   });
-  test('隔离逐令牌人工恢复不清在飞', () async {
+  test('隔离人工恢复只清本渠道含活跃', () async {
     SharedPreferences.setMockInitialValues({});
     await AntiBanPolicy.loadQuarantine();
     final tok = await AntiBanPolicy.quarantineChannelToken(AccountChannel.hark);
     await AntiBanPolicy.recoverQuarantine(AccountChannel.hark);
-    expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isTrue);
+    expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isFalse); // 人工出口清本渠道全部令牌
     await AntiBanPolicy.clearQuarantine(AccountChannel.hark, tok);
     expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isFalse);
   });

@@ -283,9 +283,10 @@ abstract final class ChannelFlow {
     // 挑战页特征(cf-ray/challenge-platform/attention required)同判风控。
     if (hint.contains('just a moment') || hint.contains('attention required') ||
         hint.contains('challenge platform') || hint.contains('cf ray') ||
-        hint.contains('web application firewall') ||
+        hint.contains('web application firewall') || hint.contains('request blocked') ||
+        hint.contains('blocked by') || hint.contains('security check') ||
         RegExp(r'(^|[^a-z])waf([^a-z]|$)').hasMatch(hint) ||
-        (hint.contains('cloudflare') && (hint.contains('challenge') || hint.contains('blocked') || hint.contains('ray id'))) ||
+        (hint.contains('cloudflare') && (hint.contains('challenge') || hint.contains('blocked') || hint.contains('ray id') || hint.contains('cf ray') || hint.contains('denied'))) ||
         hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
@@ -294,7 +295,12 @@ abstract final class ChannelFlow {
       return ChannelErrorKind.quotaExhausted;
     }
     if (hint.contains('unauthorized') || hint.contains('unauthenticated') || hint.contains('permission denied') || hint.contains('session expired') || hint.contains('forbidden') ||
-        hint.contains('登录失效') || hint.contains('登录已过期') || hint.contains('未登录') || hint.contains('身份验证失败')) {
+        hint.contains('needs auth') || hint.contains('needs login') || hint.contains('login required') ||
+        hint.contains('login wall') || hint.contains('sign in required') || hint.contains('not authenticated') ||
+        hint.contains('authentication required') || hint.contains('access denied') || hint.contains('token expired') ||
+        hint.contains('session invalid') || hint.contains('invalid session') || hint.contains('invalid token') ||
+        RegExp(r'(^|[^a-z])(denied|expired)([^a-z]|$)').hasMatch(hint) ||
+        hint.contains('登录失效') || hint.contains('登录已过期') || hint.contains('未登录') || hint.contains('身份验证失败') || hint.contains('请先登录') || hint.contains('需要登录')) {
       return ChannelErrorKind.auth;
     }
     if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
@@ -314,15 +320,27 @@ abstract final class ChannelFlow {
   /// 谈验证码误停)。成功码 0/200 白名单;字符串数字码安全解析
   /// 不强转崩;未知结构错误一律 protocolChanged 停号,不落
   /// network/unknown 被 persistStop 放行。
-  static int? _numCode(Object? v) => v is num ? v.toInt() : (v is String ? int.tryParse(v.trim()) : null);
+  static int? _numCode(Object? v) {
+    final d = v is num ? v.toDouble() : (v is String ? double.tryParse(v.trim()) : null);
+    if (d == null || !d.isFinite || d != d.roundToDouble()) return null;
+    return d.toInt();
+  }
+  // success/ok 语义与 code 相反:0/'0'/false 是失败,不得按良性码放行。
+  static bool _successBenign(Object? v) {
+    if (v == null) return true;
+    if (v is bool) return v;
+    if (v is num) return v == 1 || (v >= 200 && v < 300);
+    final t = _normBenign(v);
+    return t.isEmpty || const {'true','1','ok','success','successful','yes'}.contains(t);
+  }
   static String _normBenign(Object? v) => '$v'.trim().toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ').replaceAll(RegExp(r'\s+'), ' ');
-  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','denied','dismissed','expired','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived'};
+  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','dismissed','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived','loading','loaded','ack','acknowledged','heartbeat','connected','connecting','reconnecting','syncing','fetching','typing','received','seen','unread','draft','online','normal','default','alive','ping','pong','subscribed','trial'};
   static bool _benignValue(Object? v) {
     if (v == null) return true;
     if (v is bool) return v;
     if (v is num) return v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300);
     final t = _normBenign(v);
-    final n = int.tryParse(t);
+    final n = _numCode(t);
     if (n != null) return n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300);
     return t.isEmpty || _benign.contains(t);
   }
@@ -332,20 +350,43 @@ abstract final class ChannelFlow {
   /// body 具体类与状态类合并只升不降(403+验证码不降 auth)。
   static ChannelErrorKind classifyResponse(int? statusCode, String body) {
     ChannelErrorKind? bodyKind;
+    void noteScalar(Object? v) {
+      // wrapper 标量:"captcha_required"/429/'429.0' 与对象形态同判。
+      ChannelErrorKind? k;
+      if (v is String && !_benignValue(v)) k = _kindFrom([v], _numCode(v));
+      if (v is num && !_benignValue(v)) k = _kindFrom(const [], _numCode(v));
+      if (v is bool && !v) k = ChannelErrorKind.protocolChanged;
+      final bk = bodyKind; if (k != null) bodyKind = bk == null ? k : mergeKind(bk, k);
+    }
+    var decodedJson = false;
     try {
       final v = jsonDecode(body);
+      decodedJson = true;
       if (v is Map) bodyKind = structuredErrorKind(v.cast<String, dynamic>());
       if (v is List) {
         for (final e in v) {
           if (e is Map) {
             final k = structuredErrorKind(e.cast<String, dynamic>());
-            if (k != null) bodyKind = bodyKind == null ? k : mergeKind(bodyKind, k);
+            final bk = bodyKind; if (k != null) bodyKind = bk == null ? k : mergeKind(bk, k);
+          } else {
+            noteScalar(e);
           }
         }
       }
+      if (v is! Map && v is! List) noteScalar(v);
     } catch (_) {}
-    final statusKind = classify(statusCode, bodyKind == null && statusCode != null && statusCode >= 300 ? body : '');
-    return bodyKind == null ? statusKind : mergeKind(bodyKind, statusKind);
+    // body 不被预检掩盖:>=300 一律扫 body(结构类与 WAF/验证码文案
+    // 合并只升不降);2xx 非 JSON 的强 WAF 挑战页同样停号,正常
+    // JSON 回复正文不扫防误停。
+    final low = body.toLowerCase();
+    final strongWaf = !decodedJson &&
+        (low.contains('just a moment') || low.contains('challenge-platform') ||
+         low.contains('cf-ray') || low.contains('attention required') ||
+         low.contains('web application firewall'));
+    final scanBody = (statusCode != null && statusCode >= 300) || strongWaf;
+    final statusKind = classify(statusCode, scanBody ? body : '');
+    final bk = bodyKind;
+    return bk == null ? statusKind : mergeKind(bk, statusKind);
   }
 
   static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
@@ -357,14 +398,34 @@ abstract final class ChannelFlow {
       if (depth > 12) { hasError = true; hints.add('protocol depth'); return; }
       if (v == null) return;
       if (v is Map) {
+        // 同级错误证据(success:false/非良性 code/error 键/type 错误词)
+        // 使 message/detail 进入错误上下文,不被提示门抑制;无证据的
+        // 正常回复 message 仍不扫。
+        bool typeErr(Object? x) {
+          final t = '${x ?? ''}'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
+          final toks = t.split(' ').toSet();
+          return toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
+              t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
+        }
+        final siblingErr = errorContext ||
+            (v.containsKey('error') && !_benignValue(v['error'])) ||
+            (v.containsKey('errors') && !_benignValue(v['errors'])) ||
+            (v.containsKey('success') && !_successBenign(v['success'])) ||
+            (v.containsKey('ok') && !_successBenign(v['ok'])) ||
+            ['code','error_code','errorCode','err_code','errno','status_code','statusCode'].any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
+            ['type','errorType','error_type'].any((k) => v.containsKey(k) && typeErr(v[k]));
         // 任意嵌套层都查结构字段;message/detail 仅错误上下文。
-        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code','type','errorType','error_type','status','state','name','reason','message','detail','errmsg','error_message','errorMessage','error_description','msg']) {
-          if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name' || k == 'errmsg' || k == 'error_message' || k == 'errorMessage' || k == 'error_description' || k == 'msg') && !errorContext && !k.startsWith('error') && k != 'errmsg') continue;
-          if (k == 'type' || k == 'errorType' || k == 'error_type') { final t = '${v[k] ?? ''}'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' '); final toks = t.split(' ').toSet(); if (!toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth'}).isNotEmpty && !t.contains('rate limit') && !t.contains('risk control')) continue; }
+        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code','type','errorType','error_type','kind','category','status','state','name','reason','message','detail','errmsg','error_message','errorMessage','error_description','msg']) {
+          if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name' || k == 'msg') && !siblingErr) continue;
+          if ((k == 'type' || k == 'errorType' || k == 'error_type') && !typeErr(v[k])) continue;
+          if ((k == 'kind' || k == 'category') &&
+              !typeErr(v[k]) && (_benignValue(v[k]) || _numCode(v[k]) == null)) {
+            continue;
+          }
           if (v.containsKey(k)) addField(v[k], errorContext: true, statusField: !errorContext && {'status','state','code','status_code','statusCode'}.contains(k), depth: depth + 1);
         }
-        for (final k in ['success','ok']) { if (v.containsKey(k) && !_benignValue(v[k])) { hasError = true; hints.add('${v[k]}'); } }
-        for (final k in ['error','errors','data','result','payload','response','body','detail','cause','credits','freeQuota','free_quota']) {
+        for (final k in ['success','ok']) { if (v.containsKey(k) && !_successBenign(v[k])) { hasError = true; hints.add('success false'); } }
+        for (final k in ['error','errors','data','result','payload','response','body','detail','cause','credits','freeQuota','free_quota','items','list','value','records','info','meta','extra','nested','inner']) {
           if (v.containsKey(k)) addField(v[k], errorContext: errorContext || k == 'error' || k == 'errors' || k == 'cause', depth: depth + 1);
         }
         return;
@@ -453,7 +514,6 @@ abstract final class ChannelFlow {
     }
     if (RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(s) ||
         s.contains('RATE LIMIT') ||
-        s.contains('RATE LIMIT') ||
         s.contains('TOO MANY REQUESTS') ||
         raw.contains('限流') ||
         raw.contains('请求过于频繁') || raw.contains('操作频繁') ||
@@ -463,8 +523,9 @@ abstract final class ChannelFlow {
     if (RegExp(r'(^| )RISK( |$)').hasMatch(s) || s.contains('SUSPENDED') ||
         RegExp(r'(^|[^A-Z])WAF([^A-Z]|$)').hasMatch(s) ||
         s.contains('WEB APPLICATION FIREWALL') || s.contains('CHALLENGE PLATFORM') ||
-        s.contains('ATTENTION REQUIRED') ||
-        (s.contains('CLOUDFLARE') && (s.contains('CHALLENGE') || s.contains('BLOCKED') || s.contains('RAY'))) ||
+        s.contains('ATTENTION REQUIRED') || s.contains('CF RAY') || s.contains('RAY ID') ||
+        s.contains('REQUEST BLOCKED') || s.contains('BLOCKED BY') || s.contains('SECURITY CHECK') ||
+        (s.contains('CLOUDFLARE') && (s.contains('CHALLENGE') || s.contains('BLOCKED') || s.contains('RAY') || s.contains('DENIED'))) ||
         s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
@@ -472,9 +533,14 @@ abstract final class ChannelFlow {
         raw.contains('额度不足') || raw.contains('用量已达上限') || raw.contains('额度已用尽')) {
       return ChannelErrorKind.quotaExhausted;
     }
-    if (s.contains('NEEDS AUTH') || s.contains('UNAUTHORIZED') || s.contains('SESSION EXPIRED') ||
+    if (s.contains('NEEDS AUTH') || s.contains('NEEDS LOGIN') || s.contains('LOGIN REQUIRED') ||
+        s.contains('LOGIN WALL') || s.contains('LOGIN MODAL') || s.contains('SIGN IN REQUIRED') ||
+        s.contains('NOT AUTHENTICATED') || s.contains('AUTHENTICATION REQUIRED') ||
+        s.contains('PERMISSION DENIED') || s.contains('ACCESS DENIED') || s.contains('TOKEN EXPIRED') ||
+        s.contains('SESSION INVALID') || s.contains('INVALID SESSION') || s.contains('INVALID TOKEN') ||
+        s.contains('UNAUTHORIZED') || s.contains('UNAUTHENTICATED') || s.contains('SESSION EXPIRED') ||
         s.contains('FORBIDDEN') || s.contains('HTTP 401') || s.contains('HTTP 403') || RegExp(r'HTTP 30[0-9]').hasMatch(s) ||
-        s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期') || raw.contains('未登录') || raw.contains('身份验证失败')) {
+        s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期') || raw.contains('未登录') || raw.contains('身份验证失败') || raw.contains('请先登录') || raw.contains('需要登录')) {
       return ChannelErrorKind.auth;
     }
     if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP 426') || RegExp(r'(RECENT|QUOTA CODE|RPC|LEASE|TOKEN|WAKE|AUTH CHECK) [0-9]').hasMatch(s)) {

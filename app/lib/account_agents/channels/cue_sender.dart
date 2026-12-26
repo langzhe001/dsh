@@ -102,6 +102,13 @@ class CueStreamAccumulator {
 
   bool get _terminalSuccess => settled && errorMsg == null && _streams.isNotEmpty;
 
+  // 时间戳归一:真实 epoch 场景下秒级 ts 转毫秒,不被陈旧窗误杀。
+  int? _tsMs(Object? raw) {
+    final v = raw is num ? raw.toInt() : int.tryParse('${raw ?? ''}');
+    if (v == null) return null;
+    return sendStartedMs > 100000000000 && v > 1000000000 && v < 100000000000 ? v * 1000 : v;
+  }
+
   void pushFrame(Map<String, dynamic> obj, String sessionUid) {
     // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态。
     if (settled && errorMsg != null) { _noteStructured(obj); return; }
@@ -111,8 +118,7 @@ class CueStreamAccumulator {
     if (topType == 'agent_error') {
       // 历史错误同过相序:带时间戳且早于发送窗的顶层错误不误停本轮;
       // settled 成功后迟到错误吸收,不覆盖已完成回复。
-      final tsRaw = obj['timestamp'] ?? obj['ts'] ?? obj['createdAt'];
-      final ts = tsRaw is num ? tsRaw.toInt() : int.tryParse('${tsRaw ?? ''}');
+      final ts = _tsMs(obj['timestamp'] ?? obj['ts'] ?? obj['createdAt']);
       if (ts != null && ts < sendStartedMs - 2000) return;
       if (_terminalSuccess) { _noteStructured(obj); return; }
       _noteStructured(obj);
@@ -126,15 +132,24 @@ class CueStreamAccumulator {
     final ev = obj['event'];
     if (ev is! Map) return;
     final evMap = ev.cast<String, dynamic>();
+    // 嵌套 sid:内层非空 sid 与会话不符即拒,空 sid 不掩盖外层不符。
+    final evSid = evMap['sessionId']?.toString().trim() ?? '';
+    if (evSid.isNotEmpty && sessionUid.isNotEmpty && evSid != sessionUid) return;
     if (evMap['type'] == 'eventsNotifyEventsAfter') {
       final arr = evMap['events'] ?? evMap['items'];
       if (arr is List) {
         for (final item in arr) {
           if (item is! Map) continue;
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
-          final isid = (inner['sessionId'] ?? item['sessionId'])?.toString() ?? '';
+          final innerSid = inner['sessionId']?.toString().trim() ?? '';
+          final itemSid = item['sessionId']?.toString().trim() ?? '';
+          final isid = innerSid.isNotEmpty ? innerSid : itemSid;
           if (isid.isNotEmpty && sessionUid.isNotEmpty && isid != sessionUid) continue;
-          _pushSingle(inner);
+          if (inner['type'] == 'eventsNotifyEventsAfter') {
+            pushFrame({'type': 'event', 'sessionId': isid, 'event': inner}, sessionUid);
+          } else {
+            _pushSingle(inner);
+          }
         }
       }
       return;
@@ -147,11 +162,12 @@ class CueStreamAccumulator {
   void _pushSingle(Map<String, dynamic> ev) {
     if (settled && errorMsg != null) { _noteStructured(ev); return; } // 终态吸收(含 notify 内帧)
     final type = ev['type']?.toString() ?? '';
-    final ts = ev['timestamp'] is num ? (ev['timestamp'] as num).toInt() : int.tryParse('${ev['timestamp'] ?? ''}');
+    final ts = _tsMs(ev['timestamp']);
     final stale = ts != null && ts < sendStartedMs - 2000;
-    final beforeAck = _ackTs != null && ts != null && ts < _ackTs!; // 重放也过 ack 时刻:真历史帧不复活
-    if (stale || beforeAck) return; // 历史/ack前帧错误不误停本轮
-    _noteStructured(ev);
+    final beforeAck = _ackTs != null && ts != null && ts < _ackTs!;
+    if (stale || beforeAck) return; // 历史/ack前帧不复活
+    final isUserChat = type == 'chat' && ev['sender']?.toString() == 'user';
+    if (!isUserChat) _noteStructured(ev); // 用户回显结构字段不污染分类
     if (_awaitingAck && !_replaying) {
       // ack 前帧缓冲重放:assistant delta/全文/状态先存,ack 后按序应用;
       // 错误帧同过相序也缓冲(ack 永不到时 finish 兜底),不抢先终态。
@@ -167,12 +183,15 @@ class CueStreamAccumulator {
     switch (type) {
       case 'chatDelta':
         if (_awaitingAck || stale || beforeAck) return;
-        final deltaId = ev['id']?.toString() ?? '';
-        if (deltaId.isNotEmpty && !_seenDeltas.add(deltaId)) return;
         if ((ev['sender']?.toString() ?? 'assistant') != 'assistant') return;
-        final chunk = (ev['delta'] is Map ? (ev['delta'] as Map)['content']?.toString() : null) ?? '';
+        final rawChunk = ev['delta'] is Map ? (ev['delta'] as Map)['content'] : null;
+        final chunk = rawChunk is String ? rawChunk : '';
         if (chunk.isEmpty) return;
         final target = ev['targetEventId']?.toString() ?? '_default';
+        if (target == expectedUserMsgId) return; // 增量毒:指向用户消息的 delta 不入回复流
+        final deltaId = ev['id']?.toString() ?? '';
+        final dedupKey = deltaId.isNotEmpty ? deltaId : (ts != null ? '$target|$ts|$chunk' : '');
+        if (dedupKey.isNotEmpty && !_seenDeltas.add(dedupKey)) return;
         seenRunning = true;
         if (!_terminalSuccess) settled = false; // settled 后宽限收 delta 不 unset
         if (!_streams.containsKey(target)) _order.add(target);
@@ -197,10 +216,14 @@ class CueStreamAccumulator {
         if (content.isNotEmpty) {
           seenRunning = true;
           if (!_terminalSuccess) settled = false; // settled 后宽限收全文不 unset
-          // 全文覆盖 delta 流:同文/前缀流删除防双份
+          // 全文覆盖 delta 流:同文/前缀流删除防双份;晚到短全文
+          // 不回滚已累加的长流(晚覆截断)。
           for (final k in _streams.keys.toList()) { if (k != msgId && content.startsWith(_streams[k]!)) { _streams.remove(k); _order.remove(k); } }
           if (!_streams.containsKey(msgId)) _order.add(msgId);
-          _streams[msgId] = content;
+          final existingStream = _streams[msgId] ?? '';
+          if (content.length >= existingStream.length || content.startsWith(existingStream)) {
+            _streams[msgId] = content;
+          }
         }
         final errType = ev['errorType']?.toString().trim() ?? '';
         if (errType.isNotEmpty && !_terminalSuccess) errorMsg ??= 'Cue 响应异常: $errType';
@@ -217,7 +240,7 @@ class CueStreamAccumulator {
           settled = true;
         } else if (st == 'stopped') {
           if (beforeAck) return;
-          if (seenRunning || userMsgAcked || _streams.isNotEmpty) { settled = true; if (_streams.isNotEmpty && structuredKind == null) errorMsg = null; }
+          if (seenRunning || userMsgAcked || _streams.isNotEmpty) { settled = true; } // stopped 不清已有错误,不掩盖停号
         }
     }
   }
@@ -284,6 +307,7 @@ abstract final class CueSender {
       final s = e is PlatformException ? e.code : '$e';
       final kind = ChannelFlow.classifyNativeError(s);
       var partial = '';
+      ChannelErrorKind? structured;
       if (e is PlatformException && e.details is String) {
         final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
         for (final frame in (e.details as String).split('\n')) {
@@ -291,21 +315,25 @@ abstract final class CueSender {
         }
         acc.finish();
         partial = acc.combinedText;
-        if (acc.structuredKind != null) {
-          final merged = ChannelFlow.mergeKind(kind, acc.structuredKind!);
-          throw CueSendException('Cue 发送失败: $s', outcome: s.contains('PRE_') ? TurnOutcome.notSubmitted : (s.contains('POST_') ? TurnOutcome.submitted : TurnOutcome.unknown), kind: merged, partialText: partial);
-        }
+        structured = acc.structuredKind;
       }
+      // 相位:POST_/部分文本/结构错误证据即已提交;PRE_ 仅无证据
+      // 确认未提交;auth 字样只定 kind 不推断三态。
+      final hasPost = RegExp(r'(^|[^A-Z])POST_[A-Z0-9_]+').hasMatch(s);
+      final hasPre = RegExp(r'(^|[^A-Z])PRE_[A-Z0-9_]+').hasMatch(s);
+      final outcome = hasPost || partial.isNotEmpty || structured != null
+          ? TurnOutcome.submitted
+          : hasPre
+              ? TurnOutcome.notSubmitted
+              : TurnOutcome.unknown;
+      final mergedKind = structured == null ? kind : ChannelFlow.mergeKind(kind, structured);
       if (s.contains('CUE_NEEDS_AUTH')) {
-        throw CueSendException('Cue 登录已失效', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.auth, partialText: partial);
+        throw CueSendException('Cue 登录已失效', outcome: outcome,
+            kind: ChannelFlow.mergeKind(ChannelErrorKind.auth, mergedKind), partialText: partial);
       }
-      if (s.contains('PRE_')) {
-        throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
-      }
-      if (s.contains('POST_')) {
-        throw CueSendException('Cue 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind, partialText: partial);
-      }
-      throw CueSendException('Cue 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind, partialText: partial);
+      throw CueSendException(
+          outcome == TurnOutcome.notSubmitted ? 'Cue 提交前失败: $s' : 'Cue 发送失败(不重发): $s',
+          outcome: outcome, kind: mergedKind, partialText: partial);
     }
     final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
     for (final frame in result.frames) {
@@ -361,6 +389,9 @@ abstract final class CueSender {
       throw CueSendException('Cue 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
+    var gateEpoch = AccountChannelGate.epoch;
+    String? phaseToken;
+    var phaseSubmitting = false;
     try {
       if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw CueSendException('Cue 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
@@ -372,17 +403,44 @@ abstract final class CueSender {
       if (block != null) {
         throw CueSendException('Cue 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      try {
+        phaseToken = await AntiBanPolicy.beginSendPhase(AccountChannel.cue, account.id);
+      } catch (_) {
+        throw CueSendException('发送相位占位/落盘失败,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      final gateEpoch = AccountChannelGate.epoch;
+      try {
+        await AntiBanPolicy.advanceSendPhase(phaseToken, 'submitting');
+        phaseSubmitting = true;
+      } catch (_) {
+        throw CueSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
+      }
+      gateEpoch = AccountChannelGate.epoch;
       final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw CueSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
       await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
+      try {
+        await AntiBanPolicy.endSendPhase(phaseToken, definite: true);
+      } catch (_) {
+        throw CueSendException('回复已得但相位清日志失败,按已提交停号不重发', outcome: TurnOutcome.submitted, partialText: result);
+      }
       return result;
     } on CueSendException catch (e) {
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
+      final eff = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
+          ? CueSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
+          : e;
+      await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: eff.outcome != TurnOutcome.unknown); } catch (_) {}
+      }
+      throw eff;
+    } catch (_) {
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: !phaseSubmitting); } catch (_) {}
+      }
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

@@ -47,9 +47,88 @@ const domAssistantSelectors = [
   '[data-testid*="assistant" i]',
 ];
 
+/// Dart 侧 WebView scope:login 面与 DOM 发送各自登记
+/// (渠道+账号+profile+门 epoch)。门翻转/关门时监听器按渠道
+/// 销毁旧代际 scope 并通知原生 destroyWebViews;页面 dispose
+/// 亦走同一入口。无 scope 不冒充已销毁,原生失败如实回 false。
+class AccountWebViewScope {
+  const AccountWebViewScope({required this.kind, required this.channel, required this.accountId, required this.profileId, required this.gateEpoch});
+  final String kind; // login | dom
+  final AccountChannel channel;
+  final String accountId;
+  final String profileId;
+  final int gateEpoch;
+}
+
 abstract final class AccountProfileStoreBridge {
   static int get _gateEpoch => Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
   static const _channel = MethodChannel('dsh/account_profiles');
+  static final _scopes = <String, AccountWebViewScope>{};
+  static bool _flipListenerInstalled = false;
+
+  static String _scopeKey(String kind, String accountId) => '$kind:$accountId';
+  static List<AccountWebViewScope> get activeScopes => List.unmodifiable(_scopes.values);
+  static bool hasScope(String kind, String accountId) => _scopes.containsKey(_scopeKey(kind, accountId));
+
+  static void _ensureFlipListener() {
+    if (_flipListenerInstalled) return;
+    _flipListenerInstalled = true;
+    AccountChannelGate.addFlipListener((channel, oldEpoch, newEpoch, stillAllowed) {
+      // 旧代际 scope 一律销毁:关门停载,关后重开也不复活旧面。
+      final stale = [for (final sc in _scopes.values) if (sc.channel == channel && sc.gateEpoch != newEpoch) sc];
+      for (final sc in stale) {
+        _scopes.remove(_scopeKey(sc.kind, sc.accountId));
+        unawaited(_destroyNative(sc));
+      }
+    });
+  }
+
+  static AccountWebViewScope _registerScope(String kind, AccountRecord account) {
+    _ensureFlipListener();
+    final scope = AccountWebViewScope(
+      kind: kind, channel: account.channel, accountId: account.id,
+      profileId: account.profileId, gateEpoch: AccountChannelGate.epoch);
+    _scopes[_scopeKey(kind, account.id)] = scope;
+    return scope;
+  }
+
+  static Future<bool> _destroyNative(AccountWebViewScope scope) async {
+    try {
+      return await _channel.invokeMethod<bool>('destroyWebViews', {
+            'kind': scope.kind,
+            'channel': scope.channel.name,
+            'accountId': scope.accountId,
+            'profileId': scope.profileId,
+            'gateEpoch': scope.gateEpoch,
+          }) ??
+          false;
+    } catch (_) {
+      return false; // 原生未接线/失败如实回 false,不谎报已销毁
+    }
+  }
+
+  /// 销毁某账号 login/DOM scope(页面 dispose/删账号/关门共用)。
+  /// 无登记 scope 视为无面可毁回 true;有 scope 时 Dart 登记先摘,
+  /// 原生结果如实回。只毁本账号,不清他账号/他渠道。
+  static Future<bool> destroyWebViewScope(String kind, String accountId) async {
+    final scope = _scopes.remove(_scopeKey(kind, accountId));
+    if (scope == null) return true;
+    return _destroyNative(scope);
+  }
+
+  static Future<bool> destroyLoginView(AccountRecord account) =>
+      destroyWebViewScope('login', account.id);
+
+  /// 按渠道销毁全部 scope(关门/渠道停用);他渠道不动。
+  static Future<bool> destroyWebViewsForChannel(AccountChannel channel) async {
+    final mine = [for (final sc in _scopes.values) if (sc.channel == channel) sc];
+    var ok = true;
+    for (final sc in mine) {
+      _scopes.remove(_scopeKey(sc.kind, sc.accountId));
+      if (!await _destroyNative(sc)) ok = false;
+    }
+    return ok;
+  }
 
   /// WebView 已绑定 profile、登录面已建成(原生 PlatformView)。
   /// 真机 canary 未签收前 selectable 仍须执行器注册表核实。
@@ -79,10 +158,12 @@ abstract final class AccountProfileStoreBridge {
     if (descriptor == null || descriptor.authHosts.isEmpty || descriptor.loginUrl.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
+    _registerScope('login', account);
     return {
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,
+      'gateEpoch': AccountChannelGate.epoch,
       'loginUrl': descriptor.loginUrl,
       'allowedHosts': descriptor.authHosts,
       'cookieDomains': descriptor.cookieDomains,
@@ -378,7 +459,11 @@ abstract final class AccountProfileStoreBridge {
     if (descriptor == null || descriptor.loginUrl.isEmpty || descriptor.authHosts.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
-    final r = await _channel.invokeMethod<String>('domSend', {'gateEpoch': _gateEpoch,
+    final epoch0 = _gateEpoch;
+    _registerScope('dom', account);
+    final String? r;
+    try {
+      r = await _channel.invokeMethod<String>('domSend', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,
@@ -388,8 +473,15 @@ abstract final class AccountProfileStoreBridge {
       'composerSelectors': domComposerSelectors,
       'sendButtonSelectors': domSendButtonSelectors,
       'stopButtonSelectors': domStopButtonSelectors,
-      'assistantSelectors': domAssistantSelectors,
-    });
+        'assistantSelectors': domAssistantSelectors,
+      });
+    } finally {
+      _scopes.remove(_scopeKey('dom', account.id));
+    }
+    if (AccountChannelGate.epoch != epoch0 || !AccountChannelGate.allows(account.channel)) {
+      // 门翻转期间 DOM 结果按未知已提交处理,不当成功供数。
+      throw StateError('POST_DOM_GATE_FLIPPED_UNKNOWN');
+    }
     if (r == null) throw StateError('DOM_NATIVE_NO_RESPONSE');
     return r;
   }

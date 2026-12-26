@@ -12,6 +12,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -68,6 +70,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methods.setMethodCallHandler(null)
+        WebViewScopeRegistry.destroyAll()
     }
 
     private fun bindings() = appContext.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
@@ -218,6 +221,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "museSend" -> museSend(call, result)
             "domSend" -> domSend(call, result)
             "quotaFetch" -> quotaFetch(call, result)
+            "destroyWebViews" -> {
+                val kind = call.argument<String>("kind") ?: ""
+                val channel = call.argument<String>("channel") ?: ""
+                val accountId = call.argument<String>("accountId") ?: ""
+                val profileId = call.argument<String>("profileId") ?: ""
+                val epoch = (call.argument<Number>("gateEpoch"))?.toLong() ?: -1L
+                result.success(
+                    WebViewScopeRegistry.destroyMatching(kind, channel, accountId, profileId, epoch),
+                )
+            }
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
@@ -393,7 +406,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             if (cookie.isNullOrEmpty() || !hasSessionCookie(channel, cookie)) {
                                 result.success(null)
                             } else {
-                                result.success(storeCookieEncrypted(name, cookie))
+                                result.success(storeCookieEncrypted(name, cookieHeader(cookie)))
                             }
                         }
                     }
@@ -496,7 +509,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 15000
                 conn.readTimeout = 35000
-                conn.setRequestProperty("Cookie", cookie)
+                conn.setRequestProperty("Cookie", cookieHeader(cookie))
                 conn.setRequestProperty("Origin", "https://app.hark.com")
                 conn.setRequestProperty("Referer", "https://app.hark.com/")
                 conn.setRequestProperty("Accept", "application/json")
@@ -548,7 +561,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.connectTimeout = 15000
         conn.readTimeout = readTimeoutMs
         conn.doOutput = true
-        conn.setRequestProperty("Cookie", cookie)
+        conn.setRequestProperty("Cookie", cookieHeader(cookie))
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("Accept", accept)
         conn.setRequestProperty("User-Agent", XIAODOU_UA)
@@ -582,13 +595,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "/im/chain/recent_conv?aid=$XIAODOU_AID&device_platform=android&version_code=$XIAODOU_VERSION_CODE",
             body.toString(), "application/json", 30000,
         )
-        if (status == 429) throw IllegalStateException("PRE_XIAODOU_HTTP_429")
-        if (status == 401 || status == 403) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+        // body 先行:429/401 预检不得掩 body 的封号/验证码/WAF 定类。
+        structuredStop(status, text, "XIAODOU")?.let { throw IllegalStateException(it) }
         val valObj = try { org.json.JSONObject(text) } catch (e: Exception) {
             throw IllegalStateException("PRE_XIAODOU_RECENT_PARSE")
         }
-        structuredStop(status, text, "XIAODOU")?.let { throw IllegalStateException(it) }
-        val code = maxOf(valObj.optLong("status_code"), valObj.optLong("code"))
+        val code = listOf(valObj.optLong("status_code"), valObj.optLong("code")).firstOrNull { it != 0L } ?: 0L
         if (code == 710012001L || code == 710012002L) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
         if (code != 0L) throw IllegalStateException("PRE_XIAODOU_PROTOCOL_$code")
         val messages = valObj.optJSONObject("downlink_body")
@@ -597,7 +609,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         var convId = ""
         var sectionId = ""
         var botId = ""
-        // 元组同会话:conv/section/bot 必须同 conversation_id,不跨会话拼
+        fun userTypeOf(msg: org.json.JSONObject): Int = when (val v = msg.opt("user_type")) {
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull() ?: -1
+            else -> -1
+        }
+        // 会话优先取用户/机器人消息,system 消息不抢会话元组。
+        for (i in 0 until messages.length()) {
+            val msg = messages.optJSONObject(i) ?: continue
+            if (userTypeOf(msg) !in setOf(1, 2)) continue
+            val c = msg.optString("conversation_id").trim()
+            if (c.isNotEmpty() && c != "0") { convId = c; break }
+        }
+        // 元组同会话:conv/section/bot 必须同 conversation_id,不跨会话拼;
+        // bot 只认 user_type=2(system 的 sender 不是 bot)。
         for (i in 0 until messages.length()) {
             val msg = messages.optJSONObject(i) ?: continue
             val c = msg.optString("conversation_id").trim()
@@ -608,7 +633,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val sec = msg.optString("section_id").trim()
                 if (sec.isNotEmpty() && sec != "0") sectionId = sec
             }
-            if (botId.isEmpty() && msg.optInt("user_type", -1) == 2) {
+            if (botId.isEmpty() && userTypeOf(msg) == 2) {
                 val b = msg.optString("sender_id").trim()
                 if (b.isNotEmpty() && b != "0") botId = b
             }
@@ -713,11 +738,41 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         thread { setGateCtx(call, "xiaodou");
             val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
             val events = mutableListOf<List<String>>()
+            // pending 事件在 try 外:错误/超时时 flush,不丢完成 payload。
+            var curEvent = ""
+            val curData = mutableListOf<String>()
+            var totalBytes = 0
+            fun flush() {
+                if (curData.isEmpty() && curEvent.isEmpty()) return
+                val data = curData.joinToString("\n")
+                events.add(listOf(curEvent, data))
+                totalBytes += data.length
+                curEvent = ""
+                curData.clear()
+            }
+            fun partialText(): String {
+                flush()
+                val lines = events.map { it.joinToString("\t") }
+                val all = lines.joinToString("\n")
+                if (all.length <= 60000) return all
+                // 超长保留 ACK(qid/cid)+尾部事件(全文通知在尾),不截头丢完成帧。
+                val ack = lines.firstOrNull { it.startsWith("SSE_ACK\t") }
+                val tail = mutableListOf<String>()
+                var used = (ack?.length ?: 0) + 1
+                for (line in lines.asReversed()) {
+                    if (line == ack) continue
+                    if (used + line.length + 1 > 60000) break
+                    tail.add(line); used += line.length + 1
+                }
+                return (listOfNotNull(ack) + tail.asReversed()).joinToString("\n")
+            }
             try {
                 val snap = xiaodouPullRecent(cookie, 10)
                 val convId = snap.optString("conversationId")
                 val sectionId = snap.optString("sectionId")
-                val botId = snap.optString("botId").ifEmpty { XIAODOU_DEFAULT_BOT_ID }
+                // 无 bot 不回退默认 bot 错发:launch 已失败停,此处空=协议停。
+                val botId = snap.optString("botId")
+                if (botId.isEmpty()) throw IllegalStateException("PRE_XIAODOU_NO_BOT")
                 val nowMs = System.currentTimeMillis()
                 val localMsgId = java.util.UUID.randomUUID().toString().uppercase()
                 val blockId = java.util.UUID.randomUUID().toString()
@@ -776,9 +831,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 conn.requestMethod = "POST"
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 15000
-                conn.readTimeout = 120000
+                conn.readTimeout = 5000 // 切片读:关门/END 宽限/截止均可查
                 conn.doOutput = true
-                conn.setRequestProperty("Cookie", cookie)
+                conn.setRequestProperty("Cookie", cookieHeader(cookie))
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.setRequestProperty("Accept", "text/event-stream")
                 conn.setRequestProperty("User-Agent", XIAODOU_UA)
@@ -799,41 +854,72 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     // 408/409/425 可能已受理=unknown;其余4xx明确拒绝,5xx未知。
                     throw IllegalStateException(if (status in setOf(408,409,425) || status >= 500) "POST_XIAODOU_HTTP_$status" else "PRE_XIAODOU_HTTP_$status")
                 }
-                var totalBytes = 0
-                var curEvent = ""
-                val curData = mutableListOf<String>()
-                fun flush() {
-                    if (curData.isEmpty() && curEvent.isEmpty()) return
-                    val data = curData.joinToString("\n")
-                    events.add(listOf(curEvent, data))
-                    totalBytes += data.length
-                    curEvent = ""
-                    curData.clear()
-                }
                 val deadline = System.currentTimeMillis() + 180000
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    while (System.currentTimeMillis() < deadline && totalBytes <= 8 * 1024 * 1024) {
-                        val line = reader.readLine() ?: break
-                        when {
-                            line.isEmpty() -> {
-                                flush()
-                                if (events.lastOrNull()?.firstOrNull() == "SSE_REPLY_END") break
+                var endAt = 0L
+                var lastGate = System.currentTimeMillis()
+                try {
+                    conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        while (true) {
+                            val now = System.currentTimeMillis()
+                            if (totalBytes > 8 * 1024 * 1024) throw IllegalStateException("POST_XIAODOU_TOO_LARGE")
+                            if (endAt > 0 && now > endAt + 4000) break
+                            if (now > deadline) throw IllegalStateException("POST_XIAODOU_TIMEOUT")
+                            val line = try {
+                                reader.readLine()
+                            } catch (e: java.net.SocketTimeoutException) {
+                                requireGate(true) // 已提交:关门 POST_GATE_CLOSED
+                                continue
+                            } ?: break
+                            if (System.currentTimeMillis() - lastGate > 500) {
+                                requireGate(true); lastGate = System.currentTimeMillis()
                             }
-                            line.startsWith("event:") -> curEvent = line.removePrefix("event:").trim()
-                            line.startsWith("data:") -> curData.add(line.removePrefix("data:").trimStart())
+                            when {
+                                line.isEmpty() -> {
+                                    val wasEnd = curEvent == "SSE_REPLY_END"
+                                    flush()
+                                    // END 不即断:宽限 4s 收 FULL_MSG_NOTIFY/
+                                    // STREAM_ERROR(常晚于 END),宽限后收尾。
+                                    if (wasEnd && endAt == 0L) endAt = System.currentTimeMillis()
+                                }
+                                line.startsWith("event:") -> curEvent = line.removePrefix("event:").trim()
+                                line.startsWith("data:") -> curData.add(line.removePrefix("data:").removePrefix(" "))
+                                else -> {} // 注释/心跳/id/retry 行忽略
+                            }
                         }
                     }
+                } finally {
+                    flush()
+                    conn.disconnect()
                 }
-                flush()
-                conn.disconnect()
+                // ACK 的 cid/qid 优先回传:新建会话时旧 convId 会让
+                // Dart 轮询回退错会话/无 qid 精确匹配。
+                var ackConvId = ""
+                var questionId = ""
+                for ((ev, data) in events) {
+                    if (ev != "SSE_ACK") continue
+                    try {
+                        val o = org.json.JSONObject(data)
+                        ackConvId = o.optJSONObject("ack_client_meta")?.optString("conversation_id")?.trim() ?: ""
+                        questionId = o.optJSONArray("query_list")?.optJSONObject(0)
+                            ?.optString("question_id")?.trim() ?: ""
+                    } catch (_: Exception) { }
+                    if (ackConvId.isNotEmpty() || questionId.isNotEmpty()) break
+                }
+                val outConvId = ackConvId.ifEmpty { convId }
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    result.success(mapOf("conversationId" to convId, "events" to events))
+                    result.success(
+                        mapOf(
+                            "conversationId" to outConvId,
+                            "questionId" to questionId,
+                            "events" to events,
+                        ),
+                    )
                 }
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 val code = if (msg.contains("XIAODOU_NEEDS_AUTH")) "XIAODOU_NEEDS_AUTH"
                     else stageCode(msg, submitted.get(), "PRE_XIAODOU_FAILED", "POST_XIAODOU_FAILED")
-                val partial = events.joinToString("\n") { it.joinToString("\t") }.take(20000)
+                val partial = partialText()
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, partial)
                 }
@@ -864,7 +950,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.connectTimeout = 15000
         conn.readTimeout = 30000
         conn.doOutput = true
-        conn.setRequestProperty("Cookie", cookie)
+        conn.setRequestProperty("Cookie", cookieHeader(cookie))
         if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
         conn.setRequestProperty("Origin", "https://cue.im")
         conn.setRequestProperty("Referer", "https://cue.im/")
@@ -892,10 +978,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private val input: java.io.BufferedInputStream
         private val output: java.io.OutputStream
         private val random = java.security.SecureRandom()
+        @Volatile private var timeoutMs = 30000
+        private var pendingText: StringBuilder? = null
 
         init {
             gateCheck() // 构造第一行查门:关门不连、不发 cookie
-            socket = AccountProfilePlugin.verifiedTlsSocket("api.manus.im")
+            socket = AccountProfilePlugin.verifiedTlsSocket("api.manus.im", gateCheck)
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
             val keyBytes = ByteArray(16).also { random.nextBytes(it) }
@@ -906,19 +994,31 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "&sessionViewUpdates=1 HTTP/1.1\r\n" +
                 "Host: api.manus.im\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
                 "Sec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n" +
-                "Cookie: $cookie\r\nOrigin: https://cue.im\r\nUser-Agent: $CUE_UA\r\n" +
+                "Cookie: ${AccountProfilePlugin.cookieHeader(cookie)}\r\nOrigin: https://cue.im\r\nUser-Agent: $CUE_UA\r\n" +
                 "x-client-id: ${java.util.UUID.randomUUID()}\r\n\r\n"
-            gateCheck() // 写升级请求(含 cookie)前再查
-            output.write(req.toByteArray(Charsets.UTF_8))
-            output.flush()
-            val head = StringBuilder()
-            val buf = ByteArray(1)
-            while (!head.endsWith("\r\n\r\n") && head.length < 16384) {
-                val n = input.read(buf)
-                if (n < 0) break
-                head.append(buf[0].toInt().toChar())
-            }
             try {
+                gateCheck() // 写升级请求(含 cookie)前再查
+                output.write(req.toByteArray(Charsets.UTF_8))
+                output.flush()
+                // 101 握手有界+查门:切片超时轮询门,总截止 15s,
+                // 慢滴/关门不挂;失败关 socket 不漏连。
+                socket.soTimeout = 500
+                val head = StringBuilder()
+                val buf = ByteArray(1)
+                val hsDeadline = System.currentTimeMillis() + 15000
+                var lastGate = System.currentTimeMillis()
+                while (!head.endsWith("\r\n\r\n") && head.length < 16384) {
+                    val n = try { input.read(buf) } catch (e: java.net.SocketTimeoutException) {
+                        gateCheck()
+                        if (System.currentTimeMillis() > hsDeadline) throw IllegalStateException("PRE_WS_HANDSHAKE_TIMEOUT")
+                        continue
+                    }
+                    if (n < 0) break
+                    head.append(buf[0].toInt().toChar())
+                    if (System.currentTimeMillis() - lastGate > 250) { gateCheck(); lastGate = System.currentTimeMillis() }
+                    if (System.currentTimeMillis() > hsDeadline) throw IllegalStateException("PRE_WS_HANDSHAKE_TIMEOUT")
+                }
+                gateCheck()
                 AccountProfilePlugin.verifyWs101(head.toString(), key)
             } catch (e: Exception) {
                 try { socket.close() } catch (_: Exception) { }
@@ -927,7 +1027,25 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
 
         fun setTimeoutMs(ms: Int) {
-            socket.soTimeout = ms
+            timeoutMs = ms.coerceAtLeast(50)
+            // 切片读:阻塞中关门靠切片超时复查,不等整帧/整超时。
+            socket.soTimeout = minOf(timeoutMs, 500)
+        }
+
+        // 读一字节:帧首空闲超时可重试(SocketTimeout,pending 分片
+        // 保留);帧中超时=协议断裂不可重试误解析,抛 FRAME_TIMEOUT。
+        private fun readByteGated(frameStarted: Boolean, idleDeadline: Long): Int {
+            while (true) {
+                try {
+                    return input.read()
+                } catch (e: java.net.SocketTimeoutException) {
+                    gateCheck()
+                    if (System.currentTimeMillis() >= idleDeadline) {
+                        if (frameStarted) throw IllegalStateException("WS_FRAME_TIMEOUT")
+                        throw e
+                    }
+                }
+            }
         }
 
         fun sendText(text: String) { gateCheck()
@@ -968,47 +1086,73 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        /** 读一帧文本;ping 自动 pong,close/结束返回 null。 */
+        /** 读一帧文本;ping 自动 pong,close/结束返回 null。
+         *  接收全程查门:帧首/分片间/切片超时/慢滴均复查,关门即抛
+         *  (阶段由 gateCheck 的 submitted 定),不组装关后分片。 */
         fun readText(): String? { gateCheck()
-            var assembled: StringBuilder? = null
+            var lastGate = System.currentTimeMillis()
+            val overallDeadline = System.currentTimeMillis() + timeoutMs
             while (true) {
-                val b0 = input.read()
+                gateCheck()
+                // ping/分片滴流不无限占读:总截止到帧界抛可重试超时,
+                // pending 分片保留,调用方查自身截止后可续读。
+                if (System.currentTimeMillis() > overallDeadline) throw java.net.SocketTimeoutException("ws read deadline")
+                val idleDeadline = System.currentTimeMillis() + timeoutMs
+                val b0 = readByteGated(false, idleDeadline)
                 if (b0 < 0) return null
-                val b1 = input.read()
+                val b1 = readByteGated(true, idleDeadline)
                 if (b1 < 0) return null
                 val fin = b0 and 0x80 != 0
                 val opcode = b0 and 0x0F
+                if (b0 and 0x70 != 0) throw IllegalStateException("WS_FRAME_RSV")
+                if (b1 and 0x80 != 0) throw IllegalStateException("WS_FRAME_MASKED_SERVER")
                 var len = (b1 and 0x7F).toLong()
                 if (len == 126L) {
-                    len = ((input.read() shl 8) or input.read()).toLong()
+                    val hi = readByteGated(true, idleDeadline); val lo = readByteGated(true, idleDeadline)
+                    if (hi < 0 || lo < 0) return null
+                    len = ((hi shl 8) or lo).toLong()
                 } else if (len == 127L) {
                     len = 0
-                    repeat(8) { len = (len shl 8) or input.read().toLong() }
+                    repeat(8) {
+                        val x = readByteGated(true, idleDeadline)
+                        if (x < 0) return null
+                        len = (len shl 8) or x.toLong()
+                    }
                 }
                 if (len < 0 || len > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
-                val masked = b1 and 0x80 != 0
-                val mask = if (masked) ByteArray(4) { input.read().toByte() } else null
+                if (opcode >= 8 && (!fin || len > 125)) throw IllegalStateException("WS_FRAME_CONTROL")
                 val payload = ByteArray(len.toInt())
                 var off = 0
                 while (off < payload.size) {
-                    val n = input.read(payload, off, payload.size - off)
+                    val n = try {
+                        input.read(payload, off, payload.size - off)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        gateCheck()
+                        if (System.currentTimeMillis() >= idleDeadline) throw IllegalStateException("WS_FRAME_TIMEOUT")
+                        continue
+                    }
                     if (n < 0) return null
                     off += n
-                }
-                if (mask != null) {
-                    for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                    if (System.currentTimeMillis() - lastGate > 250) { gateCheck(); lastGate = System.currentTimeMillis() }
                 }
                 when (opcode) {
                     9 -> sendPong(payload)
+                    10 -> continue
                     8 -> return null
-                    1, 0 -> {
+                    1 -> {
+                        if (pendingText != null) throw IllegalStateException("WS_FRAME_INTERLEAVED")
                         val text = String(payload, Charsets.UTF_8)
-                        if (fin && assembled == null) return text
-                        if (assembled == null) assembled = StringBuilder()
-                        assembled.append(text)
-                        if (fin) return assembled.toString()
+                        if (fin) return text
+                        pendingText = StringBuilder(text)
+                        if (pendingText!!.length > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
                     }
-                    else -> continue
+                    0 -> {
+                        val acc = pendingText ?: throw IllegalStateException("WS_FRAME_ORPHAN_CONTINUATION")
+                        acc.append(String(payload, Charsets.UTF_8))
+                        if (acc.length > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
+                        if (fin) { pendingText = null; return acc.toString() }
+                    }
+                    else -> throw IllegalStateException("WS_FRAME_OPCODE_$opcode")
                 }
             }
         }
@@ -1032,59 +1176,155 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // 结构错误(error/errors/error_code/status_code/success:false/
     // 数字码)一律停;2xx 非 JSON 协议停,不续撞下一 RPC。
     private fun structuredStop(status: Int, body: String, prefix: String): String? {
-        val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","denied","dismissed","expired","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","")
+        // denied/expired 不良性(权限拒/会话过期须停);loading/ack 良性。
+        val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","dismissed","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","loading","loaded","ack","acknowledged","heartbeat","connected","connecting","reconnecting","syncing","fetching","typing","received","seen","unread","draft","online","normal","default","alive","ping","pong","subscribed","trial","")
         fun norm(v: Any?): String = v.toString().trim().lowercase().replace(Regex("[_\\-]+"), " ").replace(Regex("\\s+"), " ")
+        fun benignNumber(d: Double): Boolean =
+            d == Math.floor(d) && (d == 0.0 || d == 1.0 || d == 10000.0 || d in 200.0..299.0)
         fun benignValue(v: Any?): Boolean {
             if (v == null || v == org.json.JSONObject.NULL) return true
             if (v is Boolean) return v
-            if (v is Number) { val n=v.toInt(); return n==0||n==1||n==10000||n in 200..299 }
-            val t=norm(v); val n=t.toIntOrNull()
-            if (n != null) return n==0||n==1||n==10000||n in 200..299
+            if (v is Number) return benignNumber(v.toDouble())
+            val t = norm(v)
+            // 数字串与数值同判:"200.0"/"429.0" 按整数码。
+            val d = t.toDoubleOrNull()
+            if (d != null && d == Math.floor(d)) return benignNumber(d)
             return t in benign
         }
-        fun hintOf(o: org.json.JSONObject): String {
+        // success/ok 专用:0/"0"/false/"false" 是失败不是成功码,
+        // 不得借 benignValue 的 code 0 白名单假成功。
+        fun successBenign(v: Any?): Boolean = when (v) {
+            null, org.json.JSONObject.NULL -> true
+            is Boolean -> v
+            is Number -> { val d = v.toDouble(); d == Math.floor(d) && (d == 1.0 || d in 200.0..299.0) }
+            else -> norm(v) in setOf("","true","1","ok","success","successful","yes")
+        }
+        fun hintOf(root: Any?): String {
             val parts = mutableListOf<String>(); var has = false
-            val errBenign = setOf("","ok","success","none","null","true","0","1","200","201","202","204")
-            fun add(v: Any?, errCtx: Boolean, depth: Int, statusField: Boolean = false) {
-                if (depth > 12) { has = true; parts.add("protocol depth"); return }
+            val errBenign = setOf("","ok","success","none","null","true","0","1","200","201","202","204","loading","ack","acknowledged")
+            val msgKeys = setOf("message","detail","reason","name","msg")
+            val typeKeys = setOf("type","errorType","error_type","kind","error_kind","errorKind","category")
+            val wrapperKeys = listOf("error","errors","data","result","payload","response","body","detail","details","cause","credits","freeQuota","free_quota","err","exception","error_info","errorInfo","error_detail","errorDetail","fault","failure","problem","meta","items","list","value","records","info","extra","nested","inner")
+            // msgOnly 第二遍:已有结构错误时才收 message 类字段定类
+            // (200 {code:403,message:captcha} 不漏验证码);无结构
+            // 错误时 message 是正文/提示词回显,不扫防误停。
+            fun add(v: Any?, errCtx: Boolean, depth: Int, statusField: Boolean = false, msgOnly: Boolean = false, typeField: Boolean = false) {
+                // type/kind:字符串词界过滤(良性 type 不停),数值/数字串
+                // 按 code 定类(type:429 与 type:"429" 同判),数组/对象
+                // 标量包装递归逐项过滤,不整串误杀/漏检。
+                if (typeField) {
+                    when (v) {
+                        null, org.json.JSONObject.NULL -> return
+                        is org.json.JSONArray -> { for (i in 0 until v.length()) add(v.opt(i), true, depth + 1, typeField = true); return }
+                        is org.json.JSONObject -> { add(v, true, depth + 1); return }
+                        is Number, is Boolean -> { add(v, true, depth + 1); return }
+                        else -> {
+                            val raw = v.toString().trim()
+                            if (raw.toDoubleOrNull()?.let { it == Math.floor(it) } != true) {
+                                val t = raw.lowercase().replace(Regex("[^a-z]+"), " ")
+                                val toks = t.split(" ").filter { it.isNotEmpty() }.toSet()
+                                if (toks.intersect(setOf("error","fail","failed","failure","rate","captcha","banned","quota","unauth","risk","suspend","suspended","forbidden","expired","limit","disabled","auth","denied","waf","blocked","challenge","permission","verification","verify","human","firewall","cloudflare","invalid","exceeded","exhausted","insufficient","overloaded","throttle","throttled","spam","abuse","fraud","locked","revoked","unauthorized","unauthenticated","authentication","maintenance","unavailable","timeout","malformed")).isEmpty() &&
+                                    !t.contains("rate limit") && !t.contains("risk control") &&
+                                    !t.contains("needs auth") && !t.contains("login required") &&
+                                    !t.contains("login wall") && !t.contains("security check") &&
+                                    !t.contains("invalid token") && !t.contains("token expired") &&
+                                    !t.contains("session expired")
+                                ) return
+                            }
+                            add(raw, true, depth + 1); return
+                        }
+                    }
+                }
+                if (depth > 12) { if (!msgOnly) { has = true; parts.add("protocol depth") }; return }
                 when (v) {
                     null, org.json.JSONObject.NULL -> {}
                     is org.json.JSONObject -> {
-                        for (k in listOf("code","error_code","errorCode","err_code","ret_code","retcode","errno","status_code","statusCode","http_status","http_code","type","errorType","error_type","status","state","name","reason","message","detail","errmsg","error_message","errorMessage","error_description","msg")) {
-                            if ((k=="message"||k=="detail"||k=="reason"||k=="name"||k=="msg") && !errCtx) continue
-                            if (k=="type"||k=="errorType"||k=="error_type") { val toks=v.optString(k).lowercase().split(Regex("[^a-z]+")).toSet(); if (toks.intersect(setOf("error","fail","failed","failure","rate","captcha","banned","quota","unauth","risk","suspend","suspended","forbidden","expired","limit","disabled","auth")).isEmpty()) continue }
-                            if (v.has(k)) add(v.opt(k), true, depth+1, !errCtx && k in setOf("status","state","code","status_code","statusCode"))
+                        if (!msgOnly) {
+                            for (k in listOf("code","error_code","errorCode","err_code","ret_code","retcode","errno","status_code","statusCode","http_status","http_code","status","state","errmsg","error_message","errorMessage","error_description","error_msg","errorMsg","err_msg","errMsg")) {
+                                if (v.has(k)) add(v.opt(k), true, depth + 1, !errCtx && k in setOf("status","state","code","status_code","statusCode"))
+                            }
+                            for (k in typeKeys) if (v.has(k)) add(v.opt(k), true, depth + 1, typeField = true)
+                            for (k in listOf("success","ok")) if (v.has(k)) {
+                                val sv = v.opt(k)
+                                if (sv is org.json.JSONArray && (0 until sv.length()).all { successBenign(sv.opt(it)) }) Unit
+                                else if (sv is org.json.JSONObject || sv is org.json.JSONArray) add(sv, true, depth + 1)
+                                else if (!successBenign(sv)) { has = true; parts.add(norm(sv)) }
+                            }
                         }
-                        for (k in listOf("success","ok")) if (v.has(k) && !benignValue(v.opt(k))) { has=true; parts.add(norm(v.opt(k))) }
-                        for (k in listOf("error","errors","data","result","payload","response","body","detail","cause","credits","freeQuota","free_quota")) {
-                            if (v.has(k)) add(v.opt(k), errCtx||k=="error"||k=="errors"||k=="cause", depth+1)
+                        for (k in msgKeys) {
+                            if (!v.has(k)) continue
+                            if (msgOnly || errCtx) add(v.opt(k), true, depth + 1)
+                        }
+                        for (k in wrapperKeys) {
+                            if (v.has(k)) add(v.opt(k), errCtx || k in setOf("error","errors","cause","err","exception","error_info","errorInfo","fault","failure","problem"), depth + 1, msgOnly = msgOnly)
                         }
                     }
-                    is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx, depth+1)
-                    is Boolean -> if (v && errCtx) has = true
-                    else -> { val b = if (statusField) benignValue(v) else if (errCtx) (norm(v) in errBenign || (v is Number && benignValue(v))) else benignValue(v); if (!b) { has = true; parts.add(norm(v)) } }
+                    is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
+                    is Boolean -> if (v && errCtx && !msgOnly) has = true
+                    else -> {
+                        if (msgOnly && !errCtx) return
+                        val b = if (statusField) benignValue(v)
+                            else if (errCtx) (norm(v) in errBenign || (v is Number && benignValue(v)))
+                            else benignValue(v)
+                        if (!b) { has = true; parts.add(norm(v)) }
+                    }
                 }
             }
-            add(o, false, 0)
+            add(root, false, 0)
+            if (has) add(root, false, 0, msgOnly = true)
             return if (has) parts.joinToString(" ").ifEmpty { "protocol" } else ""
         }
-        // body 优先:先结构递归,无结构错误才状态兜底;非2xx 也先 body。
-        val parsed = try { org.json.JSONObject(body) } catch (e: Exception) { null }
-        val hint = parsed?.let { hintOf(it) } ?: ""
+        // body 优先:结构递归(对象/顶层数组/包装标量数组),无结构
+        // 错误才状态兜底;已解析 JSON 不扫全文(提示词/正文回显抑制),
+        // 非 JSON(WAF 挑战页/纯文本)才扫 body 定类。
+        val trimmed = body.trim()
+        val parsed: Any? = try {
+            when {
+                trimmed.startsWith("{") -> org.json.JSONObject(trimmed)
+                trimmed.startsWith("[") -> org.json.JSONArray(trimmed)
+                trimmed.startsWith("\"") || trimmed.firstOrNull()?.isDigit() == true ||
+                    trimmed.startsWith("-") || trimmed in setOf("true", "false", "null") ->
+                    org.json.JSONTokener(trimmed).nextValue()
+                else -> null
+            }
+        } catch (e: Exception) { null }
+        val hint = when {
+            parsed == null -> ""
+            parsed == false -> "false"
+            parsed is org.json.JSONObject || parsed is org.json.JSONArray -> hintOf(parsed)
+            else -> hintOf(parsed)
+        }
         if (status in 200..299) {
-            if (parsed == null) return if (body.trim().isEmpty()) null else "PRE_${prefix}_PROTOCOL"
+            if (parsed == null) {
+                if (trimmed.isEmpty()) return null
+                // 2xx 强 WAF 挑战页停风控,不只判协议放行续打。
+                val bl = body.lowercase().replace(Regex("[_\\-]+"), " ")
+                return if (bl.contains("just a moment") || bl.contains("challenge platform") ||
+                    bl.contains("cf ray") || bl.contains("attention required") ||
+                    bl.contains("web application firewall")
+                ) "PRE_${prefix}_RISK_CONTROL" else "PRE_${prefix}_PROTOCOL"
+            }
             if (hint.isEmpty()) return null
         }
-        val low = (hint.ifEmpty { body.lowercase() }).replace(Regex("[_\\-]+"), " ")
+        // >=300 body 全扫与结构 hint 合并只升不降(预检不掩 body);
+        // 2xx 只认结构 hint,正文/提示词回显不扫。
+        val low = (hint + if (status >= 300 || parsed == null) " " + body.lowercase() else "")
+            .replace(Regex("[_\\-]+"), " ")
         val num = Regex("(^|[^0-9])(401|403|426|429)([^0-9]|$)").find(low)?.groupValues?.get(2)?.toIntOrNull()
-        // 与 Dart 同优先级:封号>验证码>429>风控>额度>auth>协议。
+        val waf = Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
+            low.contains("web application firewall") || low.contains("just a moment") ||
+            low.contains("attention required") || low.contains("challenge platform") ||
+            low.contains("cf ray") || low.contains("request blocked") ||
+            low.contains("blocked by") || low.contains("security check") ||
+            (low.contains("cloudflare") && (low.contains("challenge") || low.contains("blocked") || low.contains("ray id") || low.contains("cf ray") || low.contains("denied")))
+        // 与 Dart 同优先级:封号>验证码>429>风控(含 WAF)>额度>auth>协议。
         return when {
             low.contains("account disabled") || low.contains("banned") || low.contains("封禁") || low.contains("deactivated") || low.contains("账号已禁用") || low.contains("账户已停用") -> "PRE_${prefix}_BANNED"
             low.contains("captcha") || low.contains("verify you are human") || low.contains("验证码") || low.contains("人机验证") || low.contains("滑块验证") -> "PRE_${prefix}_CAPTCHA"
             status == 429 || num == 429 || low.contains("rate limit") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") || low.contains("限流") || low.contains("稍后再试") -> "PRE_${prefix}_HTTP_429"
-            low.contains("risk") || low.contains("风控") || low.contains("风险控制") || low.contains("安全验证") || low.contains("suspended") || low.contains("异常访问") -> "PRE_${prefix}_RISK_CONTROL"
-            low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
-            status == 401 || status == 403 || status in 300..399 || num == 401 || num == 403 || low=="false" || low=="no" || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("unauthorized") || low.contains("session expired") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("未登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
+            waf || low.contains("risk") || low.contains("风控") || low.contains("风险控制") || low.contains("安全验证") || low.contains("suspended") || low.contains("异常访问") -> "PRE_${prefix}_RISK_CONTROL"
+            low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("用量已达上限") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
+            status == 401 || status == 403 || status in 300..399 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("access denied") || Regex("(^|[^a-z])(denied|expired)([^a-z]|$)").containsMatchIn(low) || low.contains("unauthorized") || low.contains("session expired") || low.contains("needs auth") || low.contains("needs login") || low.contains("login required") || low.contains("login wall") || low.contains("sign in required") || low.contains("not authenticated") || low.contains("authentication required") || low.contains("token expired") || low.contains("session invalid") || low.contains("invalid session") || low.contains("invalid token") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("登录已过期") || low.contains("未登录") || low.contains("身份验证失败") || low.contains("请先登录") || low.contains("需要登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
             status == 426 || num == 426 || low.contains("protocol") || low.contains("unsupported version") || low.contains("upgrade required") -> "PRE_${prefix}_PROTOCOL"
             status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
             else -> "PRE_${prefix}_PROTOCOL"
@@ -1352,7 +1592,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val msg = e.message ?: e.javaClass.simpleName
                 val code = if (msg.contains("CUE_NEEDS_AUTH")) "CUE_NEEDS_AUTH"
                     else stageCode(msg, submitted.get(), "PRE_CUE_FAILED", "POST_CUE_FAILED")
-                val partial = frames.joinToString("\n").take(20000)
+                val partial = frames.joinToString("\n").takeLast(60000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, partial)
                 }
@@ -1375,7 +1615,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.connectTimeout = 15000
         conn.readTimeout = timeoutMs
         conn.doOutput = true
-        conn.setRequestProperty("Cookie", cookie)
+        conn.setRequestProperty("Cookie", cookieHeader(cookie))
         conn.setRequestProperty("Origin", "https://muse.ai")
         conn.setRequestProperty("Referer", "https://muse.ai/")
         conn.setRequestProperty("Accept", "application/json")
@@ -1616,26 +1856,38 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private val input: java.io.BufferedInputStream
         private val output: java.io.OutputStream
         private val random = java.security.SecureRandom()
+        @Volatile private var timeoutMs = 30000
+        private var pendingBinary: java.io.ByteArrayOutputStream? = null
 
         init {
             gateCheck() // 构造第一行查门:关门不连、不发 token
-            socket = AccountProfilePlugin.verifiedTlsSocket(host)
+            socket = AccountProfilePlugin.verifiedTlsSocket(host, gateCheck)
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
             val key = Base64.encodeToString(ByteArray(16).also { random.nextBytes(it) }, Base64.NO_WRAP)
             val req = "GET $pathQuery HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\n" +
                 "Connection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
-            gateCheck() // 写升级请求(含 auth_token)前再查
-            output.write(req.toByteArray(Charsets.UTF_8))
-            output.flush()
-            val head = StringBuilder()
-            val buf = ByteArray(1)
-            while (!head.endsWith("\r\n\r\n") && head.length < 16384) {
-                val n = input.read(buf)
-                if (n < 0) break
-                head.append(buf[0].toInt().toChar())
-            }
             try {
+                gateCheck() // 写升级请求(含 auth_token)前再查
+                output.write(req.toByteArray(Charsets.UTF_8))
+                output.flush()
+                socket.soTimeout = 500
+                val head = StringBuilder()
+                val buf = ByteArray(1)
+                val hsDeadline = System.currentTimeMillis() + 15000
+                var lastGate = System.currentTimeMillis()
+                while (!head.endsWith("\r\n\r\n") && head.length < 16384) {
+                    val n = try { input.read(buf) } catch (e: java.net.SocketTimeoutException) {
+                        gateCheck()
+                        if (System.currentTimeMillis() > hsDeadline) throw IllegalStateException("PRE_WS_HANDSHAKE_TIMEOUT")
+                        continue
+                    }
+                    if (n < 0) break
+                    head.append(buf[0].toInt().toChar())
+                    if (System.currentTimeMillis() - lastGate > 250) { gateCheck(); lastGate = System.currentTimeMillis() }
+                    if (System.currentTimeMillis() > hsDeadline) throw IllegalStateException("PRE_WS_HANDSHAKE_TIMEOUT")
+                }
+                gateCheck()
                 AccountProfilePlugin.verifyWs101(head.toString(), key)
             } catch (e: Exception) {
                 try { socket.close() } catch (_: Exception) { }
@@ -1644,7 +1896,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
 
         fun setTimeoutMs(ms: Int) {
-            socket.soTimeout = ms
+            timeoutMs = ms.coerceAtLeast(50)
+            socket.soTimeout = minOf(timeoutMs, 500)
+        }
+
+        private fun readByteGated(frameStarted: Boolean, idleDeadline: Long): Int {
+            while (true) {
+                try {
+                    return input.read()
+                } catch (e: java.net.SocketTimeoutException) {
+                    gateCheck()
+                    if (System.currentTimeMillis() >= idleDeadline) {
+                        if (frameStarted) throw IllegalStateException("WS_FRAME_TIMEOUT")
+                        throw e
+                    }
+                }
+            }
         }
 
         fun sendBinary(payload: ByteArray) { gateCheck()
@@ -1685,43 +1952,67 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
 
         fun readBinary(): ByteArray? { gateCheck()
-            var assembled: java.io.ByteArrayOutputStream? = null
+            var lastGate = System.currentTimeMillis()
+            val overallDeadline = System.currentTimeMillis() + timeoutMs
             while (true) {
-                val b0 = input.read()
+                gateCheck()
+                // ping/分片滴流不无限占读:总截止到帧界抛可重试超时,
+                // pending 分片保留,调用方查自身截止后可续读。
+                if (System.currentTimeMillis() > overallDeadline) throw java.net.SocketTimeoutException("ws read deadline")
+                val idleDeadline = System.currentTimeMillis() + timeoutMs
+                val b0 = readByteGated(false, idleDeadline)
                 if (b0 < 0) return null
-                val b1 = input.read()
+                val b1 = readByteGated(true, idleDeadline)
                 if (b1 < 0) return null
                 val fin = b0 and 0x80 != 0
                 val opcode = b0 and 0x0F
+                if (b0 and 0x70 != 0) throw IllegalStateException("WS_FRAME_RSV")
+                if (b1 and 0x80 != 0) throw IllegalStateException("WS_FRAME_MASKED_SERVER")
                 var len = (b1 and 0x7F).toLong()
-                if (len == 126L) len = ((input.read() shl 8) or input.read()).toLong()
-                else if (len == 127L) {
+                if (len == 126L) {
+                    val hi = readByteGated(true, idleDeadline); val lo = readByteGated(true, idleDeadline)
+                    if (hi < 0 || lo < 0) return null
+                    len = ((hi shl 8) or lo).toLong()
+                } else if (len == 127L) {
                     len = 0
-                    repeat(8) { len = (len shl 8) or input.read().toLong() }
+                    repeat(8) {
+                        val x = readByteGated(true, idleDeadline)
+                        if (x < 0) return null
+                        len = (len shl 8) or x.toLong()
+                    }
                 }
                 if (len < 0 || len > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
-                val masked = b1 and 0x80 != 0
-                val mask = if (masked) ByteArray(4) { input.read().toByte() } else null
+                if (opcode >= 8 && (!fin || len > 125)) throw IllegalStateException("WS_FRAME_CONTROL")
                 val payload = ByteArray(len.toInt())
                 var off = 0
                 while (off < payload.size) {
-                    val n = input.read(payload, off, payload.size - off)
+                    val n = try {
+                        input.read(payload, off, payload.size - off)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        gateCheck()
+                        if (System.currentTimeMillis() >= idleDeadline) throw IllegalStateException("WS_FRAME_TIMEOUT")
+                        continue
+                    }
                     if (n < 0) return null
                     off += n
-                }
-                if (mask != null) {
-                    for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                    if (System.currentTimeMillis() - lastGate > 250) { gateCheck(); lastGate = System.currentTimeMillis() }
                 }
                 when (opcode) {
                     9 -> sendPong(payload)
+                    10 -> continue
                     8 -> return null
-                    2, 0 -> {
-                        if (fin && assembled == null) return payload
-                        if (assembled == null) assembled = java.io.ByteArrayOutputStream()
-                        assembled.write(payload)
-                        if (fin) return assembled.toByteArray()
+                    2 -> {
+                        if (pendingBinary != null) throw IllegalStateException("WS_FRAME_INTERLEAVED")
+                        if (fin) return payload
+                        pendingBinary = java.io.ByteArrayOutputStream().also { it.write(payload) }
                     }
-                    else -> continue
+                    0 -> {
+                        val acc = pendingBinary ?: throw IllegalStateException("WS_FRAME_ORPHAN_CONTINUATION")
+                        acc.write(payload)
+                        if (acc.size() > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
+                        if (fin) { pendingBinary = null; return acc.toByteArray() }
+                    }
+                    else -> throw IllegalStateException("WS_FRAME_OPCODE_$opcode")
                 }
             }
         }
@@ -1759,15 +2050,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             try {
                 // 1) auth/check
                 val (authStatus, authBody) = musePost(cookie, "/api/auth/check", "{}", 15000, userAgent)
-                if (authStatus == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
-                structuredStop(authStatus, authBody, "MUSE")?.let { throw IllegalStateException(it) }
-                if (authStatus !in 200..299 && authStatus != 401 && authStatus != 403) throw IllegalStateException("PRE_MUSE_HTTP_$authStatus")
-                if (authStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
-                if (authStatus == 403) {
-                    throw IllegalStateException(if (museWafLike(authBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
+                // body 先行定类;structured 判 auth 但 body 是 WAF
+                // 挑战页时升风控停,不判 needsAuth 放行重打撞 WAF。
+                structuredStop(authStatus, authBody, "MUSE")?.let {
+                    throw IllegalStateException(if (it == "MUSE_NEEDS_AUTH" && museWafLike(authBody)) "PRE_RISK_WAF" else it)
                 }
+                if (authStatus !in 200..299) throw IllegalStateException("PRE_MUSE_HTTP_$authStatus")
                 val authOk = try {
-                    org.json.JSONObject(authBody).optBoolean("ok", false)
+                    val o = org.json.JSONObject(authBody)
+                    o.optBoolean("ok", false) || o.optBoolean("authenticated", false) ||
+                        o.optBoolean("isAuthenticated", false) || o.optBoolean("loggedIn", false)
                 } catch (e: Exception) { throw IllegalStateException("PRE_MUSE_PROTOCOL") }
                 if (!authOk) throw IllegalStateException("MUSE_NEEDS_AUTH")
 
@@ -1805,7 +2097,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             vmId = id; vmName = name.ifEmpty { id }; gatewayUrl = gw
                             break
                         }
-                        if (status.lowercase() in setOf("error", "failed", "disconnected", "suspended", "banned", "denied", "disabled", "rate_limited", "captcha", "quota_exceeded", "risk_control")) {
+                        if (status.lowercase() in setOf("error", "failed", "disconnected", "suspended", "banned", "denied", "disabled", "rate_limited", "captcha", "quota_exceeded", "risk_control", "expired", "unauthorized")) {
                             fatalStatus = status
                             break
                         }
@@ -1816,20 +2108,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 if (vmId.isEmpty()) {
                     throw IllegalStateException(
-                        if (fatalStatus in setOf("banned", "denied", "disabled", "suspended")) "PRE_BANNED_$fatalStatus"
-                        else "PRE_LEASE_FAILED",
+                        when (fatalStatus) {
+                            "banned", "denied", "disabled", "suspended" -> "PRE_BANNED_$fatalStatus"
+                            "expired", "unauthorized" -> "MUSE_NEEDS_AUTH"
+                            else -> "PRE_LEASE_FAILED"
+                        },
                     )
                 }
 
                 // 3) token + noise-notary-token(delegation.=CVM)
                 val tokenBody = org.json.JSONObject().put("vmAddress", gatewayUrl).put("vmName", vmName).toString()
                 val (tokStatus, tokBody) = musePost(cookie, "/api/hatch/token", tokenBody, 30000, userAgent)
-                if (tokStatus == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
-                if (tokStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
-                if (tokStatus == 403) {
-                    throw IllegalStateException(if (museWafLike(tokBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
+                structuredStop(tokStatus, tokBody, "MUSE")?.let {
+                    throw IllegalStateException(if (it == "MUSE_NEEDS_AUTH" && museWafLike(tokBody)) "PRE_RISK_WAF" else it)
                 }
-                structuredStop(tokStatus, tokBody, "MUSE")?.let { throw IllegalStateException(it) }
                 if (tokStatus !in 200..299) throw IllegalStateException("PRE_TOKEN_HTTP_$tokStatus")
                 val tokJson = try { org.json.JSONObject(tokBody) } catch (e: Exception) {
                     throw IllegalStateException("PRE_TOKEN_JSON")
@@ -2073,7 +2365,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 // PRE_CVM 只在未提交时透传回退;已提交升 POST_。
                 val code = if (msg.contains("MUSE_NEEDS_AUTH")) "MUSE_NEEDS_AUTH"
                     else stageCode(msg, submitted.get(), "PRE_MUSE_FAILED", "POST_MUSE_FAILED")
-                val partial = lines.joinToString("\n").take(20000)
+                val partial = lines.joinToString("\n").takeLast(60000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, partial)
                 }
@@ -2160,11 +2452,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         "/alice/commerce/sale/subscription/quota/summary/?aid=$XIAODOU_AID",
                         "{}", "application/json", 30000,
                     )
-                    if (st == 401 || st == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
-                    if (st !in 200..299) throw IllegalStateException("PRE_QUOTA_HTTP_$st")
                     structuredStop(st, body, "QUOTA")?.let { throw IllegalStateException(it) }
                     val v = org.json.JSONObject(body)
-                    val code = maxOf(v.optLong("code"), v.optLong("status_code"))
+                    val code = listOf(v.optLong("code"), v.optLong("status_code")).firstOrNull { it != 0L } ?: 0L
                     if (code == 710012001L || code == 710012002L) throw IllegalStateException("QUOTA_NEEDS_AUTH")
                     if (code != 0L) throw IllegalStateException("PRE_QUOTA_PROTOCOL_$code")
                     body
@@ -2250,8 +2540,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
             var domPartial = ""
             val wv = WebView(appContext)
+            var uninstallSw: (() -> Unit)? = null
+            var scopeKey: String? = null
             fun finish(value: String?, error: String?) {
                 if (!done.compareAndSet(false, true)) return
+                WebViewScopeRegistry.unregister(scopeKey)
+                try { uninstallSw?.invoke() } catch (_: Exception) { }
                 try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
                 if (error != null) result.error(error, error, domPartial.take(20000)) else result.success(value ?: "")
             }
@@ -2266,14 +2560,18 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 allowFileAccess = false
                 allowContentAccess = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                setSupportMultipleWindows(false)
                 javaScriptCanOpenWindowsAutomatically = false
                 safeBrowsingEnabled = true
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
             wv.setDownloadListener { _, _, _, _, _ -> }
             fun allowed(url: String?): Boolean {
-                // custom 只认 opt-in 精确 origin(含端口),子域/异端口
+                // data/blob/about 非网络流量放行;其余 custom 只认
+                // opt-in 精确 origin(含端口),子域/异端口
                 // iframe 与子资源一律拦;其余渠道认证域+子域 443。
+                val scheme = try { URI(url ?: "").scheme?.lowercase() } catch (e: Exception) { null }
+                if (scheme == "data" || scheme == "blob" || scheme == "about") return true
                 if (bound.second.channel == "custom") {
                     return originOf(url) != null && originOf(url) == originOf(loginUrl) &&
                         !isPrivateHost(URI(url ?: "").host?.lowercase() ?: return false)
@@ -2284,6 +2582,34 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     (u.port == -1 || u.port == 443) && !isPrivateHost(h) &&
                     allowedHosts.any { h == it || h.endsWith(".$it") }
             }
+            // WS/fetch/SW 逃拦截守卫:document-start 全 frame 注入+
+            // SW 客户端同门同白名单;不支持注入的 WebView fail-closed。
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                finish(null, "PRE_DOM_GUARD_UNSUPPORTED"); return@post
+            }
+            val guardJs = trafficGuardJs(
+                if (bound.second.channel == "custom") emptyList() else allowedHosts,
+                if (bound.second.channel == "custom") originOf(loginUrl) else null,
+            )
+            try {
+                WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
+            } catch (e: Exception) {
+                finish(null, "PRE_DOM_GUARD_UNSUPPORTED"); return@post
+            }
+            uninstallSw = ServiceWorkerGuard.install { url ->
+                try { requireGate(submitted.get(), gate); allowed(url) } catch (e: Exception) { false }
+            }
+            scopeKey = WebViewScopeRegistry.register(
+                WebViewScopeRegistry.Entry(
+                    "dom", bound.second.channel,
+                    call.argument<String>("accountId") ?: "", profileId, gate.epoch,
+                ) {
+                    if (done.get()) true else {
+                        finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+                        true
+                    }
+                },
+            )
             wv.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     // 主帧/子帧(iframe)导航同受门+白名单。
@@ -2296,7 +2622,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
                         return
                     }
-                    if (!allowed(url)) view.stopLoading()
+                    if (!allowed(url)) { view.stopLoading(); return }
+                    view.evaluateJavascript(guardJs, null)
                 }
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
                     // 页面自发流量同受门+主机白名单:关门/异主机一律拦截。
@@ -2315,26 +2642,48 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             fun jsArray(list: List<String>) =
                 list.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
+            // 探针可见性:computed style+rect 判 shown,不用 offsetParent
+            // (position:fixed/sticky 的 offsetParent 为 null 会误判不可见);
+            // first 遍历全部匹配跳过首个隐藏模板/移动端副本。
+            val domHelpers = """
+                  function shown(e){try{if(!e)return false;if(e.closest&&e.closest('[hidden],[aria-hidden="true"]'))return false;var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)return false;var win=(e.ownerDocument&&e.ownerDocument.defaultView)||window;var st=win.getComputedStyle(e);if(st.display==='none'||st.visibility==='hidden'||st.visibility==='collapse'||parseFloat(st.opacity||'1')===0)return false;return true;}catch(x){return false;}}
+                  function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&shown(f[i]))docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<3000&&acc.length<8;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;}
+                  function allShown(sels){var ds=docs(document,[]);var out=[];for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var els=ds[j].querySelectorAll(sels[i]);for(var k=0;k<els.length;k++){if(shown(els[k]))out.push(els[k]);}}}return out;}
+                  function first(sels){var a=allShown(sels);return a.length?a[0]:null;}
+                  function firstEnabled(sels){var a=allShown(sels);for(var i=0;i<a.length;i++){if(!a[i].disabled&&a[i].getAttribute('aria-disabled')!=='true')return a[i];}return null;}
+            """.trimIndent()
             val probeJs = """
                 (function(){
                   var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
-                  function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&f[i].offsetParent!==null)docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function vis(e){try{var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.offsetParent!==null;}catch(x){return false;}} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e&&vis(e))return e;}}return null;}
+                  $domHelpers
+                  var compEl=first(comp);
                   var texts=[];
-                  var ds2=docs(document,[]);for(var i=0;i<asst.length;i++){var els=[];for(var q=0;q<ds2.length;q++){els=els.concat([].slice.call(ds2[q].querySelectorAll(asst[i])));}
-                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t);}if(texts.length)break;}
+                  for(var i=0;i<asst.length;i++){var els=allShown([asst[i]]);
+                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t.slice(0,24000));}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
-                  return JSON.stringify({composer:!!first(comp),texts:texts.slice(-5),
-                    stopping:!!first(stop),captcha:!!document.querySelector('iframe[src*="captcha"],iframe[src*="challenge"],[class*="captcha"],[id*="captcha"],[class*="turnstile"],[class*="hcaptcha"]'),
-                    rateLimited:/rate limit|too many requests|请求过于频繁/i.test((document.querySelector('[role="alert"],[role="banner"]')||{}).innerText||'')||(!first(comp)&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000))),
-                    banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test((document.querySelector('[role="alert"],[role="banner"]')||{}).innerText||'')||(!first(comp)&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000))),
-                    loginWall:/log in|sign in|登录|登入/i.test(body.slice(0,2000)) && !first(comp)});
+                  var alerts=allShown(['[role="alert"]','[role="banner"]']);
+                  var alertText=alerts.map(function(e){return e.innerText||'';}).join(' ');
+                  var dialogs=allShown(['[role="dialog"]','[aria-modal="true"]']);
+                  var loginModal=allShown(['input[type="password"]']).length>0||
+                    dialogs.some(function(e){return /log in|sign in|登录|登入|password|密码/i.test(e.innerText||'');});
+                  return JSON.stringify({composer:!!compEl,texts:texts.slice(-12),
+                    stopping:!!first(stop),
+                    captcha:allShown(['iframe[src*="captcha"]','iframe[src*="challenge"]','[class*="captcha"]','[id*="captcha"]','[class*="turnstile"]','[class*="hcaptcha"]','[class*="recaptcha"]']).length>0,
+                    loginModal:loginModal,ready:document.readyState,
+                    rateLimited:/rate limit|too many requests|请求过于频繁/i.test(alertText)||(!compEl&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000))),
+                    banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(alertText)||(!compEl&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000))),
+                    loginWall:loginModal||(/log in|sign in|登录|登入/i.test(body.slice(0,2000))&&!compEl)});
                 })()
             """.trimIndent()
             val fillJs = """
                 (function(){
                   var comp=${jsArray(composerSel)}, send=${jsArray(sendSel)};
                   var text=${org.json.JSONObject.quote(prompt)};
-                  function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&f[i].offsetParent!==null)docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function vis(e){try{var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.offsetParent!==null;}catch(x){return false;}} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e&&vis(e))return e;}}return null;}
+                  $domHelpers
+                  var dialogs=allShown(['[role="dialog"]','[aria-modal="true"]']);
+                  if(allShown(['input[type="password"]']).length>0||
+                     dialogs.some(function(e){return /log in|sign in|登录|登入|password|密码/i.test(e.innerText||'');}))
+                    return 'login-modal';
                   var el=first(comp); if(!el) return 'no-composer';
                   var doc=el.ownerDocument||document; var win=doc.defaultView||window;
                   el.focus();
@@ -2347,8 +2696,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   el.dispatchEvent(new win.Event('change',{bubbles:true}));
                   var val=(el.value!==undefined?el.value:el.innerText)||'';
                   if(val.indexOf(text)<0) return 'fill-failed';
-                  var btn=first(send);
-                  if(btn && !btn.disabled && btn.offsetParent!==null){ btn.click(); return 'clicked'; }
+                  var btn=firstEnabled(send);
+                  if(btn){ btn.click(); return 'clicked'; }
                   el.dispatchEvent(new win.KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));
                   el.dispatchEvent(new win.KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}));
                   return 'enter';
@@ -2399,14 +2748,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         baseline = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                         }
-                        // 基线竞态:页面未稳时旧回复未渲染,稳定 2 轮再填
-                        if (baseline == lastBaseline) baselineStable++ else { baselineStable = 0; lastBaseline = baseline }
-                        if (baselineStable < 1) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
+                        // 基线竞态:ready 后基线稳定 3 轮(精确相等)再填,
+                        // 旧回复未渲染完不抢填误认新回复。
+                        if (json.optString("ready") == "loading") baselineStable = 0
+                        else if (baseline == lastBaseline) baselineStable++
+                        else { baselineStable = 0; lastBaseline = baseline }
+                        if (baselineStable < 2) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
                         try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
                             if (done.get()) return@evaluateJavascript
                             val how = fillRaw?.trim('"') ?: ""
-                            if (how == "no-composer" || how == "fill-failed" || how.isEmpty() || how == "null") {
+                            if (how == "login-modal") {
+                                finish(null, "DOM_NEEDS_AUTH")
+                            } else if (how == "no-composer" || how == "fill-failed" || how.isEmpty() || how == "null") {
                                 finish(null, "PRE_DOM_NO_COMPOSER")
                             } else {
                                 submitted.set(true)
@@ -2420,20 +2774,40 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val texts = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                         }
-                        val fresh = texts.lastOrNull { it.isNotEmpty() && it !in baseline } ?: ""
+                        // 基线计数精确匹配:新回复与旧回复同文时按出现
+                        // 次数认新,不因 exact 命中基线而永等。
+                        val counts = baseline.groupingBy { it }.eachCount().toMutableMap()
+                        var fresh = ""
+                        for (t in texts) {
+                            val c = counts[t] ?: 0
+                            if (c > 0) counts[t] = c - 1 else if (t.isNotEmpty()) fresh = t
+                        }
+                        if (fresh.isNotEmpty()) domPartial = fresh
+                        // 无 stop 选择器时宽限更长,流式停顿不截断收尾。
+                        val stableNeed = if (stopSel.isEmpty()) 5 else 3
                         if (fresh.isNotEmpty() && fresh == lastText && !json.optBoolean("stopping")) {
-                            if (++stable >= 3) {
-                                finish(fresh.take(20000), null); return@evaluateJavascript
+                            if (++stable >= stableNeed) {
+                                finish(fresh.take(24000), null); return@evaluateJavascript
                             }
                         } else {
                             stable = 0
-                            lastText = fresh; domPartial = fresh
+                            lastText = fresh
                         }
                         handler.postDelayed({ tick() }, 900)
                     }
                 }
             }
+            // 门看门狗:tick 停滞(evaluate 无回调)时关门也销毁页面,
+            // 不留页面 WS/fetch 在关门后继续跑。
+            fun watchdog() {
+                if (done.get()) return
+                try { requireGate(submitted.get(), gate) } catch (e: Exception) {
+                    finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"); return
+                }
+                handler.postDelayed({ watchdog() }, 1000)
+            }
             try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@post }
+            handler.postDelayed({ watchdog() }, 1000)
             handler.postDelayed({ if (!done.get()) finish(null, if (submitted.get()) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT") }, 185000)
             wv.loadUrl(loginUrl)
             handler.postDelayed({ tick() }, 1500)
@@ -2441,14 +2815,38 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     companion object {
+    /** cookie 头去重:同名只留最后值(与 hasSessionCookie/cueToken
+     *  同口径),占位值(0/null/deleted/guest 等)与含控制字符的对
+     *  一律丢弃,防占位填充引重复 Cookie 头/头注入。 */
+    private fun cookieHeader(cookie: String): String {
+        val byName = linkedMapOf<String, String>()
+        for (part in cookie.split(";")) {
+            val kv = part.trim().split("=", limit = 2)
+            if (kv.size != 2) continue
+            val name = kv[0].trim()
+            val value = kv[1].trim()
+            if (!name.matches(Regex("^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$"))) continue
+            if (value.any { it.code < 0x20 || it.code == 0x7F }) continue
+            if (value.trim('"').lowercase() in setOf("", "0", "null", "undefined", "deleted", "false", "guest", "anonymous")) {
+                byName.remove(name)
+                continue
+            }
+            byName.remove(name)
+            byName[name] = value
+        }
+        return byName.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
     /** SSLSocket 主机名核验:手写 WS 无 HttpsURLConnection 自动核验,
      *  必须显式 SNI+HTTPS endpoint identification,否则任意有效
      *  证书(MITM)可冒充网关收 cookie/token。握手前设置。 */
-    private fun verifiedTlsSocket(host: String): javax.net.ssl.SSLSocket {
+    private fun verifiedTlsSocket(host: String, gateCheck: () -> Unit = {}): javax.net.ssl.SSLSocket {
+        gateCheck() // 连前查门:关门不解析/不连
         val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
         val plain = java.net.Socket()
         try {
             plain.connect(java.net.InetSocketAddress(host, 443), 15000)
+            gateCheck() // TCP 连后、TLS 握手前复查
             // 分层套接字显式绑 peerHost,SNI+HTTPS endpoint identification,
             // 握手后显式 HostnameVerifier 核验,发送凭据前 fail-closed。
             val socket = factory.createSocket(plain, host, 443, true) as javax.net.ssl.SSLSocket
@@ -2457,8 +2855,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 params.endpointIdentificationAlgorithm = "HTTPS"
                 params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
                 socket.sslParameters = params
-                socket.soTimeout = 30000
+                socket.soTimeout = 15000 // 握手有界,不无限挂
                 socket.startHandshake()
+                gateCheck() // 握手后、发凭据前复查
                 if (!socket.session.isValid ||
                     !javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, socket.session)
                 ) {
@@ -2500,10 +2899,196 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private const val COOKIE_KEY_ALIAS = "account_agents_cookie_key_v1"
         private const val XIAODOU_AID = "1068172"
         private const val XIAODOU_VERSION_CODE = "16000040"
-        private const val XIAODOU_DEFAULT_BOT_ID = "7234781073513644036"
         private const val XIAODOU_UA = "com.larus.doubaom/16000040 (Linux; U; Android 14; zh_CN)"
         private const val CUE_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+}
+
+/**
+ * WebView scope 注册表:login/DOM 面按 kind+账号+profile+门 epoch
+ * 登记销毁函数,Dart 关门翻转/dispose 经 destroyWebViews 精确
+ * 销毁旧代际面(不误毁新代际/他账号),关门不留页面流量。
+ */
+private object WebViewScopeRegistry {
+    data class Entry(
+        val kind: String, val channel: String, val accountId: String,
+        val profileId: String, val epoch: Long, val destroy: () -> Boolean,
+    )
+    private val entries = mutableMapOf<String, Entry>()
+    private fun key(e: Entry) = "${e.kind}:${e.accountId}:${e.profileId}:${e.epoch}"
+
+    fun register(entry: Entry): String {
+        val stale: List<Entry>
+        synchronized(entries) {
+            stale = entries.values.filter { it.kind == entry.kind && it.accountId == entry.accountId }
+            stale.forEach { entries.remove(key(it)) }
+            entries[key(entry)] = entry
+        }
+        stale.forEach { try { it.destroy() } catch (_: Exception) { } }
+        return key(entry)
+    }
+    fun unregister(key: String?) {
+        if (key == null) return
+        synchronized(entries) { entries.remove(key) }
+    }
+    fun destroyMatching(kind: String, channel: String, accountId: String, profileId: String, epoch: Long): Boolean {
+        val mine: List<Entry>
+        synchronized(entries) {
+            mine = entries.values.filter {
+                it.kind == kind && it.channel == channel && it.accountId == accountId &&
+                    it.profileId == profileId && it.epoch == epoch
+            }
+            mine.forEach { entries.remove(key(it)) }
+        }
+        var ok = true
+        for (e in mine) {
+            try { if (!e.destroy()) ok = false } catch (_: Exception) { ok = false }
+        }
+        return ok
+    }
+    fun destroyAll() {
+        val all: List<Entry>
+        synchronized(entries) { all = entries.values.toList(); entries.clear() }
+        all.forEach { try { it.destroy() } catch (_: Exception) { } }
+    }
+}
+
+/**
+ * 页面流量守卫(document-start 注入,全 frame):shouldInterceptRequest
+ * 拦不住 WebSocket/fetch/XHR/EventSource/beacon/Worker/SW 注册,
+ * 页面 wss 可连任意主机。此脚本在页面脚本前包装这些入口,只许
+ * 白名单 https/wss(custom 精确 origin),Worker/RTC/SW 注册一律拒,
+ * 已有 SW 注册注销。无凭据入脚本,只有主机白名单。
+ */
+private fun trafficGuardJs(allowedHosts: List<String>, exactOrigin: String?): String {
+    val hosts = allowedHosts.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
+    val exact = if (exactOrigin == null) "null" else org.json.JSONObject.quote(exactOrigin)
+    return """
+        (function(){
+          if(window.__dshTrafficGuard)return;window.__dshTrafficGuard=1;
+          var hosts=$hosts,exact=$exact;
+          function ok(u,ws){
+            try{
+              var x=new URL(u,location.href);
+              if(x.protocol==='data:'||x.protocol==='blob:'||x.protocol==='about:')return true;
+              if(ws){if(x.protocol!=='wss:')return false;}
+              else if(x.protocol!=='https:')return false;
+              if(x.username||x.password)return false;
+              if(exact){var e=new URL(exact);return x.hostname===e.hostname&&((x.port||'443')===(e.port||'443'));}
+              if(x.port&&x.port!=='443')return false;
+              var h=x.hostname.toLowerCase();
+              for(var i=0;i<hosts.length;i++){if(h===hosts[i]||h.endsWith('.'+hosts[i]))return true;}
+              return false;
+            }catch(e){return false;}
+          }
+          var OW=window.WebSocket;
+          if(OW){
+            var NW=function(u,protocols){
+              if(!ok(u,true))throw new DOMException('blocked by traffic guard','SecurityError');
+              return protocols===undefined?new OW(u):new OW(u,protocols);
+            };
+            NW.prototype=OW.prototype;
+            NW.CONNECTING=OW.CONNECTING;NW.OPEN=OW.OPEN;NW.CLOSING=OW.CLOSING;NW.CLOSED=OW.CLOSED;
+            window.WebSocket=NW;
+          }
+          if(window.fetch){
+            var OF=window.fetch;
+            window.fetch=function(input,init){
+              var u=(input&&input.url)?input.url:input;
+              if(!ok(u,false))return Promise.reject(new TypeError('blocked by traffic guard'));
+              return OF.call(window,input,init);
+            };
+          }
+          if(window.XMLHttpRequest){
+            var OX=window.XMLHttpRequest.prototype.open;
+            window.XMLHttpRequest.prototype.open=function(method,url){
+              if(!ok(url,false))throw new DOMException('blocked by traffic guard','SecurityError');
+              return OX.apply(this,arguments);
+            };
+          }
+          if(window.EventSource){
+            var OE=window.EventSource;
+            window.EventSource=function(u,init){
+              if(!ok(u,false))throw new DOMException('blocked by traffic guard','SecurityError');
+              return new OE(u,init);
+            };
+            window.EventSource.prototype=OE.prototype;
+          }
+          if(navigator.sendBeacon){
+            var OB=navigator.sendBeacon.bind(navigator);
+            navigator.sendBeacon=function(u,data){return ok(u,false)?OB(u,data):false;};
+          }
+          var blocked=function(){throw new DOMException('blocked by traffic guard','SecurityError');};
+          window.Worker=blocked;window.SharedWorker=blocked;window.RTCPeerConnection=blocked;
+          if(navigator.serviceWorker){
+            try{
+              navigator.serviceWorker.register=function(){return Promise.reject(new TypeError('blocked by traffic guard'));};
+              if(navigator.serviceWorker.getRegistrations){
+                navigator.serviceWorker.getRegistrations().then(function(rs){
+                  rs.forEach(function(r){try{r.unregister();}catch(e){}});
+                }).catch(function(){});
+              }
+            }catch(e){}
+          }
+          var OO=window.open;
+          if(OO){
+            window.open=function(u){
+              if(u&&!ok(u,false))return null;
+              return OO.apply(window,arguments);
+            };
+          }
+        })();
+    """.trimIndent()
+}
+
+/**
+ * ServiceWorker 流量守卫:已注册 SW 的 fetch 绕过 WebViewClient
+ * 拦截。账号 DOM/login 活跃期间装全局 SW 客户端按同一门+白名单
+ * 判;多守卫并发时来源不可分,一律全拦 fail-closed;最后一个
+ * 卸载恢复原客户端。返回幂等卸载函数。
+ */
+private object ServiceWorkerGuard {
+    private val guards = mutableListOf<(String) -> Boolean>()
+    private var previous: ServiceWorkerClient? = null
+    private var installed = false
+
+    @Synchronized
+    fun install(guard: (String) -> Boolean): () -> Unit {
+        if (!installed) {
+            val controller = ServiceWorkerController.getInstance()
+            previous = controller.serviceWorkerClient
+            controller.setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    val url = request.url.toString()
+                    val allowed = synchronized(this@ServiceWorkerGuard) {
+                        if (guards.size == 1) {
+                            try { guards[0](url) } catch (_: Exception) { false }
+                        } else {
+                            false
+                        }
+                    }
+                    return if (allowed) null else android.webkit.WebResourceResponse(
+                        "text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+            })
+            installed = true
+        }
+        guards.add(guard)
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        return {
+            if (done.compareAndSet(false, true)) {
+                synchronized(this) {
+                    guards.remove(guard)
+                    if (guards.isEmpty() && installed) {
+                        ServiceWorkerController.getInstance().setServiceWorkerClient(previous)
+                        previous = null
+                        installed = false
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2521,6 +3106,43 @@ private class AccountLoginView(
     private val container = FrameLayout(context)
     private var webView: WebView? = null
     private val children = mutableListOf<WebView>()
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var uninstallSw: (() -> Unit)? = null
+    private var scopeKey: String? = null
+    // 门看门狗:关门即销毁登录页(页面 WS/fetch 不续跑),不等 dispose。
+    private val gateWatchdog = object : Runnable {
+        override fun run() {
+            if (webView == null && children.isEmpty()) return
+            if (!gateOpenNow()) { destroyForGate(); return }
+            handler.postDelayed(this, 1000)
+        }
+    }
+    private fun destroyForGate() {
+        handler.removeCallbacks(gateWatchdog)
+        WebViewScopeRegistry.unregister(scopeKey); scopeKey = null
+        try { uninstallSw?.invoke() } catch (_: Exception) { }
+        uninstallSw = null
+        for (c in children) { c.stopLoading(); container.removeView(c); c.destroy() }
+        children.clear()
+        webView?.let { it.stopLoading(); container.removeView(it); it.destroy() }
+        webView = null
+        container.addView(TextView(context).apply {
+            text = "渠道门已关闭,登录页已销毁。"
+            setPadding(48, 48, 48, 48)
+        })
+    }
+    private fun allowedUrl(url: String?, allowedHosts: List<String>): Boolean {
+        val scheme = try { URI(url ?: "").scheme?.lowercase() } catch (e: Exception) { null }
+        if (scheme == "data" || scheme == "blob" || scheme == "about") return true
+        if (gateChannel == "custom") {
+            return originOfLogin(url) != null && originOfLogin(url) == gateOrigin
+        }
+        val uri = try { URI(url ?: "") } catch (e: Exception) { return false }
+        val host = uri.host?.lowercase() ?: return false
+        return uri.scheme == "https" && uri.userInfo == null &&
+            (uri.port == -1 || uri.port == 443) &&
+            allowedHosts.any { host == it || host.endsWith(".$it") }
+    }
 
     // 登录面门快照:创建参数无 gateEpoch,故构造时读 gate prefs
     // 记 epoch,此后每次导航/拦截复查 master/confirmed/channel/
@@ -2571,7 +3193,8 @@ private class AccountLoginView(
         @Suppress("UNCHECKED_CAST")
         val allowedHosts = (args?.get("allowedHosts") as? List<String>)
             ?.map { it.lowercase().trim() }?.filter { it.isNotEmpty() }?.distinct() ?: emptyList()
-        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         val boundRaw = if (profileId == null) null else
             context.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
                 .getString(profileId, null)
@@ -2609,7 +3232,8 @@ private class AccountLoginView(
             }
         gateChannel = channel
         gateOrigin = originOfLogin(loginUrl)
-        gateEpochAtStart = try {
+        // Dart 登记 scope 的 epoch 为准:创建途中门翻转不采纳新代际。
+        gateEpochAtStart = (args?.get("gateEpoch") as? Number)?.toLong() ?: try {
             val raw = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
                 .getString("flutter.account_agents.gate.v2", null)
             if (raw == null) -1L else org.json.JSONObject(raw).optLong("epoch", -1)
@@ -2623,10 +3247,17 @@ private class AccountLoginView(
                 setPadding(48, 48, 48, 48)
             })
         } else {
+            uninstallSw = ServiceWorkerGuard.install { url -> gateOpenNow() && allowedUrl(url, allowedHosts) }
+            scopeKey = WebViewScopeRegistry.register(
+                WebViewScopeRegistry.Entry(
+                    "login", channel ?: "", accountId ?: "", profileId!!, gateEpochAtStart,
+                ) { destroyForGate(); true },
+            )
             val wv = makeWebView(profileId!!, allowedHosts)
             webView = wv
             container.addView(wv, FrameLayout.LayoutParams(-1, -1))
             wv.loadUrl(loginUrl!!)
+            handler.postDelayed(gateWatchdog, 1000)
         }
     }
 
@@ -2635,6 +3266,12 @@ private class AccountLoginView(
         val wv = WebView(context)
         // 必须在任何加载前绑定 profile,否则落默认 profile 串号。
         WebViewCompat.setProfile(wv, profileId)
+        // WS/fetch/XHR/SW 逃拦截守卫全 frame 注入(子窗同守卫)。
+        val guardJs = trafficGuardJs(
+            if (gateChannel == "custom") emptyList() else allowedHosts,
+            if (gateChannel == "custom") gateOrigin else null,
+        )
+        WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -2645,39 +3282,28 @@ private class AccountLoginView(
             javaScriptCanOpenWindowsAutomatically = false
             safeBrowsingEnabled = true
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
         wv.setDownloadListener { _, _, _, _, _ -> /* 下载一律拒绝 */ }
         wv.webViewClient = object : WebViewClient() {
-            private fun allowed(url: String?): Boolean {
-                if (gateChannel == "custom") {
-                    return originOfLogin(url) != null && originOfLogin(url) == gateOrigin
-                }
-                val uri = try { URI(url ?: "") } catch (e: Exception) { return false }
-                val host = uri.host?.lowercase() ?: return false
-                return uri.scheme == "https" && uri.userInfo == null &&
-                    (uri.port == -1 || uri.port == 443) &&
-                    allowedHosts.any { host == it || host.endsWith(".$it") }
-            }
+            private fun allowed(url: String?): Boolean = allowedUrl(url, allowedHosts)
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 !gateOpenNow() || !allowed(request.url.toString())
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest,
             ): android.webkit.WebResourceResponse? {
-                // IO 线程:门关全拦;文档类请求(主帧/iframe)另查
-                // 白名单,静态子资源(CDN)门开时放行不破登录页。
+                // IO 线程:门关全拦;第三方子资源(fetch/XHR/静态)
+                // 同受白名单,不再只查文档类放行 CDN 逃逸。
                 val empty = android.webkit.WebResourceResponse(
                     "text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)),
                 )
                 if (!gateOpenNow()) return empty
-                val accept = request.requestHeaders?.entries
-                    ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value ?: ""
-                val documentLike = request.isForMainFrame || accept.contains("text/html")
-                if (documentLike && !allowed(request.url.toString())) return empty
+                if (!allowed(request.url.toString())) return empty
                 return null
             }
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                if (!gateOpenNow() || !allowed(url)) view.stopLoading()
+                if (!gateOpenNow() || !allowed(url)) { view.stopLoading(); return }
+                view.evaluateJavascript(guardJs, null)
             }
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
@@ -2711,6 +3337,10 @@ private class AccountLoginView(
     override fun getView(): View = container
 
     override fun dispose() {
+        handler.removeCallbacks(gateWatchdog)
+        WebViewScopeRegistry.unregister(scopeKey); scopeKey = null
+        try { uninstallSw?.invoke() } catch (_: Exception) { }
+        uninstallSw = null
         for (c in children) { c.stopLoading(); container.removeView(c); c.destroy() }
         children.clear()
         webView?.let { it.stopLoading(); container.removeView(it); it.destroy() }

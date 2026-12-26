@@ -192,16 +192,46 @@ class XiaodouSseAccumulator {
     final ev = eventName.trim();
     // END 后宽限:全文通知与错误帧仍收(END 常先于 FULL_MSG 到达);
     // 其余增量帧终态吸收,不再拼接改写。
+    final isErrorEvent = ev == 'STREAM_ERROR' || ev == 'gateway-error' ||
+        ev == 'SSE_ERROR' || ev == 'error' || ev == 'ERROR';
     if (finished &&
         ev != 'SSE_REPLY_END' &&
         ev != 'FULL_MSG_NOTIFY' &&
-        ev != 'STREAM_ERROR' &&
-        ev != 'gateway-error') {
+        !isErrorEvent) {
       return;
     }
     final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (ev == 'SSE_REPLY_END') {
       finished = true;
+      // END payload 不吞:内含错误码/结构错误/最终文本照常消费。
+      final endData = rawData.trim();
+      if (endData.isNotEmpty) {
+        try {
+          final decodedEnd = jsonDecode(endData);
+          if (decodedEnd is Map) {
+            final val = decodedEnd.cast<String, dynamic>();
+            final sk = ChannelFlow.structuredErrorKind(val);
+            if (sk != null) {
+              structuredKind = structuredKind == null ? sk : ChannelFlow.mergeKind(structuredKind!, sk);
+            }
+            final code = int.tryParse('${val['error_code'] ?? ''}') ?? int.tryParse('${val['code'] ?? ''}');
+            if (code != null && code != 0 && code != 200) errorCode ??= code;
+            final msgText = [val['error_msg'], val['error_message']]
+                .map((e) => e?.toString().trim() ?? '')
+                .firstWhere((x) => x.isNotEmpty, orElse: () => '');
+            if (msgText.isNotEmpty && sk != null) errorMsg ??= msgText;
+            final msg = val['message'];
+            if (msg is Map) {
+              final m = msg.cast<String, dynamic>();
+              final ut = (m['user_type'] is num ? (m['user_type'] as num).toInt() : int.tryParse('${m['user_type'] ?? ''}'));
+              if (ut == 2 || ut == null) {
+                final txt = extractMessageText(m);
+                if (txt.trim().isNotEmpty && txt.trim().length >= _fullText.trim().length) _fullText = txt;
+              }
+            }
+          }
+        } catch (_) {}
+      }
       return;
     }
     final data = rawData.trim();
@@ -210,7 +240,7 @@ class XiaodouSseAccumulator {
     try {
       decoded = jsonDecode(data);
     } catch (_) {
-      if (ev == 'STREAM_ERROR' || ev == 'gateway-error') {
+      if (isErrorEvent) {
         errorMsg = data;
         finished = true;
       }
@@ -235,7 +265,7 @@ class XiaodouSseAccumulator {
       if (cid != null && cid.isNotEmpty) conversationId = cid;
       return;
     }
-    if (ev == 'STREAM_ERROR' || ev == 'gateway-error') {
+    if (isErrorEvent) {
       errorCode = int.tryParse('${val['error_code'] ?? ''}') ?? int.tryParse('${val['code'] ?? ''}');
       errorMsg = [val['error_msg'], val['message'], val['error_message']]
           .map((e) => e?.toString().trim() ?? '')
@@ -244,7 +274,8 @@ class XiaodouSseAccumulator {
       return;
     }
     final userType = ((val['message'] is Map ? (val['message'] as Map)['user_type'] : null) is num ? ((val['message'] as Map)['user_type'] as num).toInt() : int.tryParse('${(val['message'] is Map ? (val['message'] as Map)['user_type'] : null) ?? ''}')) ?? (val['user_type'] is num ? (val['user_type'] as num).toInt() : int.tryParse('${val['user_type'] ?? ''}'));
-    if (userType == 1) return;
+    // user_type:1=自己,2=assistant,其余(system 等)一律不入回复。
+    if (userType != null && userType != 2) return;
     if (ev == 'FULL_MSG_NOTIFY') {
       final msg = (val['message'] is Map ? val['message'] as Map : null)?.cast<String, dynamic>() ?? val;
       if ((msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) == 2 || userType == null) {
@@ -285,7 +316,8 @@ class XiaodouSseAccumulator {
     }
     if (!handledPatch) {
       final msg = val['message'];
-      if (msg is Map && (msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) != 1) {
+      final msgUt = msg is Map ? ((msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}'))) : null;
+      if (msg is Map && (msgUt == 2 || msgUt == null)) {
         final m = msg.cast<String, dynamic>();
         final blocks = m['content_block'];
         if (blocks is List) {
@@ -329,7 +361,12 @@ String? findXiaodouReplyInRecent(
       : [
           for (final e in indexed)
             if (userType(e.$2) == 2 &&
+                // 他轮不回退:带非空 reply_id 且不等于本轮 qid 的消息排除;
+                // 无 reply_id 才许时间窗回退。未来时刻封顶防他轮冒充。
+                ((e.$2['reply_id']?.toString().trim() ?? '').isEmpty ||
+                    e.$2['reply_id'].toString().trim() == questionId) &&
                 createTime(e.$2) >= startedSec - 2 &&
+                createTime(e.$2) <= startedSec + 3600 &&
                 (conversationId == null ||
                     conversationId.isEmpty ||
                     (e.$2['conversation_id']?.toString().trim() ?? '').isEmpty ||
@@ -375,6 +412,8 @@ abstract final class XiaodouSender {
       final s = e is PlatformException ? e.code : '$e';
       final kind = ChannelFlow.classifyNativeError(s);
       var partial = '';
+      ChannelErrorKind? structured;
+      String? accError;
       if (e is PlatformException && e.details is String) {
         final acc = XiaodouSseAccumulator();
         for (final line in (e.details as String).split('\n')) {
@@ -382,31 +421,28 @@ abstract final class XiaodouSender {
           if (tab > 0) acc.pushEvent(line.substring(0, tab), line.substring(tab + 1));
         }
         partial = acc.combinedText;
-        if (acc.structuredKind != null || acc.errorMsg != null) {
-          final merged = ChannelFlow.mergeKind(kind,
-              acc.structuredKind ?? ChannelFlow.classifyNativeError(acc.errorMsg ?? ''));
-          throw XiaodouSendException('小豆发送失败: $s',
-              outcome: s.contains('PRE_') && partial.isEmpty ? TurnOutcome.notSubmitted
-                  : s.contains('POST_') || partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.unknown,
-              kind: merged, partialText: partial);
-        }
+        structured = acc.structuredKind;
+        accError = acc.errorMsg;
       }
+      // 相位:POST_/部分文本/结构错误证据即已提交;PRE_ 仅无证据
+      // 确认未提交;auth 字样只定 kind 不推断三态。
+      final hasPost = RegExp(r'(^|[^A-Z])POST_[A-Z0-9_]+').hasMatch(s);
+      final hasPre = RegExp(r'(^|[^A-Z])PRE_[A-Z0-9_]+').hasMatch(s);
+      final outcome = hasPost || partial.isNotEmpty || structured != null || accError != null
+          ? TurnOutcome.submitted
+          : hasPre
+              ? TurnOutcome.notSubmitted
+              : TurnOutcome.unknown;
+      var mergedKind = kind;
+      if (structured != null) mergedKind = ChannelFlow.mergeKind(mergedKind, structured);
+      if (accError != null) mergedKind = ChannelFlow.mergeKind(mergedKind, ChannelFlow.classifyNativeError(accError));
       if (s.contains('XIAODOU_NEEDS_AUTH')) {
-        // auth 只定 kind,三态由阶段前缀/部分文本定:无相序证据
-        // 不得误判未提交(会放行重发),按 unknown 停。
-        throw XiaodouSendException('小豆登录已失效',
-            outcome: s.contains('PRE_') && partial.isEmpty
-                ? TurnOutcome.notSubmitted
-                : (s.contains('POST_') || partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.unknown),
-            kind: ChannelErrorKind.auth, partialText: partial);
+        throw XiaodouSendException('小豆登录已失效', outcome: outcome,
+            kind: ChannelFlow.mergeKind(ChannelErrorKind.auth, mergedKind), partialText: partial);
       }
-      if (s.contains('PRE_')) {
-        throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
-      }
-      if (s.contains('POST_')) {
-        throw XiaodouSendException('小豆已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind, partialText: partial);
-      }
-      throw XiaodouSendException('小豆发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind, partialText: partial);
+      throw XiaodouSendException(
+          outcome == TurnOutcome.notSubmitted ? '小豆提交前失败: $s' : '小豆发送失败(不重发): $s',
+          outcome: outcome, kind: mergedKind, partialText: partial);
     }
     final acc = XiaodouSseAccumulator();
     for (final (ev, data) in result.events) {
@@ -513,6 +549,9 @@ abstract final class XiaodouSender {
       throw XiaodouSendException('小豆账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
+    var gateEpoch = AccountChannelGate.epoch;
+    String? phaseToken;
+    var phaseSubmitting = false;
     try {
       if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw XiaodouSendException('小豆登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
@@ -524,17 +563,44 @@ abstract final class XiaodouSender {
       if (block != null) {
         throw XiaodouSendException('小豆启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      try {
+        phaseToken = await AntiBanPolicy.beginSendPhase(AccountChannel.xiaodou, account.id);
+      } catch (_) {
+        throw XiaodouSendException('发送相位占位/落盘失败,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      final gateEpoch = AccountChannelGate.epoch;
+      try {
+        await AntiBanPolicy.advanceSendPhase(phaseToken, 'submitting');
+        phaseSubmitting = true;
+      } catch (_) {
+        throw XiaodouSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
+      }
+      gateEpoch = AccountChannelGate.epoch;
       final result = await runZoned(() => sendOnce(account, prompt, transport: transport, pollTransport: pollTransport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw XiaodouSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
       await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
+      try {
+        await AntiBanPolicy.endSendPhase(phaseToken, definite: true);
+      } catch (_) {
+        throw XiaodouSendException('回复已得但相位清日志失败,按已提交停号不重发', outcome: TurnOutcome.submitted, partialText: result);
+      }
       return result;
     } on XiaodouSendException catch (e) {
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
+      final eff = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
+          ? XiaodouSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
+          : e;
+      await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: eff.outcome != TurnOutcome.unknown); } catch (_) {}
+      }
+      throw eff;
+    } catch (_) {
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: !phaseSubmitting); } catch (_) {}
+      }
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

@@ -371,16 +371,38 @@ final accountChannelGateProvider = NotifierProvider<AccountChannelGateController
 );
 
 /// 无 Riverpod 上下文处的门控判定;未加载/无记录一律关(fail-closed)。
+/// 门翻转监听:epoch 变化或渠道由开转关时通知(供 WebView scope
+/// 销毁等生命周期清理)。监听者异常不影响门本身。
+typedef AccountGateFlipListener = void Function(AccountChannel channel, int oldEpoch, int newEpoch, bool stillAllowed);
+
 abstract final class AccountChannelGate {
   static AccountChannelSwitches? _memory;
+  static final _flipListeners = <AccountGateFlipListener>{};
+  static void addFlipListener(AccountGateFlipListener l) => _flipListeners.add(l);
+  static void removeFlipListener(AccountGateFlipListener l) => _flipListeners.remove(l);
+
+  static void _notifyFlip(AccountChannelSwitches? old, AccountChannelSwitches next) {
+    if (old == null || _flipListeners.isEmpty) return;
+    if (old.epoch == next.epoch && AccountChannel.values.every((c) => old.allows(c) == next.allows(c))) return;
+    for (final c in AccountChannel.values) {
+      // epoch 变(关后重开也算)或该渠道转关:旧代际 scope 必须销毁。
+      if (old.epoch != next.epoch || (old.allows(c) && !next.allows(c))) {
+        for (final l in List.of(_flipListeners)) {
+          try { l(c, old.epoch, next.epoch, next.allows(c)); } catch (_) {}
+        }
+      }
+    }
+  }
 
   /// 仅控制器可写内存态;代际单调合并,旧态不得覆盖新代际。
   static void _remember(AccountChannelSwitches s, {bool authoritative = false}) {
+    final old = _memory;
     if (authoritative) {
       final cur = _memory;
       _memory = (cur != null && s.epoch < cur.epoch)
           ? AccountChannelSwitches(master: s.master && cur.master, channels: s.channels.intersection(cur.channels), customOrigins: s.customOrigins.intersection(cur.customOrigins), loaded: s.loaded && cur.loaded, epoch: cur.epoch)
           : s;
+      _notifyFlip(old, _memory!);
       return;
     }
     final cur = _memory;
@@ -394,12 +416,15 @@ abstract final class AccountChannelGate {
             epoch: cur.epoch,
           )
         : s;
+    _notifyFlip(old, _memory!);
   }
 
   @visibleForTesting
   static void rememberForTest(AccountChannelSwitches s) {
     if (!kDebugMode) return; // 测试工厂封死:release 不可注入开态。
+    final old = _memory;
     _memory = s;
+    _notifyFlip(old, s);
   }
 
   static int get epoch => _memory?.epoch ?? 0;

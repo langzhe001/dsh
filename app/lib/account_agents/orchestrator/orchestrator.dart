@@ -58,7 +58,9 @@ class ApprovalRequest {
   final String summary;
   final int expiryMs;
   final bool autoApproveAllowed;
-  /// 同源绑定:入队来源(host/session/channel),decide 须同源。
+  /// 来源标签(host/session/channel),decide 须同标签。
+  /// 诚实标注:标签由调用方自报、未经认证,不是同源证明;
+  /// 本队列为本地骨架,无生产 UI 接线,不得冒充来源隔离。
   final String source;
 
   /// 重启恢复的 pending 参数已脱敏:哈希绑存储值,参数不可执行。
@@ -69,7 +71,10 @@ class ApprovalRequest {
   static String canonicalToolId(String raw) {
     final zh = const {'付款':'payment','转账':'payment','删除文件':'file_delete','执行命令':'command_exec','发送消息':'send_to_recipient','填写密码':'credential_fill'}[raw.trim()];
     if (zh != null) return zh;
-    final n = raw.trim().toLowerCase().replaceAll(RegExp(r'[\s\-./]+'), '_');
+    // camelCase 先拆(sendMessage/deleteFile),再小写归一。
+    final camel = raw.trim().replaceAllMapped(
+        RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]}_${m[2]}');
+    final n = camel.toLowerCase().replaceAll(RegExp(r'[\s\-./\\:]+'), '_');
     return const {
           'pay': 'payment',
           'payments': 'payment',
@@ -95,13 +100,20 @@ class ApprovalRequest {
 
   static String _segmentAlias(String n) {
     final flat = n.replaceAll('_', '');
-    if (flat.contains('wiretransfer') || flat.contains('deletefile') || flat.contains('execcommand')) {
-      return flat.contains('wiretransfer')
-          ? 'payment'
-          : flat.contains('deletefile')
-          ? 'file_delete'
-          : 'command_exec';
+    // 无分隔拼接别名(sendmessage/paynow/rmfile 等)一律归危险类。
+    if (flat.contains('wiretransfer') || flat.contains('makepayment') ||
+        flat.contains('sendpayment') || flat.contains('paynow')) { return 'payment'; }
+    if (flat.contains('deletefile') || flat.contains('removefile') ||
+        flat.contains('erasefile') || flat.contains('unlinkfile')) { return 'file_delete'; }
+    if (flat.contains('execcommand') || flat.contains('runcommand') ||
+        flat.contains('shellcommand') || flat.contains('spawprocess') ||
+        flat.contains('spawnprocess')) { return 'command_exec'; }
+    if (flat.contains('sendmessage') || flat.contains('sendemail') ||
+        flat.contains('sendmail') || flat.contains('postmessage')) {
+      return 'send_to_recipient';
     }
+    if (flat.contains('fillpassword') || flat.contains('fillcredential') ||
+        flat.contains('enterpassword')) { return 'credential_fill'; }
     final seg = n.split('_').toSet();
     if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge'}).isNotEmpty) return 'payment';
     if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy'}).isNotEmpty) return 'file_delete';
@@ -199,8 +211,15 @@ final class ApprovalQueue {
   static Future<void> _pendingPersist = Future<void>.value();
   Future<void> flushPersistence() => _pendingPersist;
 
-  /// 审计条目深拷贝回出,调用方改返回 map 不污染内部别名。
-  List<Map<String, Object?>> get audit => List.unmodifiable([for (final e in _audit) Map<String, Object?>.of(e)]);
+  /// 审计条目深拷贝回出,嵌套 Map/List 一并拷贝,
+  /// 调用方改返回结构不污染内部别名。
+  static Object? _deepCopy(Object? v) => switch (v) {
+        Map m => <String, Object?>{for (final e in m.entries) '${e.key}': _deepCopy(e.value)},
+        List l => [for (final e in l) _deepCopy(e)],
+        _ => v,
+      };
+  List<Map<String, Object?>> get audit =>
+      List.unmodifiable([for (final e in _audit) _deepCopy(e) as Map<String, Object?>]);
 
   Future<void> _persistDecided() async {
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
@@ -225,7 +244,13 @@ final class ApprovalQueue {
     final raw = prefs.getString(_auditKey);
     final onDisk = raw == null || raw.isEmpty
         ? <Map<String, Object?>>[]
-        : [for (final e in jsonDecode(raw) as List) Map<String, Object?>.of((e as Map).cast())];
+        : [
+            for (final e in jsonDecode(raw) as List)
+              if (e is Map && e['id'] is String && e['outcome'] is String)
+                _deepCopy(e) as Map<String, Object?>
+              else
+                throw const FormatException('AUDIT_SCHEMA_INVALID'),
+          ];
     final merged = [...onDisk];
     bool same(Map<String, Object?> e) =>
         e['id'] == entry['id'] && e['outcome'] == entry['outcome'] && e['decidedMs'] == entry['decidedMs'];
@@ -274,7 +299,8 @@ final class ApprovalQueue {
       await _loadPending(prefs);
     } catch (_) {
       await _quarantine(prefs, _pendingKey);
-      _pending.clear();
+      // 不整清内存 pending:损坏只隔离磁盘键并阻断决策,
+      // 未知件与既有待批不连带消失(恢复后仍可拒绝)。
       _corruptBlocked = true;
     }
     try {
@@ -300,6 +326,21 @@ final class ApprovalQueue {
     if (!await prefs.setBool(_corruptKey, true) || prefs.getBool(_corruptKey) != true) {
       throw StateError('APPROVAL_CORRUPT_FLAG_PERSIST_FAILED');
     }
+    // 墓碑打捞:损坏原文里可辨 id 一律记 invalid 墓碑落盘,
+    // 人工恢复清阻断后同 id 不得重入队重放(未知终态 fail-closed)。
+    if (raw != null) {
+      final ids = <String>{
+        for (final m in RegExp(r'"id"\s*:\s*"([^"]+)"').allMatches(raw)) m.group(1)!,
+        if (key == _decidedKey)
+          for (final m in RegExp(r'"([^"]+)"\s*:').allMatches(raw)) m.group(1)!,
+      };
+      var added = false;
+      for (final id in ids) {
+        if (!_decided.containsKey(id)) { _decided[id] = ApprovalOutcome.invalid; added = true; }
+        _pending.remove(id);
+      }
+      if (added) await _persistDecided();
+    }
   }
   /// 人工恢复损坏隔离:核对后清标志,pending/audit 损坏件已隔离不重放。
   Future<void> recoverCorrupt() {
@@ -317,10 +358,25 @@ final class ApprovalQueue {
   Future<void> _loadPending(SharedPreferences prefs) async {
     final pendingRaw = prefs.getString(_pendingKey);
     if (pendingRaw == null || pendingRaw.isEmpty) return;
-    for (final e in jsonDecode(pendingRaw) as List) {
-      final m = (e as Map).cast<String, dynamic>();
+    final decoded = jsonDecode(pendingRaw);
+    if (decoded is! List) throw const FormatException('PENDING_SCHEMA_INVALID');
+    // 先全量校验再提交:一键畸形不半载入、不清既有队列。
+    final parsed = <String, ApprovalRequest>{};
+    for (final e in decoded) {
+      if (e is! Map) throw const FormatException('PENDING_SCHEMA_INVALID');
+      final m = e.cast<String, dynamic>();
       final storedHash = m['argsHash'];
-      if (storedHash is! String || storedHash.isEmpty) throw const FormatException('PENDING_HASH_MISSING');
+      if (storedHash is! String || storedHash.isEmpty ||
+          m['id'] is! String || (m['id'] as String).isEmpty ||
+          m['accountId'] is! String || (m['accountId'] as String).isEmpty ||
+          m['toolId'] is! String || (m['toolId'] as String).isEmpty ||
+          m['args'] is! Map ||
+          m['summary'] is! String ||
+          m['expiryMs'] is! int || (m['expiryMs'] as int) <= 0 ||
+          (m['autoApproveAllowed'] != null && m['autoApproveAllowed'] is! bool) ||
+          (m['source'] != null && (m['source'] is! String || (m['source'] as String).trim().isEmpty))) {
+        throw const FormatException('PENDING_SCHEMA_INVALID');
+      }
       final r = ApprovalRequest._restored(
         id: m['id'] as String,
         accountId: m['accountId'] as String,
@@ -332,10 +388,13 @@ final class ApprovalQueue {
         autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
         source: m['source'] as String? ?? 'local',
       );
-      final prev = _pending[r.id];
+      final prev = parsed[r.id] ?? _pending[r.id];
       if (prev != null && (prev.argsHash != r.argsHash || prev.toolId != r.toolId || prev.accountId != r.accountId)) {
         throw const FormatException('PENDING_DUPLICATE_CONFLICT');
       }
+      parsed[r.id] = r;
+    }
+    for (final r in parsed.values) {
       if (!_decided.containsKey(r.id)) _pending[r.id] = r;
     }
   }
@@ -343,19 +402,32 @@ final class ApprovalQueue {
   Future<void> _loadAuditEntries(SharedPreferences prefs) async {
     final raw = prefs.getString(_auditKey);
     if (raw == null || raw.isEmpty) return;
-    final entries = [for (final e in jsonDecode(raw) as List) Map<String, Object?>.of((e as Map).cast())];
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) throw const FormatException('AUDIT_SCHEMA_INVALID');
+    // 先全量校验再提交:畸形条目不半写 decided/audit 别名。
+    final entries = <Map<String, Object?>>[];
+    final decided = <String, ApprovalOutcome>{};
+    for (final e in decoded) {
+      if (e is! Map) throw const FormatException('AUDIT_SCHEMA_INVALID');
+      final entry = _deepCopy(e) as Map<String, Object?>;
+      final id = entry['id'];
+      final outcome = ApprovalOutcome.values.where((o) => o.name == entry['outcome']).firstOrNull;
+      if (id is! String || id.isEmpty || outcome == null ||
+          entry['accountId'] is! String || entry['toolId'] is! String || entry['argsHash'] is! String) {
+        throw const FormatException('AUDIT_SCHEMA_INVALID');
+      }
+      if ((_decided.containsKey(id) && _decided[id] != outcome) ||
+          (decided.containsKey(id) && decided[id] != outcome)) {
+        throw const FormatException('AUDIT_CONFLICT');
+      }
+      entries.add(entry);
+      decided[id] = outcome;
+    }
     _audit
       ..clear()
       ..addAll(entries);
-    for (final e in entries) {
-      final id = e['id'];
-      final outcome = ApprovalOutcome.values.where((o) => o.name == e['outcome']).firstOrNull;
-      if (id is! String || id.isEmpty || outcome == null ||
-          e['accountId'] is! String || e['toolId'] is! String || e['argsHash'] is! String) {
-        throw const FormatException('AUDIT_SCHEMA_INVALID');
-      }
-      if (_decided.containsKey(id) && _decided[id] != outcome) throw const FormatException('AUDIT_CONFLICT');
-      _decided[id] = outcome;
+    _decided.addAll(decided);
+    for (final id in decided.keys) {
       _pending.remove(id);
     }
   }
@@ -418,13 +490,24 @@ final class ApprovalQueue {
   Future<bool> enqueue(ApprovalRequest r) {
     final run = _lock.then((_) async {
       if (!_loaded) await _loadAuditLocked(); // 先合并磁盘 pending/audit,不覆盖
-      if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0 || r.source.trim().isEmpty) return false;
-      if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
-      try {
-        jsonEncode(r.args);
-      } catch (_) {
+      if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty ||
+          r.summary.trim().isEmpty || r.expiryMs <= 0 || r.source.trim().isEmpty) {
         return false;
       }
+      if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
+      // 嵌套参数须纯 JSON 形态:未知哨兵/Set/非有限数/非字符串键
+      // 一律拒绝,不落盘成不可恢复的待批。
+      bool jsonLike(Object? v, int depth) {
+        if (depth > 32) return false;
+        return switch (v) {
+          null || bool _ || String _ => true,
+          num n => n.isFinite,
+          List l => l.every((e) => jsonLike(e, depth + 1)),
+          Map m => m.entries.every((e) => e.key is String && jsonLike(e.value, depth + 1)),
+          _ => false,
+        };
+      }
+      if (!jsonLike(r.args, 0)) return false;
       _pending[r.id] = r;
       try {
         await _persistPending();
@@ -449,7 +532,7 @@ final class ApprovalQueue {
     required String argsHash,
     required int nowMs,
     required bool approved,
-    String source = 'local',
+    String source = '',
   }) {
     final run = _lock.then(
       (_) =>
@@ -467,7 +550,7 @@ final class ApprovalQueue {
     required String argsHash,
     required int nowMs,
     required bool approved,
-    String source = 'local',
+    String source = '',
   }) async {
     if (!_loaded) await _loadAuditLocked();
     // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
@@ -477,11 +560,17 @@ final class ApprovalQueue {
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.expiryMs <= nowMs) {
+      // 过期终态写墓碑:同 id 不得重入队重放。
+      _decided[id] = ApprovalOutcome.invalid;
       _pending.remove(id);
+      await _persistDecided();
       await _persistPending();
       return ApprovalOutcome.invalid;
     }
-    if (r.accountId != accountId || r.toolId != ApprovalRequest.canonicalToolId(toolId) || r.argsHash != argsHash || r.source != source) {
+    // 来源标签须显式同值;省略(source='')只许旧 local 队列,
+    // 不得凭默认标签决定他源待批(标签非认证,见 source 注释)。
+    final sourceOk = source.isEmpty ? r.source == 'local' : r.source == source;
+    if (r.accountId != accountId || r.toolId != ApprovalRequest.canonicalToolId(toolId) || r.argsHash != argsHash || !sourceOk) {
       return ApprovalOutcome.invalid;
     }
     // 脱敏恢复的 pending 参数不可见:只许拒绝,批准 invalid 不消费。
@@ -498,22 +587,28 @@ final class ApprovalQueue {
 
   /// 自动批准:neverAutoApprove/未声明可自动/过期一律 invalid,
   /// 且不消费 pending,留给人工决策。
-  Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs, String source = 'local'}) {
+  Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs, String source = ''}) {
     final run = _lock.then((_) => _tryAutoLocked(id, nowMs: nowMs, source: source));
     _lock = run.then((_) {}, onError: (_) {});
     _pendingPersist = run.then((_) {}, onError: (_) {});
     return run;
   }
 
-  Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs, String source = 'local'}) async {
+  Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs, String source = ''}) async {
     if (!_loaded) await _loadAuditLocked();
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
     if (_corruptBlocked) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
-    if (r.expiryMs <= nowMs) { _pending.remove(id); await _persistPending(); return ApprovalOutcome.invalid; }
-    if (r.source != source ||
+    if (r.expiryMs <= nowMs) {
+      _decided[id] = ApprovalOutcome.invalid;
+      _pending.remove(id);
+      await _persistDecided();
+      await _persistPending();
+      return ApprovalOutcome.invalid;
+    }
+    if (!(source.isEmpty ? r.source == 'local' : r.source == source) ||
         r.neverAutoApprove ||
         !r.autoApproveAllowed ||
         !_autoRegistered(r.toolId, nowMs) ||
@@ -669,12 +764,20 @@ abstract final class Orchestrator {
           if (ch == AccountChannel.custom) {
             AccountChannelGate.requireCustomOrigin(t.member.account?.customSiteOrigin);
           }
+          // 兄占位:同渠道额度抓取/未决发送相位/隔离在飞拒发,
+          // 不与抓取或未知提交并发撞同渠道。
+          if (AntiBanPolicy.isQuotaBusyChannel(ch) ||
+              AntiBanPolicy.hasUnresolvedSendPhase(ch) ||
+              AntiBanPolicy.isQuarantined(ch)) {
+            throw StateError('DISPATCH_CHANNEL_PLACEHOLDER_BUSY:${ch.name}');
+          }
         }
         final text = await MemberExecutorRegistry.dispatch(
           t.id,
           t.member.kind,
           prompt,
           reservation: t.reservation,
+          channel: t.member.kind == MemberKind.accountChannel ? ch : null,
         );
         return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: 'submitted', kind: null, cvmFallback: false);
       } catch (e) {

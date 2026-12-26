@@ -147,7 +147,10 @@ abstract final class QuotaFetch {
     QuotaTransport? transport,
     int? nowMs,
   }) {
-    final snap = '${account.channel.name}|${account.authSource.name}|${account.hasProxy}';
+    // 占位快照含全部排除字段:快照不符不 join 第一路结果绕排除。
+    final snap = '${account.channel.name}|${account.authSource.name}|${account.hasProxy}'
+        '|${account.authenticated}|${account.needsAuth}|${account.enabled}'
+        '|${account.authCookieExact}|${account.riskAcknowledgedMs > 0}';
     final running = _inFlight[account.id];
     if (running != null) {
       if (_inFlightSnap[account.id] == snap) return running;
@@ -155,14 +158,15 @@ abstract final class QuotaFetch {
       return running.then((_) => syncQuota(store, account, transport: transport, nowMs: nowMs),
           onError: (_) => syncQuota(store, account, transport: transport, nowMs: nowMs));
     }
-    if (!AntiBanPolicy.beginQuotaFetch(account.id, channel: account.channel)) {
+    final quotaToken = AntiBanPolicy.beginQuotaFetchToken(account.id, channel: account.channel);
+    if (quotaToken == null) {
       return Future.error(StateError('额度抓取同账号/同渠道并发拒绝'));
     }
     final Future<int?> future;
     try {
       future = _syncQuota(store, account, transport: transport, nowMs: nowMs);
     } catch (_) {
-      AntiBanPolicy.endQuotaFetch(account.id); // 同步抛清锁,不留渠道/账号锁
+      AntiBanPolicy.endQuotaFetchToken(account.id, quotaToken); // 同步抛清锁,不留渠道/账号锁
       rethrow;
     }
     _inFlight[account.id] = future;
@@ -172,7 +176,7 @@ abstract final class QuotaFetch {
         _inFlight.remove(account.id);
         _inFlightSnap.remove(account.id);
       }
-      AntiBanPolicy.endQuotaFetch(account.id);
+      AntiBanPolicy.endQuotaFetchToken(account.id, quotaToken);
     });
   }
 
@@ -232,9 +236,11 @@ abstract final class QuotaFetch {
       await _clearQuota(store, stored, clearNow);
       throw StateError('额度抓取时钟异常,拒绝');
     }
-    if (stored.busyUntilMs > now) {
-      // busy 只停抓不清额度:发送中刷额度不得把已知额度清未知。
-      throw StateError('账号忙碌中,额度抓取停抓不撞风控');
+    if (stored.busyUntilMs > now ||
+        allAccounts.any((a) => a.channel == stored.channel && a.id != stored.id && a.busyUntilMs > now)) {
+      // 本号/兄号发送中只停抓不清额度:同渠道发送与抓取不并发
+      // 撞风控,也不把已知额度清未知。
+      throw StateError('账号/同渠道兄号忙碌中,额度抓取停抓不撞风控');
     }
     if (stored.cooldownUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
       await _clearQuota(store, stored, now);
@@ -279,6 +285,7 @@ abstract final class QuotaFetch {
         freshAll.any((a) => a.channel == stored.channel && a.id != stored.id && (a.needsAuth || a.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch)) ||
         fresh.authSource != AuthSource.verified || !fresh.authCookieExact ||
         fresh.busyUntilMs > DateTime.now().millisecondsSinceEpoch ||
+        freshAll.any((a) => a.channel == stored.channel && a.id != stored.id && a.busyUntilMs > DateTime.now().millisecondsSinceEpoch) ||
         !fresh.authenticated ||
         fresh.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch ||
         AntiBanPolicy.isQuarantined(stored.channel)) {

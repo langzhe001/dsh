@@ -74,6 +74,7 @@ String mergeHarkPlaceholder(String base, String pending) {
   if (base.isEmpty) return pending;
   if (base == pending) return base;
   if (pending.startsWith(base)) return pending;
+  if (base.length >= 2 && pending.contains(base)) return pending; // pending 为含 base 的完整串,不重复拼
   if (pending.length > 1 && (base.startsWith(pending) || base.endsWith(pending))) return base;
   if (pending.length >= 3 && base.contains(pending)) return base;
   for (var k = pending.length - 1; k > 0; k--) {
@@ -97,7 +98,19 @@ abstract final class HarkSender {
   }) async {
     ChannelFlow.requireVerifiedSend(account);
     final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
-    void gateStep() { if (Zone.current[#accountGateEpoch] != null) AccountChannelGate.requireEpoch(AccountChannel.hark, epoch0); }
+    var submittedPhase = false;
+    void gateStep() {
+      if (Zone.current[#accountGateEpoch] == null) return;
+      try {
+        AccountChannelGate.requireEpoch(AccountChannel.hark, epoch0);
+      } on AccountGateClosedException {
+        // 门翻转带三态抛:提交前 notSubmitted,提交后 unknown 持久
+        // 停号,不绕 persistStop 也不回退重发。
+        throw HarkSendException('Hark 发送期间渠道门翻转',
+            outcome: submittedPhase ? TurnOutcome.unknown : TurnOutcome.notSubmitted,
+            kind: ChannelErrorKind.unknown);
+      }
+    }
     gateStep();
     final t = transport ?? AccountProfileStoreBridge.harkRequest;
     final tz = (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone!;
@@ -146,6 +159,7 @@ abstract final class HarkSender {
       'responseMessageId': responseId,
     });
     gateStep();
+    submittedPhase = true;
     int sendStatus;
     String sendBody;
     try {
@@ -157,12 +171,15 @@ abstract final class HarkSender {
         body: body,
       );
     } catch (e) {
-      // 原生 needs-auth 在提交前核查抛出=确认未提交;其余 POST
-      // 已发出结果未知按已提交对待,禁止重发/DOM 回退。429 分类保留。
-      final kind = ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e');
+      // POST 相 auth 不推断未提交:auth 类只定 kind,只有原生显式
+      // PRE_ 相位码才证明未发出;其余一律 unknown 禁重发/DOM 回退。
+      final code = e is PlatformException ? e.code : '$e';
+      final kind = ChannelFlow.classifyNativeError(code);
+      final preOnly = RegExp(r'(^|[^A-Z])PRE_[A-Z0-9_]+').hasMatch(code) &&
+          !RegExp(r'(^|[^A-Z])POST_[A-Z0-9_]+').hasMatch(code);
       throw HarkSendException(
         'Hark 发送请求失败: $e',
-        outcome: kind == ChannelErrorKind.auth ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
+        outcome: preOnly ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
         kind: kind,
       );
     }
@@ -195,14 +212,15 @@ abstract final class HarkSender {
         // 已提交阶段:auth/429/风控停号如实抛 submitted 落盘冷却,
         // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
         if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
-          throw HarkSendException(e.message, outcome: e.outcome, kind: e.kind,
+          // 提交后 PRE/auth 不吞不降:轮询阶段一律 submitted 落盘。
+          throw HarkSendException(e.message, outcome: TurnOutcome.submitted, kind: e.kind,
               partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId));
         }
       }
       final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId);
       // 稳定终态:终态/未知标记稳定 3 轮;streaming=true 标记卡死时
       // 文本稳定 6 轮也收尾,不等到超时把完整回复降 partial。
-      final needStable = streaming == true ? 6 : 3;
+      final needStable = streaming == false ? 3 : 6; // 未知标记同流式:稳定截断不冒充完整
       if (!pollOk) {
         settled = 0; // 畸形/失败轮询不凑 settled
       } else if (text.isNotEmpty && text == lastText) {
@@ -223,7 +241,7 @@ abstract final class HarkSender {
     } on HarkSendException {
       rethrow;
     } on AccountGateClosedException {
-      rethrow;
+      throw HarkSendException('Hark 渠道门关闭', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.unknown);
     } catch (e) {
       // 原生 HARK_NEEDS_AUTH/429 等码不得改写成 network 吞掉停号。
       final kind = ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e');
@@ -263,14 +281,22 @@ abstract final class HarkSender {
     Map<String, int>? seenFrameCounts,
     bool requireSnapshot = false,
   }) async {
-    final (status, body) = await _get(t, a, '$_api/sync/poll', {
+    final (int, String) pollResp;
+    try {
+      pollResp = await _get(t, a, '$_api/sync/poll', {
       'conversationId': cid,
       'manager': managerId,
       'v': '2',
       'mode': 'in_tab',
       'dial': 'initial',
-      'first': '1',
-    });
+        'first': '1',
+      });
+    } on HarkSendException catch (e) {
+      // 轮询相位定三态:_get 的 notSubmitted 不得在提交后外泄。
+      throw HarkSendException(e.message,
+          outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: e.kind);
+    }
+    final (status, body) = pollResp;
     if (status == 401 || status == 403) {
       final kind = ChannelFlow.classifyResponse(status, body);
       throw HarkSendException('Hark 登录已过期或被风控拦截',
@@ -345,6 +371,12 @@ abstract final class HarkSender {
           if (f['isStreaming'] != null && f['isStreaming'] is! bool) return false;
           final val = p['value'] ?? p['message'];
           if (val is Map && val['id'] != null && val['id'].toString().trim().isNotEmpty && val['id'].toString().trim() != pid) return false; // 空 id 复用 patch id
+          if (val is Map) {
+            for (final k in ['content', 'text', 'message', 'delta', 'role']) {
+              if (val[k] != null && val[k] is! String) return false;
+            }
+            if (val['isStreaming'] != null && val['isStreaming'] is! bool) return false;
+          }
         }
       } else {
         throw HarkSendException('Hark 未知帧 type', outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.protocolChanged);
@@ -357,7 +389,7 @@ abstract final class HarkSender {
     // delta 帧(累计表增长)不误杀,整表重放不双计。
     final inThisPoll = <String, int>{};
     for (final v in parsed) {
-      final key = jsonEncode(v);
+      final key = _canonicalJson(v); // 重打包键序不同仍同指纹,不双计 delta
       final occurrence = (inThisPoll[key] = (inThisPoll[key] ?? 0) + 1);
       if (seenFrameCounts != null && occurrence <= (seenFrameCounts[key] ?? 0)) continue;
       _applyFrame(v, messages);
@@ -368,6 +400,16 @@ abstract final class HarkSender {
       });
     }
     return true;
+  }
+
+  static String _canonicalJson(Object? v) {
+    if (v is Map) {
+      final keys = v.keys.map((e) => '$e').toList()..sort();
+      return '{${keys.map((k) => '${jsonEncode(k)}:${_canonicalJson(v[k])}').join(',')}}';
+    }
+    if (v is List) return '[${v.map(_canonicalJson).join(',')}]';
+    if (v is num && v == v.roundToDouble()) return '${v.toInt()}';
+    return jsonEncode(v);
   }
 
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m, {bool baseSeen = false}) {
@@ -385,8 +427,9 @@ abstract final class HarkSender {
     final prev = messages[mid];
     final roleIn = m['role']?.toString() ?? '';
     if (prev != null && prev.isFinal) {
-      // final 吸收:snapshot/entry 迟到全文与 streaming 标记一律不改写。
-      if (roleIn.isNotEmpty) prev.role = roleIn;
+      // final 吸收:迟到全文/streaming/角色一律不改写终态,
+      // 角色仅在占位未定角色时补齐。
+      if (prev.role.isEmpty && roleIn.isNotEmpty) prev.role = roleIn;
       prev.placeholder = false;
       return;
     }
@@ -473,8 +516,8 @@ abstract final class HarkSender {
                 messages[id] = existing;
               }
               if (existing != null && existing.isFinal) {
-                // final 吸收:迟到 delta/全文/streaming=true 不改写终态。
-                if (fields['role'] is String && (fields['role'] as String).isNotEmpty) {
+                // final 吸收:迟到 delta/全文/streaming/角色不改写终态。
+                if (existing.role.isEmpty && fields['role'] is String && (fields['role'] as String).isNotEmpty) {
                   existing.role = fields['role'] as String;
                 }
               } else if (existing != null) {
@@ -552,6 +595,8 @@ abstract final class HarkSender {
     }
     // direct 占位未终态不独占:别的新 assistant 终态可先认,
     // 占位本身留作兜底候选(delta-only 无 entry 靠稳定轮数收尾)。
+    // 候选取最完整者:终态最长优先,其次未知/流式最长,不认首到截断段。
+    (String, bool?)? finalCandidate;
     (String, bool?)? streamingCandidate;
     for (final e in messages.entries) {
       final m = e.value;
@@ -559,9 +604,14 @@ abstract final class HarkSender {
       // 基线已有 id 一律不认(别端续写防冒充);新 id 本身即本轮证据。
       final eligible = m.role == 'assistant' || (m.placeholder && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
       if (!eligible) continue;
-      if (m.streaming != true) return (m.content.trim(), m.streaming);
-      streamingCandidate ??= (m.content.trim(), m.streaming);
+      final cand = (m.content.trim(), m.streaming);
+      if (m.streaming == false) {
+        if (finalCandidate == null || cand.$1.length > finalCandidate.$1.length) finalCandidate = cand;
+      } else if (streamingCandidate == null || cand.$1.length > streamingCandidate.$1.length) {
+        streamingCandidate = cand;
+      }
     }
+    if (finalCandidate != null) return finalCandidate;
     if (streamingCandidate != null) return streamingCandidate;
     if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty) {
       return (direct.content.trim(), direct.streaming);
@@ -596,6 +646,9 @@ abstract final class HarkSender {
       throw HarkSendException('Hark 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
+    var gateEpoch = AccountChannelGate.epoch;
+    String? phaseToken;
+    var phaseSubmitting = false;
     try {
       if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw HarkSendException('Hark 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
@@ -607,18 +660,45 @@ abstract final class HarkSender {
       if (block != null) {
         throw HarkSendException('Hark 启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
       }
+      try {
+        phaseToken = await AntiBanPolicy.beginSendPhase(AccountChannel.hark, account.id);
+      } catch (_) {
+        throw HarkSendException('发送相位占位/落盘失败,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      final gateEpoch = AccountChannelGate.epoch;
+      try {
+        await AntiBanPolicy.advanceSendPhase(phaseToken, 'submitting');
+        phaseSubmitting = true;
+      } catch (_) {
+        throw HarkSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
+      }
+      gateEpoch = AccountChannelGate.epoch;
       final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw HarkSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
       await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
+      try {
+        await AntiBanPolicy.endSendPhase(phaseToken, definite: true);
+      } catch (_) {
+        throw HarkSendException('回复已得但相位清日志失败,按已提交停号不重发', outcome: TurnOutcome.submitted, partialText: result);
+      }
       return result;
     } on HarkSendException catch (e) {
-      // 错误生产者:auth/banned->NeedsAuth,429/风控->冷却,协议->停用。
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
+      // 门翻转后未提交结论失效按 unknown 停;错误生产者落盘停号。
+      final eff = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
+          ? HarkSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
+          : e;
+      await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: eff.outcome != TurnOutcome.unknown); } catch (_) {}
+      }
+      throw eff;
+    } catch (_) {
+      if (phaseToken != null) {
+        try { await AntiBanPolicy.endSendPhase(phaseToken, definite: !phaseSubmitting); } catch (_) {}
+      }
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

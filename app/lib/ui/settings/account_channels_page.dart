@@ -463,10 +463,14 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
               footer: const Text('停号隔离持久保留防换号续打。人工核对账号状态/审批后才可恢复,恢复后仍须满足冷却/认证/额度门。'),
               children: [
                 ListTile(
-                  title: const Text('人工确认恢复隔离'),
+                  title: Text('人工确认恢复本渠道隔离(${AntiBanPolicy.quarantineTokenCount(c)} 个令牌)'),
+                  subtitle: const Text('只清本渠道,他渠道隔离不动;恢复后仍须满足冷却/认证/额度门'),
                   onTap: () => unawaited(_guard(() async {
                     await AntiBanPolicy.recoverQuarantine(c);
-                    _snack('隔离已人工恢复');
+                    // 如实核实:仍隔离不得谎报已恢复。
+                    _snack(AntiBanPolicy.isQuarantined(c)
+                        ? '本渠道仍隔离(${AntiBanPolicy.quarantineTokenCount(c)} 个令牌),未恢复'
+                        : '本渠道隔离已人工恢复(他渠道隔离不受影响)');
                   })),
                 ),
               ],
@@ -661,19 +665,20 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
 
 /// 隔离 profile 登录面:原生 PlatformView 绑 profile,导航白名单;
 /// 登录后点「确认登录态」捕获 cookie(原生加密,只回掩码)并置认证。
-class AccountLoginPage extends StatefulWidget {
+class AccountLoginPage extends ConsumerStatefulWidget {
   const AccountLoginPage({super.key, required this.account});
   final AccountRecord account;
 
   @override
-  State<AccountLoginPage> createState() => _AccountLoginPageState();
+  ConsumerState<AccountLoginPage> createState() => _AccountLoginPageState();
 }
 
-class _AccountLoginPageState extends State<AccountLoginPage> {
+class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
   final _store = AccountStore();
   String? _error;
   Map<String, Object?>? _params;
   bool _busy = false;
+  int _epochAtPrepare = -1;
 
   @override
   void initState() {
@@ -681,13 +686,29 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
     unawaited(_prepare());
   }
 
+  @override
+  void dispose() {
+    // 生命周期销毁:离页即摘 login scope 并通知原生销毁 WebView,
+    // 不留活面在后台继续加载/持有会话。
+    unawaited(AccountProfileStoreBridge.destroyLoginView(widget.account));
+    super.dispose();
+  }
+
   Future<void> _prepare() async {
+    final epoch0 = AccountChannelGate.epoch;
     try {
       if (!await AccountProfileStoreBridge.isSupported()) {
         throw StateError('本机 WebView 不支持多 profile,隔离登录不可用(不共享 profile 兜底)');
       }
       await AccountProfileStoreBridge.create(widget.account);
+      if (!mounted || AccountChannelGate.epoch != epoch0 ||
+          !AccountChannelGate.allows(widget.account.channel)) {
+        await AccountProfileStoreBridge.destroyLoginView(widget.account);
+        if (mounted) setState(() => _error = '渠道门已关闭/翻转,登录面已销毁');
+        return;
+      }
       final params = AccountProfileStoreBridge.loginViewParams(widget.account);
+      _epochAtPrepare = epoch0;
       if (mounted) setState(() => _params = params);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
@@ -750,6 +771,14 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
 
   @override
   Widget build(BuildContext context) {
+    final switches = ref.watch(accountChannelGateProvider);
+    final gateOk = switches.allows(widget.account.channel) &&
+        (_params == null || switches.epoch == _epochAtPrepare);
+    if (!gateOk && _params != null) {
+      // 门关/翻转:立即摘面并销毁 scope,旧代际登录面不续活。
+      _params = null;
+      unawaited(AccountProfileStoreBridge.destroyLoginView(widget.account));
+    }
     return Scaffold(
       appBar: AppBar(
         title: Text('登录 · ${widget.account.label}'),
@@ -760,7 +789,11 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           ),
         ],
       ),
-      body: _error != null
+      body: !gateOk
+          ? const Center(
+              child: Padding(padding: EdgeInsets.all(24), child: Text('渠道门已关闭/翻转,登录面已销毁;请回列表重新打开开关后再登录')),
+            )
+          : _error != null
           ? Center(
               child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!)),
             )

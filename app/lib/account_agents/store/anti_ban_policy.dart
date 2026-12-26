@@ -32,6 +32,8 @@ abstract final class AntiBanPolicy {
   static const maxJitterMs = 1500;
   static const maxConcurrentPerAccount = 1;
   static final _reservations = <String, AccountReservation>{};
+  static final _reservationChannels = <String, AccountChannel>{}; // accountId->渠道(兄占位互斥)
+  static bool hasReservationForChannel(AccountChannel c) => _reservationChannels.values.contains(c);
 
   /// 停号落盘失败的渠道级内存隔离:落盘成功前整渠道停选,
   /// 防换号续打;落盘成功后移除由持久状态接管。
@@ -39,6 +41,9 @@ abstract final class AntiBanPolicy {
   static final _activeQuarantineTokens = <String>{};
   static const _quarantineKey = 'account_agents.quarantine.v1';
   static bool isQuarantined(AccountChannel c) => (_quarantinedChannels[c]?.isNotEmpty ?? false);
+  static int quarantineTokenCount(AccountChannel c) => _quarantinedChannels[c]?.length ?? 0;
+  static bool hasActiveQuarantine(AccountChannel c) =>
+      (_quarantinedChannels[c] ?? const <String>{}).any(_activeQuarantineTokens.contains);
   static bool _quarantineLoaded = false;
   static bool _transientQuarantine = false;
 
@@ -101,8 +106,8 @@ abstract final class AntiBanPolicy {
       await _persistQuarantine();
     } catch (_) {
       // 落盘失败恢复内存隔离:磁盘仍隔离时内存不得先放行。
+      // 不得恢复为活跃令牌:清隔离失败变活跃砖,人工恢复也清不掉。
       (_quarantinedChannels[c] ??= {}).add(token);
-      _activeQuarantineTokens.add(token);
       rethrow;
     }
   });
@@ -131,6 +136,144 @@ abstract final class AntiBanPolicy {
   /// 重启后仍隔离,不因记录损坏静默放行。
   static Future<void> loadQuarantine() => _serializedQuarantine(_loadQuarantineLocked);
 
+  // 发送相位持久日志(Hark 等三态渠道提交前未知隔离支撑):
+  // begin(preSubmit) 落盘后才可进提交段,advance(submitting)
+  // 必须在真正提交网络请求前落盘。进程死后重启 load:
+  // preSubmit 残留=确定未提交,只清日志不隔离;
+  // submitting/unknown 残留=可能已提交,逐令牌转本渠道隔离,
+  // 人工核对后 recover,不自动重发、不清他渠道。
+  static const _sendPhaseKey = 'account_agents.send_phase.v1';
+  static final _sendPhases = <String, ({AccountChannel channel, String accountId, String phase})>{};
+  static bool hasUnresolvedSendPhase(AccountChannel c) =>
+      _sendPhases.values.any((e) => e.channel == c && e.phase != 'preSubmit');
+  static bool hasSendPhaseFor(String accountId) => _sendPhases.values.any((e) => e.accountId == accountId);
+
+  static Future<void> _persistSendPhases() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encoded = jsonEncode({
+      for (final e in _sendPhases.entries)
+        e.key: {'channel': e.value.channel.name, 'accountId': e.value.accountId, 'phase': e.value.phase},
+    });
+    if (!await prefs.setString(_sendPhaseKey, encoded) || prefs.getString(_sendPhaseKey) != encoded) {
+      throw StateError('SEND_PHASE_PERSIST_FAILED');
+    }
+  }
+
+  /// 开始一轮发送相位;落盘失败抛错,调用方不得提交。
+  /// 同账号已有相位(重复占位)拒绝,防双发。
+  static Future<String> beginSendPhase(AccountChannel c, String accountId) =>
+      _serializedQuarantine(() async {
+        await _loadQuarantineLocked();
+        if (isQuarantined(c)) throw StateError('SEND_PHASE_QUARANTINED');
+        if (hasSendPhaseFor(accountId) ||
+            _sendPhases.values.any((e) => e.channel == c)) {
+          throw StateError('SEND_PHASE_DUPLICATE'); // 同渠道兄账号相位在飞也不得双发
+        }
+        final token = _newToken();
+        _sendPhases[token] = (channel: c, accountId: accountId, phase: 'preSubmit');
+        try {
+          await _persistSendPhases();
+        } catch (_) {
+          _sendPhases.remove(token);
+          rethrow;
+        }
+        return token;
+      });
+
+  /// 相位推进(preSubmit->submitting->unknown),落盘成功才算数;
+  /// 推进失败抛错,调用方须按未知已提交停号隔离,不得继续提交。
+  static Future<void> advanceSendPhase(String token, String phase) =>
+      _serializedQuarantine(() async {
+        final cur = _sendPhases[token];
+        if (cur == null) throw StateError('SEND_PHASE_UNKNOWN_TOKEN');
+        if (!const {'preSubmit', 'submitting', 'unknown'}.contains(phase)) {
+          throw ArgumentError('SEND_PHASE_INVALID');
+        }
+        // 相位只进不退:submitting 不得退回 preSubmit 抹未知。
+        const rank = {'preSubmit': 0, 'submitting': 1, 'unknown': 2};
+        if (rank[phase]! < rank[cur.phase]!) throw StateError('SEND_PHASE_REGRESS');
+        _sendPhases[token] = (channel: cur.channel, accountId: cur.accountId, phase: phase);
+        try {
+          await _persistSendPhases();
+        } catch (_) {
+          _sendPhases[token] = cur;
+          rethrow;
+        }
+      });
+
+  /// 结束相位:definite=true(确定未提交/确定已受理且已处置)
+  /// 清日志;definite=false(未知)逐令牌转本渠道隔离后清日志。
+  /// 任一步落盘失败抛错且隔离/日志保留 fail-closed。
+  static Future<void> endSendPhase(String token, {required bool definite}) =>
+      _serializedQuarantine(() async {
+        final cur = _sendPhases[token];
+        if (cur == null) return;
+        if (!definite) {
+          (_quarantinedChannels[cur.channel] ??= {}).add(token);
+          await _persistQuarantine(); // 先隔离落盘,再清日志
+        }
+        _sendPhases.remove(token);
+        try {
+          await _persistSendPhases();
+        } catch (_) {
+          _sendPhases[token] = cur; // 日志保留,重启再转隔离
+          rethrow;
+        }
+      });
+
+  /// 重启残留相位处置(仅 load 时,本进程在飞相位不误转)。
+  static Future<void> _recoverSendPhasesLocked(SharedPreferences prefs) async {
+    String? raw;
+    try { raw = prefs.getString(_sendPhaseKey); } catch (_) { raw = ''; }
+    if (raw == null || raw.isEmpty) {
+      if (raw != null && raw.isEmpty) {
+        // 空记录=损坏:未知渠道,全渠道隔离(与隔离损坏同口径)。
+        for (final c in AccountChannel.values) {
+          (_quarantinedChannels[c] ??= {}).add('corrupt-send-phase-record');
+        }
+        await _persistQuarantine();
+      }
+      return;
+    }
+    var corrupt = false;
+    final leftover = <String, ({AccountChannel channel, String accountId, String phase})>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        corrupt = true;
+      } else {
+        for (final e in decoded.entries) {
+          final v = e.value;
+          final channel = v is Map
+              ? AccountChannel.values.where((c) => c.name == v['channel']).firstOrNull
+              : null;
+          if (channel == null || v is! Map || v['accountId'] is! String ||
+              !const {'preSubmit', 'submitting', 'unknown'}.contains(v['phase'])) {
+            corrupt = true;
+            continue;
+          }
+          leftover['${e.key}'] = (channel: channel, accountId: v['accountId'] as String, phase: v['phase'] as String);
+        }
+      }
+    } catch (_) {
+      corrupt = true;
+    }
+    if (corrupt) {
+      for (final c in AccountChannel.values) {
+        (_quarantinedChannels[c] ??= {}).add('corrupt-send-phase-record');
+      }
+    }
+    // submitting/unknown 逐令牌转本渠道隔离;preSubmit 确定未提交只清。
+    for (final e in leftover.entries) {
+      if (e.value.phase != 'preSubmit') {
+        (_quarantinedChannels[e.value.channel] ??= {}).add(e.key);
+      }
+    }
+    await _persistQuarantine(); // 隔离先落盘
+    _sendPhases.clear();
+    await _persistSendPhases(); // 再清日志;失败重启重转,不丢隔离
+  }
+
   static Future<void> _loadQuarantineLocked() async {
     if (_quarantineLoaded) return;
     final SharedPreferences prefs;
@@ -154,9 +297,10 @@ abstract final class AntiBanPolicy {
           if (_quarantinedChannels[c]?.isEmpty ?? false) _quarantinedChannels.remove(c);
         }
       }
+      await _recoverSendPhasesLocked(prefs);
       _quarantineLoaded = true; return;
     }
-    if (raw.isEmpty) { for (final c in AccountChannel.values) { (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record'); } await _persistQuarantine(); _quarantineLoaded = true; return; }
+    if (raw.isEmpty) { for (final c in AccountChannel.values) { (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record'); } await _persistQuarantine(); await _recoverSendPhasesLocked(prefs); _quarantineLoaded = true; return; }
     var corrupt = false;
     try {
       final decoded = jsonDecode(raw);
@@ -192,11 +336,28 @@ abstract final class AntiBanPolicy {
       }
       await _persistQuarantine();
     }
+    await _recoverSendPhasesLocked(prefs);
     _quarantineLoaded = true;
   }
 
-  /// 人工确认恢复:整渠道隔离清除(孤儿/损坏令牌出口)。
-  static Future<void> recoverQuarantine(AccountChannel c) => clearQuarantineChannel(c);
+  /// 人工确认恢复:只清本渠道全部隔离令牌(含活跃/孤儿/损坏,
+  /// 人工核对即出口,不留活跃砖),他渠道令牌一律不动。
+  /// 落盘失败回滚内存隔离并抛错,UI 不得谎报已恢复。
+  static Future<void> recoverQuarantine(AccountChannel c) => _serializedQuarantine(() async {
+    await _loadQuarantineLocked();
+    final removed = {...?_quarantinedChannels[c]};
+    if (removed.isEmpty) return;
+    final wasActive = removed.intersection(_activeQuarantineTokens);
+    _quarantinedChannels.remove(c);
+    _activeQuarantineTokens.removeAll(removed);
+    try {
+      await _persistQuarantine();
+    } catch (_) {
+      (_quarantinedChannels[c] ??= {}).addAll(removed);
+      _activeQuarantineTokens.addAll(wasActive);
+      rethrow;
+    }
+  });
 
   static final _inFlightTokens = <String>{};
   static void beginInFlight(String token) => _inFlightTokens.add(token);
@@ -204,6 +365,7 @@ abstract final class AntiBanPolicy {
   static void _pruneReservations(int nowMs) {
     // 在飞令牌不随 TTL 过期:慢流 >11min 不得双发同号。
     _reservations.removeWhere((_, r) => r.expiresMs <= nowMs && !_inFlightTokens.contains(r.token));
+    _reservationChannels.removeWhere((id, _) => !_reservations.containsKey(id));
     _claimedTokens.removeWhere((t, exp) => exp <= nowMs && !_inFlightTokens.contains(t) &&
         !_reservations.values.any((r) => r.token == t));
   }
@@ -216,11 +378,16 @@ abstract final class AntiBanPolicy {
   /// 并发预留:同步原子占号,同账号第二路 pick 必落空/另选。
   static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 660000}) {
     _pruneReservations(nowMs);
-    if (_reservations.containsKey(a.id) || _quotaBusy.contains(a.id) || !usable(a, nowMs)) return null;
+    // 兄占位互斥:同渠道任一账号额度抓取/未决发送相位在飞,
+    // 本号不得再占发送位并发撞同渠道(重复投/风控形态)。
+    if (_reservations.containsKey(a.id) || _quotaBusy.contains(a.id) ||
+        _quotaBusyChannels.containsKey(a.channel) || hasUnresolvedSendPhase(a.channel) ||
+        !usable(a, nowMs)) { return null; }
     final r0 = Random.secure();
     final token = List.generate(16, (_) => r0.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
     final r = AccountReservation(a.id, token, nowMs + ttlMs);
     _reservations[a.id] = r;
+    _reservationChannels[a.id] = a.channel;
     return r;
   }
 
@@ -233,19 +400,44 @@ abstract final class AntiBanPolicy {
   static bool isClaimed(String token) => _claimedTokens.containsKey(token);
   static final _quotaBusy = <String>{};
   static final _quotaBusyChannels = <AccountChannel, String>{};
+  static final _quotaBusyTokens = <String, String>{}; // accountId->占位令牌
+  static bool isQuotaBusyChannel(AccountChannel c) => _quotaBusyChannels.containsKey(c);
+  static String? quotaFetchToken(String id) => _quotaBusyTokens[id];
   /// 额度抓取锁:先 prune 过期预留(过期占号不永久堵抓取),
   /// 同账号并发拒;带渠道时同渠道异账号也拒(渠道级锁防并发撞风控)。
-  static bool beginQuotaFetch(String id, {AccountChannel? channel, int? nowMs}) {
+  static bool beginQuotaFetch(String id, {AccountChannel? channel, int? nowMs}) =>
+      beginQuotaFetchToken(id, channel: channel, nowMs: nowMs) != null;
+
+  /// 额度抓取占位(令牌版):同账号/同渠道兄账号发送预留或
+  /// 未决相位在飞一律拒;结束须持令牌,失败路的 end 不得
+  /// 清掉先行者的占位(重复抓取/发送窗口)。
+  static String? beginQuotaFetchToken(String id, {AccountChannel? channel, int? nowMs}) {
     _pruneReservations(nowMs ?? DateTime.now().millisecondsSinceEpoch);
-    if (_reservations.containsKey(id) || _quotaBusy.contains(id)) return false;
-    if (channel != null && _quotaBusyChannels.containsKey(channel)) return false;
+    if (_reservations.containsKey(id) || _quotaBusy.contains(id)) return null;
+    if (channel != null &&
+        (_quotaBusyChannels.containsKey(channel) ||
+            hasReservationForChannel(channel) ||
+            hasUnresolvedSendPhase(channel))) {
+      return null;
+    }
+    final token = _newToken();
     _quotaBusy.add(id);
+    _quotaBusyTokens[id] = token;
     if (channel != null) _quotaBusyChannels[channel] = id;
-    return true;
+    return token;
   }
-  static void endQuotaFetch(String id) {
+
+  static void endQuotaFetchToken(String id, String token) {
+    if (_quotaBusyTokens[id] != token) return; // 非持有人不得清占位
+    _quotaBusyTokens.remove(id);
     _quotaBusy.remove(id);
     _quotaBusyChannels.removeWhere((_, v) => v == id);
+  }
+
+  /// 旧入口保留:仅清本账号占位;新代码须用令牌版。
+  static void endQuotaFetch(String id) {
+    final token = _quotaBusyTokens[id];
+    if (token != null) endQuotaFetchToken(id, token);
   }
   static bool isQuotaBusy(String id) => _quotaBusy.contains(id);
   static final _consumedTokens = <String>{};
@@ -270,6 +462,7 @@ abstract final class AntiBanPolicy {
     final id = _reservations.entries.where((e) => e.value.token == token).firstOrNull?.key;
     if (id == null) return false;
     _reservations.remove(id);
+    _reservationChannels.remove(id);
     return true;
   }
 
@@ -346,6 +539,9 @@ abstract final class AntiBanPolicy {
     // 冲突组也停轮:任一同渠道记录冷却/NeedsAuth 整轮停选,
     // 不得靠重复冲突藏起封号账号绕停轮。
     if (isQuarantined(channel)) return null;
+    // 兄占位:同渠道额度抓取/未决发送相位在飞整轮停选,
+    // 不得选兄账号并发发送。
+    if (_quotaBusyChannels.containsKey(channel) || hasUnresolvedSendPhase(channel)) return null;
     // 停轮语义:needsAuth 落盘即禁用,不得再要求 enabled 才停轮
     // (否则停号成功之时正是停轮失效之时,换号续打)。
     if (channelAccounts.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
@@ -464,7 +660,8 @@ abstract final class AntiBanPolicy {
     final a = matches.single;
     if (accounts.any((x) => x.id != a.id && x.profileId == a.profileId)) return null;
     if (channel == AccountChannel.custom && !AccountChannelGate.allowsCustomOrigin(a.customSiteOrigin)) return null;
-    if (a.authSource != AuthSource.verified || !a.authCookieExact || a.hasProxy || !validQuotaSource(a) || isQuotaBusy(a.id)) return null;
+    if (a.authSource != AuthSource.verified || !a.authCookieExact || a.hasProxy || !validQuotaSource(a) ||
+        isQuotaBusy(a.id) || isQuotaBusyChannel(channel) || hasUnresolvedSendPhase(channel)) { return null; }
     if (a.channel == AccountChannel.muse && (a.quotaUsedPercent ?? 100) >= quotaWarnPercent) return null;
     final h = health(a, nowMs);
     if (h != AccountHealth.ok && h != AccountHealth.warnQuota) return null; // busy 不豁免,与 sender 一致
