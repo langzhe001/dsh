@@ -26,9 +26,13 @@ class ApprovalRequest {
     required Map<String, Object?> args,
     required this.summary,
     required this.expiryMs,
-    this.autoApproveAllowed = false,
+    bool autoApproveAllowed = false,
     this.source = 'local',
   }) : toolId = canonicalToolId(toolId),
+       // 永不自动批工具构造即剥自动标志(salvage 同判),
+       // 不留可自动形态等 tryAutoApprove 才拦。
+       autoApproveAllowed = autoApproveAllowed &&
+           !isNeverAutoToolId(toolId),
        args = _deepFreeze(args),
        argsHash = computeArgsHash(args),
        argsRedacted = false;
@@ -41,9 +45,11 @@ class ApprovalRequest {
     required this.summary,
     required this.expiryMs,
     required this.argsHash,
-    this.autoApproveAllowed = false,
+    bool autoApproveAllowed = false,
     this.source = 'local',
   }) : toolId = canonicalToolId(toolId),
+       autoApproveAllowed = autoApproveAllowed &&
+           !isNeverAutoToolId(toolId),
        args = _deepFreeze(args),
        argsRedacted = true;
   final String id;
@@ -630,7 +636,28 @@ final class ApprovalQueue {
         final m = e.cast<String, dynamic>();
         if (m['id'] is String && (m['id'] as String).isNotEmpty) rawId = m['id'] as String;
         final storedHash = m['argsHash'];
+        // salvage 参数深度/节点界:深嵌套 args 不在恢复冻结时
+        // 栈溢砖死队列,超界按损坏条目墓碑。
+        bool argsBounded(Object? v) {
+          var nodes = 0;
+          final stack = <(Object?, int)>[(v, 0)];
+          while (stack.isNotEmpty) {
+            final (cur, depth) = stack.removeLast();
+            if (depth > 32 || ++nodes > 10000) return false;
+            if (cur is Map) {
+              for (final e in cur.entries) {
+                stack.add((e.value, depth + 1));
+              }
+            } else if (cur is List) {
+              for (final e in cur) {
+                stack.add((e, depth + 1));
+              }
+            }
+          }
+          return true;
+        }
         if (storedHash is String && storedHash.isNotEmpty &&
+            argsBounded(m['args']) &&
             rawId != null &&
             m['accountId'] is String && (m['accountId'] as String).isNotEmpty &&
             m['toolId'] is String && (m['toolId'] as String).isNotEmpty &&
@@ -765,21 +792,29 @@ final class ApprovalQueue {
 
   static Object? _redactValue(String key, Object? v) {
     final k = key.toLowerCase();
-    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization|auth|session|otp|pin|密码|口令|令牌|密钥|凭证|验证码').hasMatch(k)) {
+    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization|auth|session|otp|pin|private_?key|mnemonic|seed_?phrase|密码|口令|令牌|密钥|凭证|验证码|私钥|助记词').hasMatch(k)) {
       return '***redacted***';
     }
     if (v is Map) return {for (final e in v.entries) '${e.key}': _redactValue('${e.key}', e.value)};
     if (v is List) return [for (final e in v) _redactValue(key, e)];
-    if (v is String) {
-      // 良性键名下字符串值也脱敏:bearer/键值形态/邮箱不落盘。
-      return v
-          .replaceAll(
-            RegExp(r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+', caseSensitive: false),
-            '***',
-          )
-          .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***');
-    }
+    if (v is String) return _redactString(v);
     return v;
+  }
+
+  static String _redactString(String v) {
+    // 良性键名下字符串值也脱敏:bearer/键值形态/邮箱/JWT/
+    // 长令牌串不落盘(salvage 副本同规)。
+    return v
+        .replaceAll(
+          RegExp(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+'),
+          '***',
+        )
+        .replaceAll(
+          RegExp(r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+', caseSensitive: false),
+          '***',
+        )
+        .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***')
+        .replaceAll(RegExp(r'\b[A-Za-z0-9_\-]{48,}\b'), '***');
   }
 
   static Map<String, Object?> _redact(Map<String, Object?> args) => {
@@ -797,15 +832,7 @@ final class ApprovalQueue {
           'toolId': r.toolId,
           'args': _redact(r.args),
           'argsHash': r.argsHash,
-          'summary': r.summary
-              .replaceAll(
-                RegExp(
-                  r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+',
-                  caseSensitive: false,
-                ),
-                '***',
-              )
-              .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***'),
+          'summary': _redactString(r.summary),
           'expiryMs': r.expiryMs,
           'autoApproveAllowed': r.autoApproveAllowed,
           'source': r.source,

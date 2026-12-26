@@ -241,7 +241,7 @@ abstract final class HarkSender {
       final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId, prompt);
       // 稳定终态:终态/未知标记稳定 3 轮;streaming=true 标记卡死时
       // 文本稳定 6 轮也收尾,不等到超时把完整回复降 partial。
-      final needStable = streaming == false ? 3 : 6; // 未知标记同流式:稳定截断不冒充完整
+      final needStable = streaming == false ? 3 : 12; // 流式/未知标记稳定截断不冒充完整,须更长稳定窗
       if (!pollOk) {
         settled = 0; // 畸形/失败轮询不凑 settled
       } else if (text.isNotEmpty && text == lastText) {
@@ -521,7 +521,11 @@ abstract final class HarkSender {
       // 是终态文本的真延伸(前缀+更长)时采纳延伸——增量先
       // 终态、终快照后到不得截断在增量长度;异文/短文仍吸收。
       if (prev.role.isEmpty && roleIn.isNotEmpty) prev.role = roleIn;
-      if (roleIn != 'user' && incoming.length > prev.content.length &&
+      // 重放终重写阻断:终态延伸只认显式终态(isStreaming=false)
+      // 快照/entry,流式重放追加不改写已终态文本。
+      if (_normRole(roleIn) != 'user' &&
+          m['isStreaming'] == false &&
+          incoming.length > prev.content.length &&
           incoming.startsWith(prev.content)) {
         prev.content = incoming;
       }
@@ -625,7 +629,9 @@ abstract final class HarkSender {
                 final fc = [fields['content'], fields['text'], fields['message']]
                     .whereType<String>().where((e) => e.isNotEmpty).firstOrNull;
                 if (fc != null && fc.length > existing.content.length &&
-                    fc.startsWith(existing.content) && fields['role'] != 'user') {
+                    fc.startsWith(existing.content) &&
+                    fields['isStreaming'] == false &&
+                    _normRole('${fields['role'] ?? ''}') != 'user') {
                   existing.content = fc;
                 }
               } else if (existing != null) {
@@ -688,14 +694,33 @@ abstract final class HarkSender {
   // 基线指纹全量:新 id 携带基线原文(任意长度全文相等)或
   // 长文包含关系(重放换 id、加前后缀冒充)不认作本轮回复;
   // responseId 直达候选不走此过滤,真回复与基线同文仍可认。
+  static String _normRole(String role) => role.trim().toLowerCase();
+  // 回声归一:引号/括号/标点包裹的 prompt 原文仍是回声。
+  static String _normEcho(String text) {
+    const strip = ' \t\n「『」』【】《》()[]<>"“”。.!！?？:：;；,，';
+    var t = text.trim();
+    while (t.isNotEmpty && strip.contains(t[0])) {
+      t = t.substring(1).trimLeft();
+    }
+    while (t.isNotEmpty && strip.contains(t[t.length - 1])) {
+      t = t.substring(0, t.length - 1).trimRight();
+    }
+    return t.replaceAll(RegExp(r'\s+'), ' ');
+  }
+  static bool _isEcho(String text, String prompt) =>
+      prompt.trim().isNotEmpty &&
+      _normEcho(text) == _normEcho(prompt);
   static bool _isBaselineLongText(String text, Map<String, String> beforeText) =>
       beforeText.values.any((b) {
         final base = b.trim();
         if (base.isEmpty) return false;
         if (base == text) return true;
+        // 基线原文加前后缀换 id 重放:短基线(>=6)包含关系
+        // 同样不认,不只认 >=80 长文包含。
+        if (base.length >= 6 && text.contains(base)) return true;
         return text.length >= 80 &&
             base.length >= 80 &&
-            (text.contains(base) || base.contains(text));
+            base.contains(text);
       });
 
   // 空基线槽只认 responseId 绑定候选:基线空槽被非 responseId
@@ -711,15 +736,17 @@ abstract final class HarkSender {
       [Map<String, String> beforeText = const {}, String prompt = '']) {
     final d = messages[responseId];
     // direct 占位 partial 同候选门:prompt 回声/基线原文不冒充。
-    if (d != null && d.role != 'user' && d.content.trim().isNotEmpty &&
-        d.content.trim() != prompt.trim() &&
+    if (d != null &&
+        const {'assistant', ''}.contains(_normRole(d.role)) &&
+        d.content.trim().isNotEmpty &&
+        !_isEcho(d.content, prompt) &&
         (!d.placeholder || d.isFinal || d.role == 'assistant' ||
             !_isBaselineLongText(d.content.trim(), beforeText))) {
       return d.content.trim();
     }
     for (final e in messages.entries) {
-      if (e.value.role == 'assistant' && e.value.content.trim().isNotEmpty &&
-          e.value.content.trim() != prompt.trim() &&
+      if (_normRole(e.value.role) == 'assistant' && e.value.content.trim().isNotEmpty &&
+          !_isEcho(e.value.content, prompt) &&
           (!beforeIds.contains(e.key) || _emptyBaseline(e.key, beforeIds, beforeText, responseId)) &&
           !_isBaselineLongText(e.value.content.trim(), beforeText)) {
         return e.value.content.trim();
@@ -740,9 +767,12 @@ abstract final class HarkSender {
     final direct = messages[responseId];
     // 无回声不变式:direct 文本与 prompt 原文相同是用户回声,
     // 哪怕占位/assistant 标注也不认作新回复。
-    if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty &&
-        direct.content.trim() != prompt.trim() &&
-        (!direct.placeholder || direct.isFinal || direct.role == 'assistant')) {
+    if (direct != null &&
+        const {'assistant', ''}.contains(_normRole(direct.role)) &&
+        direct.content.trim().isNotEmpty &&
+        !_isEcho(direct.content, prompt) &&
+        (!direct.placeholder || direct.isFinal ||
+            _normRole(direct.role) == 'assistant')) {
       return (direct.content.trim(), direct.streaming);
     }
     // direct 占位未终态不独占(服务器另赋 id 时非直终态可认,
@@ -762,8 +792,11 @@ abstract final class HarkSender {
       // 不以最长文本冒充本轮。
       if (beforeIds.contains(e.key) && !_emptyBaseline(e.key, beforeIds, beforeText, responseId)) continue;
       if (_isBaselineLongText(m.content.trim(), beforeText)) continue;
-      if (m.content.trim() == prompt.trim()) continue; // 候选回声不认
-      final eligible = m.role == 'assistant' || ((m.placeholder || m.deltaOrigin) && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
+      if (_isEcho(m.content, prompt)) continue; // 候选回声不认
+      // 候选角色严格:assistant 或无角色 delta 占位;system/
+      // tool/user(大小写变体)冒充角色不认。
+      final eligible = _normRole(m.role) == 'assistant' ||
+          ((m.placeholder || m.deltaOrigin) && _normRole(m.role).isEmpty);
       if (!eligible) continue;
       final cand = (m.content.trim(), m.streaming);
       if (m.streaming == false) {
@@ -782,8 +815,10 @@ abstract final class HarkSender {
     // direct 占位落候选兜底同门:未终态无角色占位携带基线
     // 原文/prompt 回声不得冒充无回声新回复;真 delta 占位
     // (非基线非回声)仍可认,终态由稳定轮数定。
-    if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty &&
-        direct.content.trim() != prompt.trim() &&
+    if (direct != null &&
+        const {'assistant', ''}.contains(_normRole(direct.role)) &&
+        direct.content.trim().isNotEmpty &&
+        !_isEcho(direct.content, prompt) &&
         !_isBaselineLongText(direct.content.trim(), beforeText)) {
       return (direct.content.trim(), direct.streaming);
     }

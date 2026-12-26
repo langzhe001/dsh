@@ -80,6 +80,22 @@ class XiaodouSseAccumulator {
   // 已释放的 preACK 补丁/全文。
   bool _sealedAtEnd = false;
   String? _sealedQid;
+  // 无界补丁/事件界:事件数/字节/待槽/preACK 补丁量封顶,
+  // 超界协议停不继续累积(CPU/内存有界)。
+  int _eventsSeen = 0;
+  int _bytesSeen = 0;
+  int _preAckPatchOps = 0;
+  int _preAckPatchChars = 0;
+  bool _boundExceeded = false;
+  void _noteBoundExceeded(String what) {
+    if (_boundExceeded) return;
+    _boundExceeded = true;
+    structuredKind = structuredKind == null
+        ? ChannelErrorKind.protocolChanged
+        : ChannelFlow.mergeKind(
+            structuredKind!, ChannelErrorKind.protocolChanged);
+    errorMsg ??= '小豆$what超界';
+  }
 
   String? _boundQid(Map<String, dynamic> m) {
     for (final k in const ['reply_id', 'question_id', 'questionId', 'query_id', 'parent_id']) {
@@ -98,6 +114,27 @@ class XiaodouSseAccumulator {
       text.trim() == prompt!.trim();
 
   void _holdPending(String? qid, String text, List<dynamic>? blocks) {
+    // 待槽界:异 qid 槽数封顶,洪泛不无界累积。
+    if (!_pendingFulls.containsKey(qid) && _pendingFulls.length >= 64) {
+      _noteBoundExceeded('待槽');
+      return;
+    }
+    // 前缀待丢:新待全文是既有槽文本前缀(截断副本)直接丢;
+    // 既有槽是新文本前缀时被新长文取代,不留截断槽冒充。
+    final t = text.trim();
+    if (t.isNotEmpty) {
+      for (final e in _pendingFulls.entries) {
+        final ot = e.value.text.trim();
+        if (e.key != qid && ot.length > t.length && ot.startsWith(t)) {
+          return;
+        }
+      }
+      _pendingFulls.removeWhere((k, v) =>
+          k != qid &&
+          v.text.trim().isNotEmpty &&
+          t.length > v.text.trim().length &&
+          t.startsWith(v.text.trim()));
+    }
     // 只与同 qid 槽比长短;无 id 不继承他人 qid,异 qid 不互逐。
     final old = _pendingFulls[qid];
     if (old == null || text.trim().length >= old.text.trim().length) {
@@ -118,7 +155,11 @@ class XiaodouSseAccumulator {
     if (boundQid != null && _fullQid != null && boundQid != _fullQid) {
       return false; // 已绑定本轮 qid 的全文不被异 qid 全文覆盖
     }
-    if (finished && _sealedAtEnd) {
+    if (finished &&
+        _sealedAtEnd &&
+        !(_sealedQid == null && combinedText.trim().isEmpty)) {
+      // 空 END 封印无文本无 qid:首份 post-END 全文放行并封印
+      // (下方应用后封 qid),第二份冲突才拒。
       // 裸 END 已释放待槽封印:post-END 冲突 qid 全文不覆写
       // preACK 补丁;无 id 全文与已封印文本冲突(非延伸)同样拒。
       if (boundQid != null && boundQid != _sealedQid && boundQid != known) {
@@ -131,6 +172,21 @@ class XiaodouSseAccumulator {
           !_fullText.trim().contains(text.trim())) {
         return false;
       }
+      // 封印文本只许延伸:晚 ACK 冻结的 qid 不授权第二重写
+      // (非延伸更长全文覆写封印补丁),冲突记协议停。
+      final sealedText = combinedText.trim();
+      if (sealedText.isNotEmpty &&
+          text.trim().isNotEmpty &&
+          !text.trim().startsWith(sealedText) &&
+          !sealedText.contains(text.trim()) &&
+          boundQid != _sealedQid) {
+        structuredKind = structuredKind == null
+            ? ChannelErrorKind.protocolChanged
+            : ChannelFlow.mergeKind(
+                structuredKind!, ChannelErrorKind.protocolChanged);
+        errorMsg ??= '小豆 END 封印后冲突全文重写';
+        return false;
+      }
     }
     if (!finished && known == null) {
       _holdPending(boundQid, text, blocks);
@@ -141,6 +197,11 @@ class XiaodouSseAccumulator {
       _fullText = text;
     }
     if (blocks != null) _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+    // 空 END 后首份 post-END 全文即封印:第二份冲突全文不覆写。
+    if (finished) {
+      _sealedAtEnd = true;
+      _sealedQid ??= boundQid ?? known;
+    }
     return true;
   }
 
@@ -174,9 +235,17 @@ class XiaodouSseAccumulator {
       return;
     }
     if (p.qid != null) _fullQid = p.qid;
-    if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
-    if (p.blocks != null) {
-      _applyBlocks(p.blocks!, overwrite: true, prefixReplace: true);
+    // 前缀待丢:待全文只是已累积补丁的前缀截断,不应用其
+    // blocks 回滚/封印短文,只封 qid。
+    final existing = combinedText.trim();
+    final prefixOnly = p.text.trim().isNotEmpty &&
+        existing.length > p.text.trim().length &&
+        existing.startsWith(p.text.trim());
+    if (!prefixOnly) {
+      if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
+      if (p.blocks != null) {
+        _applyBlocks(p.blocks!, overwrite: true, prefixReplace: true);
+      }
     }
     if (atEnd) {
       _sealedAtEnd = true;
@@ -232,6 +301,11 @@ class XiaodouSseAccumulator {
 
   void _upsert(String blockId, String text, {required bool overwrite, required bool prefixReplace, bool isCode = false, String language = ''}) {
     if (text.isEmpty && language.isEmpty) return;
+    if (!_blocks.containsKey(blockId.trim().isEmpty ? '__default__' : blockId.trim()) &&
+        _blocks.length >= 512) {
+      _noteBoundExceeded('块数');
+      return;
+    }
     final key = blockId.trim().isEmpty ? '__default__' : blockId.trim();
     if (key != 'message' && key != 'root_blocks') {
       _blocks.remove('message');
@@ -335,6 +409,13 @@ class XiaodouSseAccumulator {
   }
 
   void pushEvent(String eventName, String rawData) {
+    // 事件/字节总界先于解析:洪泛超界协议停,不无界累积。
+    _eventsSeen++;
+    _bytesSeen += rawData.length;
+    if (_eventsSeen > 10000 || _bytesSeen > 8 * 1024 * 1024) {
+      _noteBoundExceeded('事件量');
+      return;
+    }
     var ev = eventName.trim();
     // END/FULL 别名归一:别名 END 同样定终态消费错误码,
     // 不因事件名别名漏终态或把镜像补丁当增量继续拼接。
@@ -431,8 +512,20 @@ class XiaodouSseAccumulator {
               final txt = extractMessageText(m);
               if (_isUserEcho(txt, ut)) return; // 用户回声不认最终文本
               final blocks = m['content_block'];
+              final bound = _boundQid(m) ?? _boundQid(val);
+              // END 冲突 qid 记协议停:别轮 END 全文不静默丢弃
+              // 后由后续全文冒充成功收尾。
+              final knownQ = questionId ?? _fullQid;
+              if (bound != null && knownQ != null && bound != knownQ) {
+                structuredKind = structuredKind == null
+                    ? ChannelErrorKind.protocolChanged
+                    : ChannelFlow.mergeKind(
+                        structuredKind!, ChannelErrorKind.protocolChanged);
+                errorMsg ??= '小豆 END qid 与本轮冲突';
+                return;
+              }
               // END 全文只认同 qid:别轮镜像全文更长也不覆盖。
-              _applyFullBound(_boundQid(m) ?? _boundQid(val), txt,
+              _applyFullBound(bound, txt,
                   blocks is List ? blocks : null);
             }
             final msg = val['message'];
@@ -449,11 +542,10 @@ class XiaodouSseAccumulator {
           }
         } catch (_) {}
       }
-      // END 自带最终文本同样封印:post-END 冲突帧不覆写。
-      if (_fullText.trim().isNotEmpty || _blocks.isNotEmpty) {
-        _sealedAtEnd = true;
-        _sealedQid = _fullQid ?? questionId ?? pendingQuestionId;
-      }
+      // END 一律封印(含空 END):空封印后首份全文封 qid,
+      // 第二份冲突不覆写;有文本时封印文本只许延伸。
+      _sealedAtEnd = true;
+      _sealedQid ??= _fullQid ?? questionId ?? pendingQuestionId;
       _flushPendingFull(atEnd: true);
       return;
     }
@@ -546,6 +638,8 @@ class XiaodouSseAccumulator {
         }
         // END 封印后迟到 ACK 与封印 qid 冲突:不冻结授权冲突
         // 全文,记协议停;同 qid 迟到成对 ACK 仍可首冻。
+        // 晚 ACK 可冻结但不授权第二重写:封印文本非延伸覆写
+        // 在 _applyFullBound 阻断(见封印延伸规则)。
         final sealConflict =
             _sealedAtEnd && qid != null && _sealedQid != null && qid != _sealedQid;
         if (sealConflict) {
@@ -600,6 +694,16 @@ class XiaodouSseAccumulator {
     var handledPatch = false;
     final patches = val['patch_op'];
     if (patches is List) {
+      // preACK 补丁界强制:ACK 冻结前补丁量封顶,超界协议停
+      // 不继续拼接无界文本冒充回复。
+      if (questionId == null) {
+        _preAckPatchOps += patches.length;
+        _preAckPatchChars += rawData.length;
+        if (_preAckPatchOps > 2000 || _preAckPatchChars > 262144) {
+          _noteBoundExceeded('preACK 补丁');
+          return;
+        }
+      }
       for (final raw in patches) {
         if (raw is! Map) continue;
         handledPatch = true;

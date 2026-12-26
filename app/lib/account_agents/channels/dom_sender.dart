@@ -125,6 +125,12 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
       t.contains('NOT_SHOWN') ||
       t.contains('HIDDEN') ||
       t.contains('BASELINE') ||
+      t.contains('HISTORY') ||
+      t.contains('REPLAY') ||
+      t.contains('DUPLICATE') ||
+      t.contains('REPEAT') ||
+      t.contains('EDIT') ||
+      t.contains('INDUCED') ||
       t.contains('STALE') ||
       t.contains('SAME_TEXT') ||
       t.contains('WALL'))) {
@@ -198,11 +204,30 @@ abstract final class DomSender {
       final tail = trimmed.substring(trimmed.length - 300).toLowerCase();
       bool wallIn(List<String> phrases) =>
           phrases.any((p) => head.contains(p) || tail.contains(p));
+      // 强组合任意位置停:长墙填充把 ray/error/waf 嵌中段
+      // 不靠头尾窗漏过;单一谈及词不触发组合。
+      final lowAll = trimmed.toLowerCase();
+      if ((lowAll.contains('cloudflare') &&
+              (lowAll.contains('ray id') ||
+                  lowAll.contains('attention required') ||
+                  lowAll.contains('challenge platform'))) ||
+          lowAll.contains('challenge platform') ||
+          (lowAll.contains('cf-ray') &&
+              (lowAll.contains('blocked') ||
+                  lowAll.contains('challenge') ||
+                  lowAll.contains('attention required')))) {
+        throw DomSendException('DOM WAF 长墙(嵌套 ray/error)',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.riskControl,
+            partialText: trimmed);
+      }
       if (wallIn(const [
-        'complete the captcha', 'captcha required',
-        'verify you are human', 'verify you are not a robot',
+        'complete the captcha', 'complete captcha', 'captcha required',
+        'captcha verification', 'verify you are human',
+        'verify you are not a robot', 'verify human', 'human check',
         'human verification required', 'verification required',
-        'drag the slider', '请完成验证码', '完成人机验证', '拖动滑块完成验证',
+        'please complete verification', 'drag the slider',
+        '请完成验证码', '完成人机验证', '拖动滑块完成验证', '请完成验证',
       ])) {
         throw DomSendException('DOM 验证码墙(头尾窗)',
             outcome: TurnOutcome.submitted,
@@ -210,10 +235,24 @@ abstract final class DomSender {
             partialText: trimmed);
       }
       if (wallIn(const [
+        'just a moment', 'attention required', 'request blocked',
+        'security check', 'web application firewall', 'waf blocked',
+        'blocked by cloudflare', 'cf-ray',
+      ])) {
+        throw DomSendException('DOM WAF 墙(头尾窗)',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.riskControl,
+            partialText: trimmed);
+      }
+      if (wallIn(const [
         'continue as guest', 'guest mode', 'guest limit',
-        'log in to continue', 'sign in to continue',
+        'guest limit reached', 'reached the guest limit',
+        'log in to continue', 'login to continue',
+        'sign in to continue', 'please login', 'please log in',
+        'please sign in', 'sign in required',
         'login required to continue', '游客模式', '访客模式',
-        '登录后继续', '游客上限', '访客上限', '请先登录后继续',
+        '登录后继续', '游客上限', '访客上限', '游客次数', '访客次数',
+        '请先登录后继续', '登录后使用',
       ])) {
         throw DomSendException('DOM 登录/游客墙(头尾窗)',
             outcome: TurnOutcome.submitted,
@@ -224,6 +263,8 @@ abstract final class DomSender {
     if (trimmed.length < 300) {
       final low = trimmed.toLowerCase();
       if (low.contains('complete the captcha') ||
+          low.contains('complete captcha') ||
+          low.contains('captcha verification') ||
           low.contains('captcha required') ||
           low.contains('verify you are human') ||
           low.contains('need verify') ||
@@ -282,6 +323,8 @@ abstract final class DomSender {
           low.contains('please log in') ||
           low.contains('please sign in') ||
           low.contains('guest limit') ||
+          low.contains('login to continue') ||
+          low.contains('please login') ||
           low.contains('login required') ||
           low.contains('sign in required') ||
           trimmed.contains('游客模式') ||

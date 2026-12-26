@@ -275,6 +275,21 @@ abstract final class ChannelFlow {
     'firewall': 'security check', 'security': 'security check',
     'risk': 'risk control', 'rate': 'rate limit',
   };
+  /// camelCase 拆词:captchaSolvedFailed/needVerifyFailed/
+  /// quotaNotDone 与下划线形态同判,不靠子串碰运气;缩略词
+  /// 边界(CFChallenge)同样拆。长串先截头尾再拆,分类 CPU
+  /// 有界(裸 WAF 巨串不全量正则)。
+  static String _camelSplit(String s) {
+    var t = s;
+    if (t.length > 32768) {
+      t = '${t.substring(0, 16384)} ${t.substring(t.length - 16384)}';
+    }
+    return t
+        .replaceAllMapped(
+            RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
+        .replaceAllMapped(
+            RegExp(r'([A-Z]+)([A-Z][a-z])'), (m) => '${m[1]} ${m[2]}');
+  }
   static List<String> _normTokens(String t) =>
       t.split(' ').where((e) => e.isNotEmpty).toList();
   static String? _subjectHintOf(List<String> toks) {
@@ -330,13 +345,32 @@ abstract final class ChannelFlow {
 
   /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
-    // 下划线/连字符形态归一:account_disabled/rate_limited/
-    // captcha_required/risk_control 与空格形态同判。
-    final hint = bodyHint.toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ');
+    // 下划线/连字符/camelCase 形态归一:account_disabled/
+    // captchaSolvedFailed/needVerifyFailed 与空格形态同判。
+    final hint = _camelSplit(bodyHint)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[_\-]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ');
+    // 精确已解决整串良性(captcha_solved/quota_done/
+    // captcha_not_required),不因含 captcha 子串误停;复合含
+    // failed/unsolved 的否定形态走下方否定表停号。
+    if (_negatedResolvedHint(hint.trim()) == null &&
+        _exactResolvedSubjectHint(hint.trim()) != null) {
+      return ChannelErrorKind.unknown;
+    }
     // 优先级:封号 > 验证码 > 429 > 风控 > auth。403 带验证码/
     // 风控文案不得抢先判 auth 清认证后重试撞风控。
     if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁') || hint.contains('账号已禁用') || hint.contains('账户已停用')) {
       return ChannelErrorKind.banned;
+    }
+    // 否定之否定按主体定类:quotaSolvedFailed/authNotVerified/
+    // needVerifyFailed 不漏;无主 unsolved/failed 整串协议停。
+    final negSubject = _negatedResolvedHint(hint);
+    if (negSubject != null) return classify(null, negSubject);
+    if (const {'unsolved', 'unverified', 'unpassed', 'incomplete',
+            'unfinished', 'unmet', 'failed', 'failure'}
+        .contains(hint.trim())) {
+      return ChannelErrorKind.protocolChanged;
     }
     if (hint.contains('captcha') || hint.contains('verification failed') || hint.contains('human not verified') || hint.contains('verification not done') || hint.contains('challenge unsolved') || hint.contains('challenge not solved') || hint.contains('verify you are human') || hint.contains('need verify') || hint.contains('needs verify') || hint.contains('verification required') || hint.contains('human verification') || hint.contains('验证码') || hint.contains('人机验证') || hint.contains('滑块验证')) {
       return ChannelErrorKind.captcha;
@@ -449,10 +483,21 @@ abstract final class ChannelFlow {
     }
     final n = _numCode(v);
     if (n != null) return n == 1 || (n >= 200 && n < 300);
+    if ('$v'.length > 80) return false; // 长串不是成功码形
     final t = _normBenign(v);
+    // 精确已解决窄复合(success:"captcha_solved")良性;
+    // 含 failed/unsolved 的复合不豁免。
+    if (_negatedResolvedHint(t) == null &&
+        _exactResolvedSubjectHint(t) != null) {
+      return true;
+    }
     return t.isEmpty || const {'true','1','ok','success','successful','yes'}.contains(t);
   }
-  static String _normBenign(Object? v) => '$v'.trim().toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ').replaceAll(RegExp(r'\s+'), ' ');
+  static String _normBenign(Object? v) => _camelSplit('$v')
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[_\-]+'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ');
   static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','dismissed','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived','loading','loaded','ack','acknowledged','heartbeat','connected','connecting','reconnecting','syncing','fetching','typing','received','seen','unread','draft','online','normal','default','alive','ping','pong','subscribed','trial'};
   static bool _benignValue(Object? v, [int depth = 0]) {
     if (depth > 12 || !_spendBudget()) return false;
@@ -469,9 +514,15 @@ abstract final class ChannelFlow {
           v == v.roundToDouble() &&
           (v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300));
     }
+    if ('$v'.length > 80) return false; // 长串不是良性码形,CPU 有界
     final t = _normBenign(v);
     final n = _numCode(t);
     if (n != null) return n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300);
+    // 精确已解决窄复合(status/type:"captcha_solved")良性不误停。
+    if (_negatedResolvedHint(t) == null &&
+        _exactResolvedSubjectHint(t) != null) {
+      return true;
+    }
     return t.isEmpty || _benign.contains(t);
   }
 
@@ -479,38 +530,57 @@ abstract final class ChannelFlow {
   /// response/data/body 与列表),body 无结构错误才用 HTTP 状态兜底;
   /// body 具体类与状态类合并只升不降(403+验证码不降 auth)。
   static ChannelErrorKind classifyResponse(int? statusCode, String body) {
+    // 全 body 一份预算:标量/嵌套列表/对象元素共享,列表重编码
+    // (嵌套列表裹对象)与先标量后对象重置预算都不绕。
+    _structuredBudget = 8192 + 8 * body.length;
     ChannelErrorKind? bodyKind;
+    void mergeBody(ChannelErrorKind? k) {
+      if (k == null) return;
+      final bk = bodyKind;
+      bodyKind = bk == null ? k : mergeKind(bk, k);
+    }
     void noteScalar(Object? v) {
+      // 预算耗尽标量判 protocol,不静默放行扫描外元素。
+      if (!_spendBudget()) {
+        mergeBody(ChannelErrorKind.protocolChanged);
+        return;
+      }
       // wrapper 标量:"captcha_required"/429/'429.0' 与对象形态同判。
       ChannelErrorKind? k;
       if (v is String && !_benignValue(v)) k = _kindFrom([v], _numCode(v));
       if (v is num && !_benignValue(v)) k = _kindFrom(const [], _numCode(v));
       if (v is bool && !v) k = ChannelErrorKind.protocolChanged;
-      final bk = bodyKind; if (k != null) bodyKind = bk == null ? k : mergeKind(bk, k);
+      mergeBody(k);
+    }
+    void noteList(List<dynamic> v, int depth) {
+      // 嵌套列表递归同判:广度/深度超帽协议停,深层不静默。
+      if (depth > 12 || v.length > 512) {
+        mergeBody(ChannelErrorKind.protocolChanged);
+      }
+      for (final e in v.take(512)) {
+        if (_structuredBudget < 0) {
+          mergeBody(ChannelErrorKind.protocolChanged);
+          break;
+        }
+        if (e is Map) {
+          mergeBody(structuredErrorKind(e.cast<String, dynamic>(),
+              resetBudget: false));
+        } else if (e is List) {
+          noteList(e, depth + 1);
+        } else {
+          noteScalar(e);
+        }
+      }
     }
     var decodedJson = false;
     try {
       final v = jsonDecode(body);
       decodedJson = true;
-      if (v is Map) bodyKind = structuredErrorKind(v.cast<String, dynamic>(), sourceBytes: utf8.encode(body).length);
-      if (v is List) {
-        // 顶层列表广度帽:超量不逐项全扫挂死,协议错误 fail-closed。
-        if (v.length > 512) bodyKind = ChannelErrorKind.protocolChanged;
-        var firstElement = true;
-        for (final e in v.take(512)) {
-          if (e is Map) {
-            // 顶层列表全元素共享一份预算:逐元素按整 body 重置
-            // 预算会被列表放大绕过(512 元素 x 整包预算)。
-            final k = structuredErrorKind(e.cast<String, dynamic>(),
-                sourceBytes: utf8.encode(body).length,
-                resetBudget: firstElement);
-            firstElement = false;
-            final bk = bodyKind; if (k != null) bodyKind = bk == null ? k : mergeKind(bk, k);
-          } else {
-            noteScalar(e);
-          }
-        }
+      if (v is Map) {
+        bodyKind = structuredErrorKind(v.cast<String, dynamic>(),
+            resetBudget: false);
       }
+      if (v is List) noteList(v, 0);
       if (v is! Map && v is! List) noteScalar(v);
     } catch (_) {}
     // body 不被预检掩盖:>=300 一律扫 body(结构类与 WAF/验证码文案
@@ -518,7 +588,10 @@ abstract final class ChannelFlow {
     // JSON 回复正文不扫防误停。
     // strongWaf 归一:challenge_platform/cf_ray 等下划线/连字符
     // 形态与空格形态同判,不漏 2xx 非 JSON 挑战页。
-    final low = body.toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ');
+    // 裸 WAF 巨串只扫头尾窗(_camelSplit 截断),CPU 有界。
+    final low = _camelSplit(body)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[_\-]+'), ' ');
     // 弱 WAF 与 Kotlin structuredStop 同表:2xx 非 JSON 的 waf 词界/
     // request blocked/blocked by/security check/cloudflare+挑战
     // 同样停风控,不落 unknown 当成功(DOM/hark 墙面)。
@@ -610,9 +683,13 @@ abstract final class ChannelFlow {
             (structuredErrorKind(x.cast<String, dynamic>()) != null ||
                 _innerMessageErr(x));
       }
-      final t = '$x'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
+      // camelCase type 同拆:captchaSolvedFailed 停、精确已解决
+      // type(captcha_solved/quota_done)良性、无主 unsolved 停。
+      final t = _normBenign(x).replaceAll(RegExp(r'[^a-z]+'), ' ');
+      if (_negatedResolvedHint(t.trim()) != null) return true;
+      if (_exactResolvedSubjectHint(t.trim()) != null) return false;
       final toks = t.split(' ').toSet();
-      return toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
+      return toks.intersection({'error','fail','failed','failure','unsolved','unverified','unpassed','incomplete','unfinished','unmet','failing','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
           t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
     }
     bool siblingErrOf(Map v, bool errCtx) =>
@@ -634,10 +711,18 @@ abstract final class ChannelFlow {
       if (v is! String) return null;
       // 标量逐项扣预算:未知键列表 512 标量不靠单次入场费放大。
       if (!_spendBudget()) return 'protocol budget';
+      if (v.length > 80) return null; // 长正文不扫,CPU 有界
       final t = _normBenign(v);
-      if (t.isEmpty || t.length > 80) return null;
+      if (t.isEmpty) return null;
       final negHint = _negatedResolvedHint(t);
       if (negHint != null) return negHint;
+      // 精确已解决标量良性;无主否定标量协议停不放行。
+      if (_exactResolvedSubjectHint(t) != null) return null;
+      if (const {'unsolved','unverified','unpassed','incomplete',
+              'unfinished','unmet','failed','failure'}
+          .contains(t)) {
+        return 'protocol $t';
+      }
       if (const {'cloudflare','cf ray','ray id','just moment','just a moment','attention required','challenge platform','request blocked','blocked by','web application firewall'}.contains(t)) {
         return 'security check';
       }
@@ -663,16 +748,19 @@ abstract final class ChannelFlow {
       if (t == 'risk' || t == 'risk control') return 'risk control';
       return null;
     }
-    String? unknownKeyHint(String key, Object? v) {
+    String? unknownKeyHint(String key, Object? v,
+        {bool suppressWeakRay = false}) {
       final k = _normBenign(key);
-      // WAF 字段本身即证据:cf_ray/ray_id/challenge_platform
-      // 值 null/false 亦停(与 Kotlin 同表),不因假值放行。
-      if (const {'cf ray','ray id','challenge platform'}.contains(k)) {
-        return 'security check';
-      }
       final falsy = v == null || v == false || v == 0 ||
           (v is String && const {'','false','0','0.0','no','none','null','off'}.contains(_normBenign(v))) ||
           (v is List && v.isEmpty) || (v is Map && v.isEmpty);
+      // WAF 字段本身即证据:cf_ray/ray_id/challenge_platform
+      // 值 null/false 亦停(与 Kotlin 同表),不因假值放行。
+      // 过停收窄:同对象/祖先有精确已解决真值证据时,假值 ray
+      // 窄复合不误停;ray 有真值仍停,无 resolved 证据仍停。
+      if (const {'cf ray','ray id','challenge platform'}.contains(k)) {
+        return falsy && suppressWeakRay ? null : 'security check';
+      }
       // 否定之否定真值停号(captcha_not_solved/quota_not_done);
       // 假值即已解决,不停。精确已解决键真值良性、假值停号
       // (captcha_solved:false);裸 done/success 假值正常。
@@ -704,19 +792,20 @@ abstract final class ChannelFlow {
       }
       return null;
     }
-    late void Function(Object?, {bool errorContext, bool statusField, int depth}) addField;
-    void addUnknown(String key, Object? v, bool errCtx, int depth) {
+    late void Function(Object?, {bool errorContext, bool statusField, int depth, bool suppressWeakRay}) addField;
+    void addUnknown(String key, Object? v, bool errCtx, int depth,
+        {bool suppressWeakRay = false}) {
       if (depth > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
-      final keyHint = unknownKeyHint(key, v);
+      final keyHint = unknownKeyHint(key, v, suppressWeakRay: suppressWeakRay);
       if (keyHint != null) { hasError = true; hints.add(keyHint); }
       if (contentKeys.contains(key)) return;
       if (v is Map) {
-        addField(v, errorContext: errCtx, depth: depth + 1);
+        addField(v, errorContext: errCtx, depth: depth + 1, suppressWeakRay: suppressWeakRay);
       } else if (v is List) {
         if (v.length > 512) { hasError = true; hints.add('protocol breadth'); }
         for (final e in v.take(512)) {
           if (e is Map || e is List) {
-            addUnknown(key, e, errCtx, depth + 1);
+            addUnknown(key, e, errCtx, depth + 1, suppressWeakRay: suppressWeakRay);
           } else {
             final h = unknownScalarHint(e);
             if (h != null) { hasError = true; hints.add(h); }
@@ -727,7 +816,7 @@ abstract final class ChannelFlow {
         if (h != null) { hasError = true; hints.add(h); }
       }
     }
-    addField = (Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
+    addField = (Object? v, {bool errorContext = false, bool statusField = false, int depth = 0, bool suppressWeakRay = false}) {
       if (depth > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
       if (v == null) return;
       if (v is Map) {
@@ -736,6 +825,19 @@ abstract final class ChannelFlow {
         // 正常回复 message 仍不扫。error:true 本身不触发同级扫描
         // (_benignValue(true)=true),靠下方 msgOnly 第二遍补收。
         final siblingErr = siblingErrOf(v, errorContext);
+        // 已解决真值证据(captcha_solved:true 等)收窄假值 ray 过停。
+        final ownResolved = v.entries.any((e) {
+          final ek = _normBenign(e.key);
+          final ev = e.value;
+          final evFalsy = ev == null || ev == false || ev == 0 ||
+              (ev is String &&
+                  const {'', 'false', '0', 'no', 'none', 'null', 'off'}
+                      .contains(_normBenign(ev)));
+          return !evFalsy &&
+              _negatedResolvedHint(ek) == null &&
+              (_exactResolvedSubjectHint(ek)?.isNotEmpty ?? false);
+        });
+        final effSuppressRay = suppressWeakRay || ownResolved;
         // type/kind/category 专用入口(与原生 typeField 同表):数组
         // 逐项仍按 type 判(type:[200.5] 不被区间良性放行),对象按
         // 错误上下文递归,非整数数值只判协议不冒充具体码。
@@ -818,7 +920,7 @@ abstract final class ChannelFlow {
         // captcha 不降 auth);无同级证据的正常回复 message 不扫。
         for (final k in ['error','errors','data','result','payload','response','body','detail','details','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem','credits','freeQuota','free_quota','items','list','value','records','info','meta','extra','nested','inner']) {
           if (v.containsKey(k)) {
-            addField(v[k], errorContext: errorContext || siblingErr || errorishKeys.contains(k), depth: depth + 1);
+            addField(v[k], errorContext: errorContext || siblingErr || errorishKeys.contains(k), depth: depth + 1, suppressWeakRay: effSuppressRay);
           }
         }
         // 未知键全递归:已知字段/wrapper/success 之外的键一律下钻,
@@ -840,7 +942,7 @@ abstract final class ChannelFlow {
         for (final e in v.entries) {
           final k = '${e.key}';
           if (knownKeys.contains(k)) continue;
-          addUnknown(k, e.value, errorContext || siblingErr, depth + 1);
+          addUnknown(k, e.value, errorContext || siblingErr, depth + 1, suppressWeakRay: effSuppressRay);
         }
         return;
       }
@@ -854,10 +956,30 @@ abstract final class ChannelFlow {
         return;
       }
       if (v is bool) { if (errorContext && v) hasError = true; return; }
+      // 精确已解决标量(code/status:"captcha_solved")良性;
+      // 否定复合按主体 hint 定类,无主 unsolved 协议停。
+      if (v is String && v.length <= 80) {
+        final t = _normBenign(v);
+        final neg = _negatedResolvedHint(t);
+        if (neg != null) {
+          hasError = true;
+          hints.add(neg);
+          return;
+        }
+        if (_exactResolvedSubjectHint(t) != null) return;
+        if (const {'unsolved','unverified','unpassed','incomplete',
+                'unfinished','unmet','failed','failure'}
+            .contains(t)) {
+          hasError = true;
+          hints.add('protocol $t');
+          return;
+        }
+      }
       if (statusField ? _benignValue(v) : (errorContext ? errBenign.contains(_normBenign(v)) || (v is num && _benignValue(v)) : _benignValue(v))) return;
       final text = '$v'.trim();
       hasError = true;
-      hints.add(text);
+      // hint 截断:长 message 不进 classify 全量扫描(CPU 有界)。
+      hints.add(text.length > 512 ? text.substring(0, 512) : text);
       final n = _numCode(v);
       if (n != null) codes.add(n);
     };
@@ -890,7 +1012,12 @@ abstract final class ChannelFlow {
         }
         if (!errCtx || v == null || v is bool) return;
         if (errBenign.contains(_normBenign(v)) || (v is num && _benignValue(v))) return;
-        hints.add(nonIntegerNumeric(v) ? 'protocol numeric' : '$v'.trim());
+        final mt = '$v'.trim();
+        hints.add(nonIntegerNumeric(v)
+            ? 'protocol numeric'
+            : (mt.length > 512
+                ? '${mt.substring(0, 256)} ${mt.substring(mt.length - 256)}'
+                : mt));
         final n = _numCode(v);
         if (n != null) codes.add(n);
       }
@@ -956,9 +1083,26 @@ abstract final class ChannelFlow {
   /// 原生错误串分类:HTTP_429/WS_HANDSHAKE_429/封禁/验证码/风控
   /// 关键词一律映射停号类,不得落 network 绕过冷却落盘。
   static ChannelErrorKind classifyNativeError(String raw) {
-    // 下划线形态归一后同判(ACCOUNT_DISABLED/RATE_LIMITED 等);
-    // NEEDS_AUTH/HTTP_429 等码在归一后按空格形态匹配。
-    final s = raw.toUpperCase().replaceAll(RegExp(r'[_\-]+'), ' ');
+    // 下划线/camelCase 形态归一后同判(ACCOUNT_DISABLED/
+    // needVerifyFailed 等);NEEDS_AUTH/HTTP_429 按空格形态匹配。
+    final s = _camelSplit(raw)
+        .toUpperCase()
+        .replaceAll(RegExp(r'[_\-]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ');
+    // 精确已解决整串不误停;否定复合按主体定类,无主 unsolved
+    // 协议停不落 network。
+    final lowTrim = s.trim().toLowerCase();
+    if (_negatedResolvedHint(lowTrim) == null &&
+        _exactResolvedSubjectHint(lowTrim) != null) {
+      return ChannelErrorKind.unknown;
+    }
+    final negSubject = _negatedResolvedHint(s.toLowerCase());
+    if (negSubject != null) return classify(null, negSubject);
+    if (const {'unsolved','unverified','unpassed','incomplete',
+            'unfinished','unmet','failed','failure'}
+        .contains(lowTrim)) {
+      return ChannelErrorKind.protocolChanged;
+    }
     // 部分分类优先级:封号 > 验证码 > 429 > 风控 > auth > 协议。
     // NEEDS_AUTH 字样不得掩盖同串的封号/429(部分文本+错误终态)。
     if (RegExp(r'(^| )BANNED( |$)').hasMatch(s) || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED') ||

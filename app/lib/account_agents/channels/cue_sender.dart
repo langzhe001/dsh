@@ -73,7 +73,9 @@ class CueStreamAccumulator {
   // ack 前到达的 assistant 帧缓冲:ack 到达后按 ts 排序合并重放,
   // 不丢 ts<ack 的先到 delta/终态;错误帧同样延迟到 ack 后判定
   // (或 finish 兜底),不抢先终态。历史帧靠 stale 时间窗+标记过滤。
-  final _preAck = <({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq})>[];
+  // stop 分类入缓冲时算一次缓存:满缓冲逐出扫描只读布尔,
+  // 不对 2000 帧逐帧重跑结构分类(漏洪扫 CPU 有界)。
+  final _preAck = <({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq, bool stop, String sessionUid, bool requireSid})>[];
   int _preAckSeq = 0;
   bool _replaying = false;
 
@@ -99,18 +101,21 @@ class CueStreamAccumulator {
   // delta 冒充完整成功;2000 仍受帧数/字节总帽约束。
   static const _preAckCap = 2000;
 
-  void _bufferPreAck(Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified) {
+  void _bufferPreAck(Map<String, dynamic> ev, Map<String, dynamic>? outer,
+      bool sidVerified,
+      {String sessionUid = '', bool requireSid = false}) {
+    final newStop = _isStopEv(ev, outer) || _isTerminalEv(ev);
     if (_preAck.length >= _preAckCap) {
       // 逐出序:先逐重放时本就会丢的帧(指向用户消息的 delta/
       // 非 assistant 增量/无 sid 终态),再逐最旧非终态非停号帧;
       // 逐出真成功帧必记截断协议错误,不静默截成功。终态/停号
       // 帧永不被逐;新帧被丢同样记其结构分类(验证码不丢停)。
-      bool disposable(({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq}) e) {
+      bool disposable(({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq, bool stop, String sessionUid, bool requireSid}) e) {
         // 一次性不变式:结构停号/终态帧永不算可逐帧——哪怕它
         // 伪装成指向用户消息的 delta/非 assistant 增量/无 sid
         // 终态,逐出即静默丢停号证据冒充成功。停号帧只能靠
         // 重放/finish 定类,或在无处可逐时由新帧丢弃记分类。
-        if (_isStopEv(e.ev, e.outer) || _isTerminalEv(e.ev)) return false;
+        if (e.stop) return false; // 缓存分类,不重扫
         final t = e.ev['type']?.toString() ?? '';
         if (t == 'chatDelta' &&
             (e.ev['targetEventId']?.toString() == expectedUserMsgId ||
@@ -120,8 +125,8 @@ class CueStreamAccumulator {
         return false;
       }
       var idx = _preAck.indexWhere(disposable);
-      if (idx < 0 && (_isTerminalEv(ev) || _isStopEv(ev, outer))) {
-        idx = _preAck.indexWhere((e) => !_isTerminalEv(e.ev) && !_isStopEv(e.ev, e.outer));
+      if (idx < 0 && newStop) {
+        idx = _preAck.indexWhere((e) => !e.stop);
       }
       if (idx >= 0) {
         final dropped = _preAck.removeAt(idx);
@@ -138,7 +143,7 @@ class CueStreamAccumulator {
         return;
       }
     }
-    _preAck.add((ev: ev, outer: outer, sidVerified: sidVerified, seq: _preAckSeq++));
+    _preAck.add((ev: ev, outer: outer, sidVerified: sidVerified, seq: _preAckSeq++, stop: newStop, sessionUid: sessionUid, requireSid: requireSid));
   }
 
   // 历史/重放标记:delta/chat/status/错误/结构帧任一层带标记
@@ -148,7 +153,7 @@ class CueStreamAccumulator {
   // replay:'<id>' 形不绕过);嵌套父层(parent/meta/source 等)
   // 里的标记与 type/kind='history' 同认,父历史不因只查本层漏。
   static bool _historyMarked(Map<String, dynamic> ev, [int depth = 0]) {
-    if (depth > 3) return false;
+    if (depth > 12) return false; // 深层父链标记不因浅帽漏
     const strong = [
       'fromSnapshot', 'from_snapshot', 'isSnapshot', 'is_snapshot',
       'isHistory', 'is_history', 'history', 'historical',
@@ -178,6 +183,28 @@ class CueStreamAccumulator {
       }
     }
     if (weak.any((k) => truthy(ev[k]))) return true;
+    // 弱标记字符串形态:source/kind/origin/channel/mode=
+    // 'history'/'replay'/'snapshot' 及复合(history-replay)同认,
+    // 不只认嵌套父层 map 里的 type/kind。
+    bool historyWord(Object? v) {
+      if (v is! String) return false;
+      final toks = v
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z]+'), ' ')
+          .split(' ')
+          .toSet();
+      return toks.intersection(const {
+        'history', 'historical', 'replay', 'replayed', 'snapshot',
+        'cache', 'cached', 'archive', 'archived',
+      }).isNotEmpty;
+    }
+    for (final k in const [
+      'source', 'kind', 'origin', 'channel', 'mode', 'visibility',
+      'provenance', 'delivery', 'phase',
+    ]) {
+      if (historyWord(ev[k])) return true;
+    }
+    if (weak.any((k) => historyWord(ev[k]))) return true;
     for (final k in const [
       'parent', 'parentEvent', 'parent_event', 'meta', 'metadata',
       'source', 'origin', 'context', 'envelope', 'wrapper',
@@ -230,7 +257,7 @@ class CueStreamAccumulator {
   // sid 别名字段:sessionId/sessionUid/session_id 任一非空须与
   // 会话 uid 一致;多别名取值冲突(或别名非标量)判协议错误,
   // 不取其一冒充本会话。socket 连接 id(sid)不是会话别名,不认。
-  static const _sidKeys = ['sessionId', 'sessionUid', 'session_id'];
+  static const _sidKeys = ['sessionId', 'sessionUid', 'session_id', 'sessionID', 'session_uid'];
   static Set<String> _sidValues(Map m) => {
         for (final k in _sidKeys)
           if (m[k] != null && '${m[k]}'.trim().isNotEmpty) '${m[k]}'.trim(),
@@ -277,19 +304,77 @@ class CueStreamAccumulator {
 
   // 时间戳归一:真实 epoch 场景下秒级 ts 转毫秒,不被陈旧窗误杀。
   int? _tsMs(Object? raw) {
-    final v = raw is num ? raw.toInt() : int.tryParse('${raw ?? ''}');
-    if (v == null) return null;
+    if (raw is String) {
+      final t = raw.trim();
+      // ISO8601 旧 ts 同认陈旧,不因非整数形态绕过时间窗。
+      final iso = DateTime.tryParse(t);
+      if (iso != null && (t.contains('T') || t.contains('-'))) {
+        return iso.millisecondsSinceEpoch;
+      }
+    }
+    final d = raw is num ? raw.toDouble() : double.tryParse('${raw ?? ''}');
+    if (d == null || !d.isFinite) return null;
+    final v = d.toInt();
     return sendStartedMs > 100000000000 && v > 1000000000 && v < 100000000000 ? v * 1000 : v;
+  }
+  int? _evTs(Map<String, dynamic> ev, Map<String, dynamic>? outer) {
+    // ev/outer 任一层旧 ts 即陈旧:取最早 present 值判定,
+    // 信封旧 ts 不因 inner 无 ts 漏过。
+    int? best;
+    for (final m in [ev, ?outer]) {
+      for (final k in const [
+        'timestamp', 'ts', 'createdAt', 'created_at', 'time', 'sentAt',
+      ]) {
+        final v = _tsMs(m[k]);
+        if (v != null && (best == null || v < best)) best = v;
+      }
+    }
+    return best;
   }
 
   int _notifyItemsSeen = 0;
 
   void pushFrame(Map<String, dynamic> obj, String sessionUid, {int depth = 0}) {
-    if (!_countFrame(0)) return;
+    // 直调帧同样计字节(迭代估算封顶):大 map 洪泛不绕字节帽。
+    var bytes = 0;
+    final stack = <Object?>[obj];
+    while (stack.isNotEmpty && bytes <= maxBytes) {
+      final v = stack.removeLast();
+      if (v is Map) {
+        bytes += 2;
+        for (final e in v.entries) {
+          bytes += '${e.key}'.length + 4;
+          stack.add(e.value);
+        }
+      } else if (v is List) {
+        bytes += 2;
+        stack.addAll(v);
+      } else if (v is String) {
+        bytes += v.length + 2;
+      } else {
+        bytes += 8;
+      }
+    }
+    if (!_countFrame(bytes)) return;
     _pushFrame(obj, sessionUid, depth: depth);
   }
 
   bool _isStaleTs(int? ts) => ts != null && ts < sendStartedMs - 2000;
+
+  // 信封层结构错误(error_code:429/captcha 等)不随 events 载荷
+  // 被丢:浅拷贝去掉载荷键后分类,嵌套 notify 同判;陈旧信封
+  // ts 的旧错误不误停本轮。
+  void _noteEnvelope(Map<String, dynamic> m, Set<String> dropKeys) {
+    if (_isStaleTs(_evTs(m, null))) return;
+    final shallow = <String, dynamic>{
+      for (final e in m.entries)
+        if (!dropKeys.contains(e.key)) e.key: e.value,
+    };
+    const benignKeys = {'type', ..._sidKeys};
+    if (shallow.keys.any((k) => !benignKeys.contains(k))) {
+      _noteStructured(shallow);
+    }
+  }
 
   void _pushFrame(Map<String, dynamic> obj, String sessionUid, {int depth = 0}) {
     // 空 uid 不认任意会话帧:无从核实归属的帧一律 fail-closed
@@ -328,7 +413,7 @@ class CueStreamAccumulator {
       if (_historyMarked(obj)) return; // 历史错误不入本轮/不占缓冲
       if (_terminalSuccess) { _noteStructured(obj); return; }
       if (_awaitingAck && !_replaying) {
-        _bufferPreAck(obj, obj, sids.isNotEmpty);
+        _bufferPreAck(obj, obj, sids.isNotEmpty, sessionUid: sessionUid);
         return;
       }
       _noteStructured(obj);
@@ -343,7 +428,7 @@ class CueStreamAccumulator {
       // 非 event 结构帧 ack 前同样延迟:结构错误不抢先定类停号,
       // ack 后重放判定,ack 永不到 finish 兜底。
       if (_awaitingAck && !_replaying) {
-        _bufferPreAck(const {'type': '_structured'}, obj, sids.isNotEmpty);
+        _bufferPreAck(const {'type': '_structured'}, obj, sids.isNotEmpty, sessionUid: sessionUid);
         return;
       }
       _noteStructured(obj);
@@ -371,7 +456,11 @@ class CueStreamAccumulator {
       // 信封层历史标记:外层 obj 或 notify 事件本身带历史/重放
       // 标记时整批增量都是历史重放,不逐 item 放行冒充新回复。
       if (_historyMarked(obj) || _historyMarked(evMap)) return;
-      // notify 帧不 note 外层(全嵌套含他会话 item);只在逐 item
+      // 信封 error429/验证码不丢项:obj/evMap 浅层结构先分类,
+      // 不因只逐 item 处理而静默成功。
+      _noteEnvelope(obj, const {'event'});
+      _noteEnvelope(evMap, const {'events', 'items'});
+      // notify 帧不 note 外层全嵌套(含他会话 item);逐 item
       // sid 过滤后由 _pushSingle/递归 note 本会话 inner。
       final arr = evMap['events'] ?? evMap['items'];
       if (arr is! List) {
@@ -411,6 +500,8 @@ class CueStreamAccumulator {
           final isid = itemSids.isEmpty ? '' : itemSids.single;
           if (isid.isNotEmpty && isid != sessionUid.trim()) continue;
           if (inner['type'] == 'eventsNotifyEventsAfter') {
+            // 嵌套 notify 的 item 信封错误不随外壳丢失。
+            _noteEnvelope(item.cast<String, dynamic>(), const {'event'});
             _pushFrame({'type': 'event', 'sessionId': isid, 'event': inner}, sessionUid, depth: depth + 1);
           } else {
             // notify 终态须 item/inner 自带匹配 sid,外层 notify 的
@@ -418,7 +509,11 @@ class CueStreamAccumulator {
             // 过滤,不只查 inner。
             _pushSingle(inner,
                 sidVerified: itemSids.isNotEmpty,
-                outer: item.cast<String, dynamic>());
+                outer: item.cast<String, dynamic>(),
+                sessionUid: sessionUid,
+                // notify 内容须 item/inner 自带匹配 sid:无 sid
+                // 历史增量不冒充本轮成功(终态门同规)。
+                requireSidForContent: true);
           }
         }
       }
@@ -427,7 +522,9 @@ class CueStreamAccumulator {
     // ack 前不抢先 note 外层结构(错误延迟判定);用户回显外层
     // 结构字段不污染分类。_pushSingle 缓冲/判定时刻统一 note。
     _pushSingle(evMap,
-        sidVerified: sids.isNotEmpty || evSids.isNotEmpty, outer: obj);
+        sidVerified: sids.isNotEmpty || evSids.isNotEmpty,
+        outer: obj,
+        sessionUid: sessionUid);
   }
 
   bool get _awaitingAck => !userMsgAcked;
@@ -435,7 +532,7 @@ class CueStreamAccumulator {
   // ack 身份别名:id/messageId/userMessageId/clientId 任一与
   // 本轮 msgId 一致才认 ack;多别名取值冲突不认(防别名冒充)。
   Set<String> _ackIds(Map<String, dynamic> ev) => {
-        for (final k in const ['id', 'messageId', 'userMessageId', 'clientId', 'clientMessageId'])
+        for (final k in const ['id', 'messageId', 'message_id', 'userMessageId', 'user_message_id', 'clientId', 'clientMessageId', 'client_message_id', 'msgId'])
           if (ev[k] != null && '${ev[k]}'.trim().isNotEmpty) '${ev[k]}'.trim(),
       };
   bool _isAckChat(Map<String, dynamic> ev) {
@@ -454,7 +551,7 @@ class CueStreamAccumulator {
     buffered.sort((a, b) {
       // 重放序:ev/outer 时间戳优先,同刻按 delta seq 标记,
       // 再按到达序;无 ts 帧不被 ack 时刻一刀切排到终态后截断。
-      int tsOf(({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq}) e) =>
+      int tsOf(({Map<String, dynamic> ev, Map<String, dynamic>? outer, bool sidVerified, int seq, bool stop, String sessionUid, bool requireSid}) e) =>
           _tsMs(e.ev['timestamp'] ?? e.ev['ts'] ??
               e.outer?['timestamp'] ?? e.outer?['ts']) ??
           _ackTs ??
@@ -474,10 +571,14 @@ class CueStreamAccumulator {
     _replaying = true;
     try {
       for (final b in buffered) {
-        if (errorsOnly && !_isStopEv(b.ev, b.outer)) {
+        if (errorsOnly && !b.stop) { // 缓存分类,不重扫
           continue;
         }
-        _pushSingle(b.ev, sidVerified: b.sidVerified, outer: b.outer);
+        _pushSingle(b.ev,
+            sidVerified: b.sidVerified,
+            outer: b.outer,
+            sessionUid: b.sessionUid,
+            requireSidForContent: b.requireSid);
       }
     } finally {
       _replaying = false;
@@ -485,10 +586,36 @@ class CueStreamAccumulator {
   }
 
   void _pushSingle(Map<String, dynamic> ev,
-      {bool sidVerified = false, Map<String, dynamic>? outer}) {
+      {bool sidVerified = false,
+      Map<String, dynamic>? outer,
+      String sessionUid = '',
+      bool requireSidForContent = false}) {
     final type = ev['type']?.toString() ?? '';
-    final ts = _tsMs(ev['timestamp'] ?? ev['ts']);
+    final ts = _evTs(ev, outer);
     final stale = _isStaleTs(ts);
+    // sid 别名增量核查:delta/meta/parent 层别名与本会话不符
+    // 即他会话帧,内容/终态都不认(无 sidVerified 不成功)。
+    if (sessionUid.trim().isNotEmpty) {
+      final nestedSids = <String>{};
+      var nestedMalformed = false;
+      for (final k in const ['delta', 'meta', 'metadata', 'parent', 'source', 'context']) {
+        final v = ev[k];
+        if (v is Map) {
+          if (_sidMalformed(v)) nestedMalformed = true;
+          nestedSids.addAll(_sidValues(v));
+        }
+      }
+      if (nestedMalformed || nestedSids.length > 1) {
+        _noteStructured(
+            {'type': 'error', 'message': 'protocol session id conflict'});
+        return;
+      }
+      if (nestedSids.isNotEmpty &&
+          nestedSids.single != sessionUid.trim()) {
+        return;
+      }
+      if (nestedSids.isNotEmpty) sidVerified = true;
+    }
     // 终态吸收(含 notify 内帧):陈旧帧不改写结果/分类,新鲜迟到
     // 错误只合并分类不 unset 终态。
     if (settled && errorMsg != null) {
@@ -510,7 +637,8 @@ class CueStreamAccumulator {
     if (_awaitingAck && !_replaying && !_isAckChat(ev)) {
       // ack 前全帧缓冲:delta/全文/状态/错误一律延迟到 ack 后
       // 按 ts 重放判定,错误不抢先终态(ack 永不到 finish 兜底)。
-      _bufferPreAck(ev, outer, sidVerified);
+      _bufferPreAck(ev, outer, sidVerified,
+          sessionUid: sessionUid, requireSid: requireSidForContent);
       return;
     }
     if (outer != null && !isUserChat) _noteStructured(outer);
@@ -526,6 +654,7 @@ class CueStreamAccumulator {
     switch (type) {
       case 'chatDelta':
         if (_awaitingAck || stale || _historyMarked(ev)) return;
+        if (requireSidForContent && !sidVerified) return;
         if ((ev['sender']?.toString() ?? ev['role']?.toString() ?? 'assistant') != 'assistant') return;
         final deltaMap = ev['delta'] is Map ? (ev['delta'] as Map) : null;
         if (deltaMap != null && _historyMarked(deltaMap.cast<String, dynamic>())) return;
@@ -563,6 +692,7 @@ class CueStreamAccumulator {
           return;
         }
         if (_awaitingAck || stale || sender != 'assistant') return;
+        if (requireSidForContent && !sidVerified) return;
         if (_historyMarked(ev)) return;
         final msgId = ev['id']?.toString() ?? '_default';
         final content = _extractContent(ev);
