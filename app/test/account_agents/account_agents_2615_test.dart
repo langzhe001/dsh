@@ -19,6 +19,8 @@ AccountRecord _cue({AuthSource source = AuthSource.verified, String id = 'acct-c
   authSource: source,
   authCookieExact: true,
   riskAcknowledgedMs: 1,
+  quotaUsedPercent: 10,
+  quotaUpdatedMs: 9999999999999,
   createdMs: 1,
 );
 

@@ -185,6 +185,9 @@ abstract final class DomSender {
       return await sendOnce(account, prompt, transport: transport);
     } on DomSendException catch (e) {
       final errNow = DateTime.now().millisecondsSinceEpoch;
+      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
+        AntiBanPolicy.quarantineChannel(account.channel);
+      }
       await (switch (e.kind) {
         ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
         ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
@@ -192,8 +195,12 @@ abstract final class DomSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
+      }).then((_) {
+        AntiBanPolicy.clearQuarantine(account.channel);
+        return account;
       }).catchError((Object persistError) {
-        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+        // 隔离保留:落盘成功前整渠道停选,不换号续打。
+        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
       });
       rethrow;
     } finally {

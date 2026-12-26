@@ -44,10 +44,11 @@ typedef XiaodouPollTransport = Future<List<Map<String, dynamic>>> Function(
 });
 
 class XiaodouSendException implements Exception {
-  XiaodouSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  XiaodouSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown, this.partialText = ''});
   final String message;
   final TurnOutcome outcome;
   final ChannelErrorKind kind;
+  final String partialText;
   @override
   String toString() => 'XiaodouSendException($outcome,$kind): $message';
 }
@@ -352,6 +353,7 @@ abstract final class XiaodouSender {
         acc.errorMsg ?? '小豆限流 429',
         outcome: TurnOutcome.submitted,
         kind: acc.errorCode == 429 ? ChannelErrorKind.rateLimited : ChannelFlow.classifyNativeError(acc.errorMsg!),
+        partialText: acc.combinedText,
       );
     }
     var text = acc.combinedText;
@@ -428,6 +430,9 @@ abstract final class XiaodouSender {
       return await sendOnce(account, prompt, transport: transport, pollTransport: pollTransport);
     } on XiaodouSendException catch (e) {
       final errNow = DateTime.now().millisecondsSinceEpoch;
+      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
+        AntiBanPolicy.quarantineChannel(account.channel);
+      }
       await (switch (e.kind) {
         ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
         ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
@@ -435,8 +440,12 @@ abstract final class XiaodouSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
+      }).then((_) {
+        AntiBanPolicy.clearQuarantine(account.channel);
+        return account;
       }).catchError((Object persistError) {
-        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+        // 隔离保留:落盘成功前整渠道停选,不换号续打。
+        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
       });
       rethrow;
     } finally {

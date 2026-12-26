@@ -27,6 +27,8 @@ enum ChannelStartBlock {
   cooling,
   busy,
   exhausted,
+  quotaUnknown,
+  quarantined,
 }
 
 class ChannelDescriptor {
@@ -163,6 +165,8 @@ abstract final class ChannelFlow {
       AccountHealth.needsAuth => ChannelStartBlock.needsAuth,
       AccountHealth.busy => ChannelStartBlock.busy,
       AccountHealth.exhausted => ChannelStartBlock.exhausted,
+      AccountHealth.quotaUnknown => ChannelStartBlock.quotaUnknown,
+      AccountHealth.quarantined => ChannelStartBlock.quarantined,
       AccountHealth.ok || AccountHealth.warnQuota => null,
     };
   }
@@ -240,7 +244,7 @@ abstract final class ChannelFlow {
   }) {
     if (account.channel != channel || !AccountChannelGate.allows(channel)) return null;
     final block = startBlock(account, nowMs);
-    if (block != null && block != ChannelStartBlock.busy) return null;
+    if (block != null && block != ChannelStartBlock.busy && block != ChannelStartBlock.quotaUnknown) return null;
     return _fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
   }
 

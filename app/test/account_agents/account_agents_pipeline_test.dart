@@ -86,7 +86,9 @@ void main() {
       enabled: true,
       authenticated: true,
       riskAcknowledgedMs: 1,
-      createdMs: 0,
+      quotaUsedPercent: 10,
+  quotaUpdatedMs: 9999999999999,
+  createdMs: 0,
     );
     SharedPreferences.setMockInitialValues({});
     await SharedPreferences.getInstance();

@@ -221,6 +221,16 @@ abstract final class HarkSender {
     for (final fr in frames) {
       final v = fr is String ? _jsonOrNull(fr) : (fr is Map ? fr.cast<String, dynamic>() : null);
       if (v == null) return false;
+      // frame 严格:未知 type/结构错误不算基线成功。
+      final type = v['type'];
+      if (type == 'snapshot') {
+        final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
+        if (data['messages'] is! List && data['messages'] is! Map) return false;
+      } else if (type == 'patches') {
+        if (v['data'] is! List && v['patches'] is! List) return false;
+      } else {
+        return false;
+      }
       _applyFrame(v, messages);
     }
     return true;
@@ -229,11 +239,14 @@ abstract final class HarkSender {
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m) {
     final mid = (m['id']?.toString() ?? id ?? '').trim();
     if (mid.isEmpty) return;
-    messages[mid] = _Msg(
+    final prev = messages[mid];
+    final msg = _Msg(
       m['role']?.toString() ?? '',
       (m['content'] ?? m['text'] ?? m['message'] ?? '').toString(),
       m['isStreaming'] == true,
     );
+    if (prev != null) msg.seenDeltas.addAll(prev.seenDeltas);
+    messages[mid] = msg;
   }
 
   static void _applyFrame(Map<String, dynamic> frame, Map<String, _Msg> messages) {
@@ -265,7 +278,11 @@ abstract final class HarkSender {
               final existing = id == null ? null : messages[id];
               if (existing != null) {
                 final c = fields['content'] ?? fields['text'] ?? fields['message'];
-                if (c is String) existing.content = c;
+                if (c is String) {
+                  existing.content = c;
+                  // 有全文时同 patch delta 不再追加,防双计。
+                  if (fields['delta'] is String) existing.seenDeltas.add(fields['delta'] as String);
+                }
                 if (fields['delta'] is String) {
                   final d = fields['delta'] as String;
                   // frames 重放同一 delta 不得重复拼接成假长回复。
@@ -291,8 +308,9 @@ abstract final class HarkSender {
   ) {
     // 优先本轮 responseMessageId,其次新 assistant 消息。
     final direct = messages[responseId];
-    if (direct != null && direct.content.trim().isNotEmpty && !direct.streaming) {
-      return direct.content.trim();
+    if (direct != null) {
+      // 本轮 responseId 已出现只等它,不 fallback 认别的新消息。
+      return (!direct.streaming && direct.content.trim().isNotEmpty) ? direct.content.trim() : '';
     }
     for (final e in messages.entries) {
       final m = e.value;
@@ -347,6 +365,9 @@ abstract final class HarkSender {
     } on HarkSendException catch (e) {
       // 错误生产者:auth/banned->NeedsAuth,429/风控->冷却,协议->停用。
       final errNow = DateTime.now().millisecondsSinceEpoch;
+      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
+        AntiBanPolicy.quarantineChannel(account.channel);
+      }
       await (switch (e.kind) {
         ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
         ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
@@ -354,8 +375,12 @@ abstract final class HarkSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
+      }).then((_) {
+        AntiBanPolicy.clearQuarantine(account.channel);
+        return account;
       }).catchError((Object persistError) {
-        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+        // 隔离保留:落盘成功前整渠道停选,不换号续打。
+        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
       });
       rethrow;
     } finally {

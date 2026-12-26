@@ -11,7 +11,7 @@ import 'dart:math';
 import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
 
-enum AccountHealth { ok, warnQuota, exhausted, cooling, busy, unauthenticated, needsAuth, unacknowledged, disabled }
+enum AccountHealth { ok, warnQuota, exhausted, cooling, busy, unauthenticated, needsAuth, unacknowledged, disabled, quotaUnknown, quarantined }
 
 class AccountReservation {
   const AccountReservation(this.accountId, this.token, this.expiresMs);
@@ -29,6 +29,13 @@ abstract final class AntiBanPolicy {
   static const maxJitterMs = 1500;
   static const maxConcurrentPerAccount = 1;
   static final _reservations = <String, AccountReservation>{};
+
+  /// 停号落盘失败的渠道级内存隔离:落盘成功前整渠道停选,
+  /// 防换号续打;落盘成功后移除由持久状态接管。
+  static final _quarantinedChannels = <AccountChannel>{};
+  static void quarantineChannel(AccountChannel c) => _quarantinedChannels.add(c);
+  static void clearQuarantine(AccountChannel c) => _quarantinedChannels.remove(c);
+  static bool isQuarantined(AccountChannel c) => _quarantinedChannels.contains(c);
 
   static void _pruneReservations(int nowMs) => _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
 
@@ -61,13 +68,17 @@ abstract final class AntiBanPolicy {
   }
 
   static AccountHealth health(AccountRecord a, int nowMs) {
+    if (_quarantinedChannels.contains(a.channel)) return AccountHealth.quarantined;
     if (a.needsAuth) return AccountHealth.needsAuth;
     if (!a.enabled) return AccountHealth.disabled;
     if (a.riskAcknowledgedMs == 0) return AccountHealth.unacknowledged;
     if (a.cooldownUntilMs > nowMs) return AccountHealth.cooling;
     if (!a.authenticated) return AccountHealth.unauthenticated;
     if (a.busyUntilMs > nowMs) return AccountHealth.busy;
-    final quota = (a.quotaUsedPercent ?? unknownQuotaAssumedPercent).clamp(0, 100);
+    // 额度未知 fail-closed:中央层一律不可用,不按 50% 估放行;
+    // 过期额度(>24h)按未知。须抓取/人工确认后才可发送。
+    if (a.quotaUsedPercent == null || a.quotaStale(nowMs)) return AccountHealth.quotaUnknown;
+    final quota = a.quotaUsedPercent!.clamp(0, 100);
     if (quota >= quotaStopPercent) return AccountHealth.exhausted;
     if (quota >= quotaWarnPercent) return AccountHealth.warnQuota;
     return AccountHealth.ok;
@@ -218,8 +229,18 @@ abstract final class AntiBanPolicy {
     if (reservation.accountId != accountId || !ownsReservation(accountId, reservation.token, nowMs)) {
       return null;
     }
+    // 预留后复查停轮:同渠道任一冷却/NeedsAuth/隔离即拒绝,
+    // 本号健康非 ok/warnQuota(busy 为本轮占号豁免)拒绝。
+    if (_quarantinedChannels.contains(channel)) return null;
+    if (accounts.any((a) => a.channel == channel && (a.cooldownUntilMs > nowMs || (a.needsAuth && a.enabled)))) {
+      return null;
+    }
     for (final a in accounts) {
-      if (a.id == accountId && a.channel == channel) return (a, reservation);
+      if (a.id == accountId && a.channel == channel) {
+        final h = health(a, nowMs);
+        if (h != AccountHealth.ok && h != AccountHealth.warnQuota && h != AccountHealth.busy) return null;
+        return (a, reservation);
+      }
     }
     return null;
   }

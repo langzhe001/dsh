@@ -386,8 +386,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
         val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
-        if (cookie.isNullOrEmpty()) {
-            result.error("HARK_COOKIE_MISSING", null, null)
+        if (cookie.isNullOrEmpty() || !hasSessionCookie("hark", cookie)) {
+            result.error("HARK_NEEDS_AUTH", null, null)
             return
         }
         thread {
@@ -481,6 +481,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "/im/chain/recent_conv?aid=$XIAODOU_AID&device_platform=android&version_code=$XIAODOU_VERSION_CODE",
             body.toString(), "application/json", 30000,
         )
+        if (status == 429) throw IllegalStateException("PRE_XIAODOU_HTTP_429")
         if (status == 401 || status == 403) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
         val valObj = try { org.json.JSONObject(text) } catch (e: Exception) {
             throw IllegalStateException("PRE_XIAODOU_RECENT_PARSE")
@@ -512,6 +513,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (botId.isEmpty()) {
             botId = try {
                 val (ls, lt) = xiaodouPost(cookie, "/alice/user/launch/core?aid=$XIAODOU_AID", "{}", "application/json", 15000)
+                if (ls == 429) throw IllegalStateException("PRE_XIAODOU_HTTP_429")
                 if (ls in 200..299) {
                     org.json.JSONObject(lt).optJSONObject("data")?.optString("assistant_bot_id")?.trim()
                         ?.takeIf { it.isNotEmpty() } ?: XIAODOU_DEFAULT_BOT_ID
@@ -936,7 +938,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
         val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
-        if (cookie.isNullOrEmpty()) {
+        if (cookie.isNullOrEmpty() || !hasSessionCookie("cue", cookie)) {
             result.error("CUE_NEEDS_AUTH", "cookie missing", null)
             return
         }
@@ -944,7 +946,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             var submitted = false
             var ws: CueWs? = null
             try {
-                val token = cueToken(cookie)
+                val token = cueToken(cookie) ?: throw IllegalStateException("CUE_NEEDS_AUTH")
                 // 1) 选会话:ListAgentsV2 优先 isManus,无则 InitManusAgent。
                 var sessionUid: String? = null
                 val (listStatus, listBody) = cueRpc(
@@ -1474,7 +1476,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
         val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
-        if (cookie.isNullOrEmpty()) {
+        if (cookie.isNullOrEmpty() || !hasSessionCookie("muse", cookie)) {
             result.error("MUSE_NEEDS_AUTH", null, null)
             return
         }
@@ -1562,6 +1564,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     try {
                         val notaryBody = org.json.JSONObject().put("vmName", vmName).toString()
                         val (ns, nb) = musePost(cookie, "/api/hatch/noise-notary-token", notaryBody, 15000, userAgent)
+                        if (ns == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
                         if (ns in 200..299) {
                             val nv = org.json.JSONObject(nb)
                             notaryToken = nv.optString("notaryToken").ifEmpty { nv.optString("notary_token") }
@@ -1808,6 +1811,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val json = if (binding.channel == "cue") {
                     val token = cueToken(cookie)
                     val (st, body) = cueRpc(cookie, token, "user.v1.UserService/GetAvailableCredits", "{}")
+                    if (st == 429) throw IllegalStateException("PRE_QUOTA_HTTP_429")
                     if (st == 401 || st == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
                     if (st in 200..299) {
                         org.json.JSONObject().put("credits", org.json.JSONObject(body)).toString()

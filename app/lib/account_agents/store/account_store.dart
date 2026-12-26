@@ -45,6 +45,7 @@ class AccountRecord {
     this.needsAuth = false,
     this.busyUntilMs = 0,
     int? quotaUsedPercent,
+    this.quotaUpdatedMs = 0,
     this.cooldownUntilMs = 0,
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
@@ -91,6 +92,10 @@ class AccountRecord {
 
   /// 订阅额度已用百分比;null=未知(按 50% 误判明示,见抗封策略)。
   final int? quotaUsedPercent;
+  final int quotaUpdatedMs;
+
+  /// 额度时效:>24h 或无时间戳按未知(fail-closed)。
+  bool quotaStale(int nowMs) => quotaUpdatedMs <= 0 || nowMs - quotaUpdatedMs > 24 * 3600 * 1000;
   final int cooldownUntilMs;
   final int lastUsedMs;
 
@@ -114,6 +119,7 @@ class AccountRecord {
     bool? needsAuth,
     int? busyUntilMs,
     Object? quotaUsedPercent = _unset,
+    int? quotaUpdatedMs,
     int? cooldownUntilMs,
     int? lastUsedMs,
     int? riskAcknowledgedMs,
@@ -134,6 +140,7 @@ class AccountRecord {
     needsAuth: needsAuth ?? this.needsAuth,
     busyUntilMs: busyUntilMs ?? this.busyUntilMs,
     quotaUsedPercent: identical(quotaUsedPercent, _unset) ? this.quotaUsedPercent : quotaUsedPercent as int?,
+    quotaUpdatedMs: quotaUpdatedMs ?? this.quotaUpdatedMs,
     cooldownUntilMs: cooldownUntilMs ?? this.cooldownUntilMs,
     lastUsedMs: lastUsedMs ?? this.lastUsedMs,
     riskAcknowledgedMs: riskAcknowledgedMs ?? this.riskAcknowledgedMs,
@@ -157,6 +164,7 @@ class AccountRecord {
     'needsAuth': needsAuth,
     'busyUntilMs': busyUntilMs,
     'quotaUsedPercent': quotaUsedPercent,
+    'quotaUpdatedMs': quotaUpdatedMs,
     'cooldownUntilMs': cooldownUntilMs,
     'lastUsedMs': lastUsedMs,
     'riskAcknowledgedMs': riskAcknowledgedMs,
@@ -183,6 +191,7 @@ class AccountRecord {
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
+    quotaUpdatedMs: j['quotaUpdatedMs'] as int? ?? 0,
     cooldownUntilMs: j['cooldownUntilMs'] as int? ?? 0,
     lastUsedMs: j['lastUsedMs'] as int? ?? 0,
     riskAcknowledgedMs: j['riskAcknowledgedMs'] as int? ?? 0,
@@ -429,7 +438,8 @@ final class AccountStore {
           (record.cooldownUntilMs != old.cooldownUntilMs ||
               record.busyUntilMs != old.busyUntilMs ||
               record.lastUsedMs != old.lastUsedMs ||
-              record.quotaUsedPercent != old.quotaUsedPercent)) {
+              record.quotaUsedPercent != old.quotaUsedPercent ||
+              record.quotaUpdatedMs != old.quotaUpdatedMs)) {
         throw StateError('ACCOUNT_ANTIBAN_GUARD');
       }
     }
@@ -533,7 +543,7 @@ final class AccountStore {
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
     return _upsert(
-      stored.copyWith(quotaUsedPercent: usedPercent, proxyUrl: null, hasProxy: stored.hasProxy),
+      stored.copyWith(quotaUsedPercent: usedPercent, quotaUpdatedMs: usedPercent == null ? 0 : DateTime.now().millisecondsSinceEpoch, proxyUrl: null, hasProxy: stored.hasProxy),
       trustedTransition: true,
     );
   });

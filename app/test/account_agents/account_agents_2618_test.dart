@@ -26,6 +26,8 @@ AccountRecord _rec(
   authSource: source,
   authCookieExact: true,
   riskAcknowledgedMs: 1,
+  quotaUsedPercent: 10,
+  quotaUpdatedMs: 9999999999999,
   createdMs: 1,
 );
 

@@ -260,7 +260,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('人工确认 Muse 额度'),
+        title: const Text('人工确认额度'),
         content: TextField(
           controller: controller,
           keyboardType: TextInputType.number,
@@ -280,7 +280,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
     }
     await _guard(() async {
       await _store.recordQuota(account, v);
-      _snack('Muse 额度已人工确认:已用 $v%');
+      _snack('额度已人工确认:已用 $v%(24 小时内有效)');
     });
   }
 
@@ -490,7 +490,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(quota[i] == null ? '—' : '${quota[i]!.usedPercent}%'),
-                    if (_accounts[i].channel == AccountChannel.muse)
+                    if (!QuotaFetch.supports(_accounts[i].channel) && _accounts[i].channel != AccountChannel.gemini && _accounts[i].channel != AccountChannel.dot)
                       TextButton(
                         onPressed: () => unawaited(_manualQuota(_accounts[i])),
                         child: const Text('人工确认额度'),

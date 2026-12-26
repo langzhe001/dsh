@@ -37,10 +37,11 @@ typedef CueTransport = Future<CueNativeResult> Function(
 });
 
 class CueSendException implements Exception {
-  CueSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  CueSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown, this.partialText = ''});
   final String message;
   final TurnOutcome outcome;
   final ChannelErrorKind kind;
+  final String partialText;
   @override
   String toString() => 'CueSendException($outcome,$kind): $message';
 }
@@ -231,7 +232,7 @@ abstract final class CueSender {
     // 抛错带部分文本,生产者落盘冷却。
     final errKind = ChannelFlow.classifyNativeError(acc.errorMsg ?? '');
     if (acc.errorMsg != null && errKind != ChannelErrorKind.network && errKind != ChannelErrorKind.unknown) {
-      throw CueSendException(acc.errorMsg!, outcome: TurnOutcome.submitted, kind: errKind);
+      throw CueSendException(acc.errorMsg!, outcome: TurnOutcome.submitted, kind: errKind, partialText: text);
     }
     if (text.isEmpty) {
       // 已提交但无有效回复:cue 永不 DOM 回退,只如实抛。
@@ -286,6 +287,9 @@ abstract final class CueSender {
       return await sendOnce(account, prompt, transport: transport);
     } on CueSendException catch (e) {
       final errNow = DateTime.now().millisecondsSinceEpoch;
+      if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
+        AntiBanPolicy.quarantineChannel(account.channel);
+      }
       await (switch (e.kind) {
         ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
         ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
@@ -293,8 +297,12 @@ abstract final class CueSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
+      }).then((_) {
+        AntiBanPolicy.clearQuarantine(account.channel);
+        return account;
       }).catchError((Object persistError) {
-        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+        // 隔离保留:落盘成功前整渠道停选,不换号续打。
+        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
       });
       rethrow;
     } finally {

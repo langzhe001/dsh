@@ -35,6 +35,8 @@ AccountRecord _rec({
   enabled: enabled,
   authenticated: authenticated,
   needsAuth: needsAuth,
+  quotaUsedPercent: 10,
+  quotaUpdatedMs: 9999999999999,
   createdMs: 1,
 );
 

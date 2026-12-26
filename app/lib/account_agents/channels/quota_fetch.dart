@@ -13,6 +13,7 @@ import 'dart:convert';
 import '../gate/account_channel_gate.dart';
 import 'channel_adapter.dart' show ChannelErrorKind, ChannelFlow;
 import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
 
 typedef QuotaTransport = Future<String> Function(AccountRecord account);
@@ -89,15 +90,19 @@ abstract final class QuotaFetch {
       int? primaryPct;
       for (final item in usage) {
         final m = _map(item);
-        final t = _num(m, ['total_amount']) ?? 0;
-        final u = _num(m, ['used_amount']) ?? 0;
-        if (t < 0 || u < 0) return null;
+        final t = _num(m, ['total_amount']);
+        final u = _num(m, ['used_amount']);
+        // 缺字段/非 finite 不得默认 0 冒充已知额度。
+        if (t == null || u == null || !t.isFinite || !u.isFinite || t < 0 || u < 0) return null;
         totalSum += t;
         usedSum += u;
         final title = (m['title'] as String?)?.trim() ?? '';
         final cat = (m['category'] as num?)?.toInt() ?? 0;
         if (primaryPct == null && (title == '套餐' || cat == 1)) {
-          primaryPct = (m['used_percent'] as num?)?.toInt().clamp(0, 100);
+          final rawPct = (m['used_percent'] as num?)?.toDouble();
+          primaryPct = (rawPct == null || !rawPct.isFinite || rawPct < 0 || rawPct > 100)
+              ? null
+              : rawPct.toInt();
         }
       }
       if (totalSum > 0) {
@@ -158,19 +163,29 @@ abstract final class QuotaFetch {
     } catch (e) {
       // auth/429/风控/封禁落盘停号冷却,不只抛给 UI 了事。
       final kind = ChannelFlow.classifyNativeError('$e');
+      if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
+        AntiBanPolicy.quarantineChannel(stored.channel);
+      }
       await (switch (kind) {
         ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(stored, now),
         ChannelErrorKind.rateLimited ||
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(stored, now),
         _ => Future.value(stored),
+      }).then((_) {
+        AntiBanPolicy.clearQuarantine(stored.channel);
+        return stored;
       }).catchError((Object persistError) {
-        throw StateError('停号落盘失败(fail-closed):$persistError;原错误:$e');
+        throw StateError('停号落盘失败(fail-closed,渠道已隔离):$persistError;原错误:$e');
       });
       rethrow;
     }
     final used = parseUsedPercent(stored.channel, json);
-    if (used == null) return null;
+    if (used == null) {
+      // 解析未知清旧缓存,旧低额度不得继续冒充当前额度。
+      await store.recordQuota(stored, null);
+      return null;
+    }
     await store.recordQuota(stored, used);
     return used;
   }
