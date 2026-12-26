@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
+import 'community_services_state.dart';
 import 'public_count_cache.dart';
 import '../update/update_config.dart' show updateRepo;
 
@@ -31,6 +32,7 @@ class GithubStars extends Notifier<int?> {
     final asked = _asked;
     if (asked != null && !now.isBefore(asked) && now.difference(asked) < const Duration(minutes: 10)) return;
     _asked = now;
+    if (!await CommunityServicesGate.allows(CommunityService.share)) return;
     final endpoint = Uri.https('api.github.com', '/repos/$updateRepo');
     final stars = await publicCount(
       endpoint,

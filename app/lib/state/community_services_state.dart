@@ -4,6 +4,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'network_log.dart';
+
 /// 一项可单独开关的社区/作者服务。
 enum CommunityService { market, workshop, share, remoteServer, updateMirror }
 
@@ -161,9 +163,26 @@ abstract final class CommunityServicesGate {
   static bool isAuthorHost(String host) =>
       host == 'chimneys.ai' || host.endsWith('.chimneys.ai') || host == 'dshtui.com' || host.endsWith('.dshtui.com') || host == 'r2049.cn' || host.endsWith('.r2049.cn');
 
-  /// [url] 是作者域名且 [service] 未开启时为 true,调用方应拒绝发请求。
-  static Future<bool> blocks(CommunityService service, Uri url) async =>
-      isAuthorHost(url.host) && !await allows(service);
+  /// 第三方市场目录域名:非作者域名,但同样归市场开关管控。
+  static bool isCatalogHost(String host) =>
+      host == 'dsh-market-pro.com' ||
+      host.endsWith('.dsh-market-pro.com') ||
+      host == 'dshfind.com' ||
+      host.endsWith('.dshfind.com') ||
+      host == 'ccch1mneyyy.github.io';
+
+  /// [url] 归 [service] 管控的域名:作者域名归各服务,第三方目录归市场。
+  static bool gatedHost(CommunityService service, String host) =>
+      isAuthorHost(host) || (service == CommunityService.market && isCatalogHost(host));
+
+  /// [url] 是受管控域名且 [service] 未开启时为 true,调用方应拒绝发请求。
+  /// 每次判定留联网日志(域名/时间/开关归属/放行或拦截)。
+  static Future<bool> blocks(CommunityService service, Uri url) async {
+    if (!gatedHost(service, url.host)) return false;
+    final allowed = await allows(service);
+    await NetworkLog.record(url.host, service.name, allowed);
+    return !allowed;
+  }
 
   static Future<bool> allows(CommunityService service) async {
     final memory = _memory;

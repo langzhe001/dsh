@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/community_services_state.dart';
 import '../theme/app_icons.dart';
+import 'network_log_page.dart';
 import 'settings_widgets.dart';
 
 /// 通用分区的色相(SettingsHues.general),本分区紧随其后。
@@ -55,7 +56,7 @@ class CommunityServicesSection extends ConsumerWidget {
           service: CommunityService.market,
           icon: AppIcons.plugin,
           title: '市场',
-          subtitle: 'go.chimneys.ai、dl.chimneys.ai · 拉取目录与安装包',
+          subtitle: 'go.chimneys.ai、dl.chimneys.ai、dsh-market-pro.com、api.dshfind.com · 拉取目录与安装包',
         ),
         serviceTile(
           service: CommunityService.workshop,
@@ -74,6 +75,16 @@ class CommunityServicesSection extends ConsumerWidget {
           icon: AppIcons.remoteHosts,
           title: '默认远程服务器',
           subtitle: 'dsh.r2049.cn · 账号登录与远程控制',
+        ),
+        SettingsTile(
+          key: const ValueKey('community-network-log'),
+          icon: AppIcons.community,
+          tint: _tint,
+          title: '联网日志',
+          subtitle: '门控放行与拦截记录:域名、时间、开关归属',
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const NetworkLogPage()),
+          ),
         ),
         serviceTile(
           service: CommunityService.updateMirror,
