@@ -8,21 +8,21 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: Version name (2.4.4)
+        description: Version name (2.4.5)
         required: true
-        default: '2.4.4'
+        default: '2.4.5'
         type: string
       release_tag:
-        description: Release tag (v2.4.4-lz)
+        description: Release tag (v2.4.5-lz)
         required: true
-        default: 'v2.4.4-lz'
+        default: 'v2.4.5-lz'
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk-${{ inputs.release_tag || 'v2.4.4-lz' }}
+  group: build-apk-${{ inputs.release_tag || 'v2.4.5-lz' }}
   cancel-in-progress: false
 
 env:
@@ -134,13 +134,19 @@ jobs:
 
       - name: Build signed arm64 APK
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.4.4' }}
-        run: tooling/build-apk.sh --no-companion --no-star --build-name "$VERSION_NAME"
+          VERSION_NAME: ${{ inputs.version_name || '2.4.5' }}
+        run: |
+          set -o pipefail
+          if ! tooling/build-apk.sh --no-companion --no-star --build-name "$VERSION_NAME" 2>&1 | tee /tmp/build.log; then
+            grep -E "e: file|error:|FAILED|What went wrong|Execution failed|Unresolved|not found|No such" /tmp/build.log | head -30 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+            tail -30 /tmp/build.log | while IFS= read -r line; do echo "::error::TAIL ${line//%/%25}"; done
+            exit 1
+          fi
 
       - name: Rename and checksum
         id: assets
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.4.4' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.4.5' }}
         run: |
           set -euo pipefail
           out=app/build/app/outputs/flutter-apk
@@ -157,7 +163,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-apk-${{ inputs.version_name || '2.4.4' }}
+          name: dsh-apk-${{ inputs.version_name || '2.4.5' }}
           path: |
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS
@@ -166,8 +172,8 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'v2.4.4-lz' }}
-          VERSION_NAME: ${{ inputs.version_name || '2.4.4' }}
+          TAG: ${{ inputs.release_tag || 'v2.4.5-lz' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.4.5' }}
           OUT: ${{ steps.assets.outputs.out }}
           APK: ${{ steps.assets.outputs.apk }}
         run: |
