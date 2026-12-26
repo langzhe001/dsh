@@ -122,7 +122,17 @@ abstract final class AccountProfileStoreBridge {
     required AccountRecord account,
     required String url,
     required AccountVault vault,
+    AccountStore? store,
   }) async {
+    // 新鲜重读:传 store 时以落盘记录为准判启用/忙/冷却/额度,
+    // 过期快照不得绕捕获白名单;绑定不符直接拒绝。
+    if (store != null) {
+      final fresh = (await store.list()).where((a) => a.id == account.id).firstOrNull;
+      if (fresh == null || fresh.channel != account.channel || fresh.profileId != account.profileId) {
+        throw StateError('COOKIE_CAPTURE_BINDING_MISMATCH');
+      }
+      account = fresh;
+    }
     // 捕获步白名单:仅流程含 captureCookie 的渠道可捕获
     // (协议四渠道+DOM 三渠道);dot/gemini 手动,一律拒绝。
     if (!const {

@@ -168,6 +168,10 @@ abstract final class QuotaFetch {
       throw StateError('额度抓取时钟异常,拒绝');
     }
     if (stored.cooldownUntilMs > now || stored.busyUntilMs > now || AntiBanPolicy.isQuarantined(stored.channel)) {
+      // 排除停抓同时清旧额度:隔离/冷却期间旧缓存不得放行。
+      try {
+        await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: stored.quotaUpdatedMs, fetchStartedMs: now);
+      } catch (_) {}
       throw StateError('账号冷却/忙碌/隔离中,额度抓取停抓不撞风控');
     }
     final last = _lastFetchMs[stored.id] ?? 0;
@@ -182,7 +186,15 @@ abstract final class QuotaFetch {
       json = await t(stored);
     } catch (e) {
       _lastFetchMs[stored.id] = now;
-      await ChannelFlow.persistStop(store, stored, ChannelFlow.classifyNativeError('$e'), originalError: e);
+      try {
+        await ChannelFlow.persistStop(store, stored, ChannelFlow.classifyNativeError('$e'), originalError: e);
+      } finally {
+        // 抓取失败清额度(停号落盘后清,防旧快照回写覆盖):
+        // 旧新鲜缓存不得继续放行发送(失败即未知)。
+        try {
+          await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
+        } catch (_) {}
+      }
       rethrow;
     }
     _lastFetchMs[stored.id] = now;
@@ -194,6 +206,10 @@ abstract final class QuotaFetch {
         !fresh.authenticated ||
         fresh.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch ||
         AntiBanPolicy.isQuarantined(stored.channel)) {
+      // 状态变化排除落盘并清旧额度,防排除后旧缓存仍放行。
+      try {
+        await store.recordFetchedQuota(stored, null, expectedQuotaUpdatedMs: expectedStamp, fetchStartedMs: now);
+      } catch (_) {}
       throw StateError('额度抓取期间账号状态变化,结果丢弃');
     }
     final int? used;

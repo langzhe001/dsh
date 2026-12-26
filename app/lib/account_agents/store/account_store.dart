@@ -695,9 +695,10 @@ final class AccountStore {
   }) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_RECOVERY_NOT_CONFIRMED');
     _requireNotDeleting(record.id);
-    AccountChannelGate.require(record.channel);
-    if (record.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
+    // 新鲜重读后按落盘记录查门,不信调用方过期快照的渠道/站点。
     final stored = await _bound(record);
+    AccountChannelGate.require(stored.channel);
+    if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     if (!stored.needsAuth) throw StateError('AUTH_RECOVERY_NOT_NEEDED');
     if (source == AuthSource.verified) await _requireCaptureMarker(stored);
     return _upsert(
@@ -749,11 +750,11 @@ final class AccountStore {
   }) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_NOT_CONFIRMED');
     _requireNotDeleting(record.id);
-    AccountChannelGate.require(record.channel);
-    if (record.channel == AccountChannel.custom) {
-      AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
-    }
     final stored = await _bound(record);
+    AccountChannelGate.require(stored.channel);
+    if (stored.channel == AccountChannel.custom) {
+      AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
+    }
     if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
     if (source == AuthSource.verified) await _requireCaptureMarker(stored);
     return _upsert(

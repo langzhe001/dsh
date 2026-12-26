@@ -249,7 +249,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       }
       final results = await Orchestrator.dispatchTargets(mine, prompt.trim());
       final r = results.first;
-      _snack(r.error != null ? '发送失败:${r.error}' : '回复:${r.text}');
+      _snack(
+        r.error != null
+            ? '发送失败:${r.error}${r.partialText.isEmpty ? '' : '\n已收到部分回复:${r.partialText}'}'
+            : '回复:${r.text}',
+      );
     });
   }
 
@@ -449,7 +453,9 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   '${_accounts[i].needsAuth
                       ? '需重新登录'
                       : _accounts[i].authenticated
-                      ? (_accounts[i].authSource == AuthSource.verified ? '已登录(已验证)' : '已登录(用户自证,未验证)')
+                      ? (_accounts[i].authSource == AuthSource.verified
+                            ? '已登录(cookie 核实,未服务器核实)'
+                            : '已登录(用户自证,未验证)')
                       : '未登录'} · '
                   '额度已用 ${quota[i] == null ? '未知/门关' : '${quota[i]!.usedPercent}%(缓存)'}'
                   '${_accounts[i].hasProxy ? ' · 代理已配(未接线,拒绝发送防直连)' : ' · 直连出口'}',
@@ -481,7 +487,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         ),
         SettingsSection(
           title: '额度板',
-          footer: const Text('Cue/小豆可抓取刷新(未联调,60 秒限频);Muse 无抓取源,人工确认录入(来源=人工,过期请重录);其余本地缓存。门关不供数。85% 警告、100% 停号、未知按 50% 估(Muse 未知直接拒发)。'),
+          footer: const Text('Cue/小豆可抓取刷新(未联调,60 秒限频,失败清额度停发);Muse 无抓取源,人工确认录入(来源=人工,过期请重录);其余本地缓存。门关不供数。85% 警告、100% 停号、额度未知/过期一律拒发不估算。cookie 核实不等于服务器核实登录有效。'),
           children: [
             for (var i = 0; i < _accounts.length; i++)
               ListTile(
@@ -497,7 +503,19 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                       ),
                     if (QuotaFetch.supports(_accounts[i].channel))
                       TextButton(
-                        onPressed: () => unawaited(
+                        onPressed:
+                            !switches.master ||
+                                !switches.channels.contains(_accounts[i].channel) ||
+                                _accounts[i].authSource != AuthSource.verified ||
+                                !_accounts[i].authCookieExact ||
+                                !_accounts[i].authenticated ||
+                                _accounts[i].needsAuth ||
+                                _accounts[i].hasProxy ||
+                                _accounts[i].cooldownUntilMs > DateTime.now().millisecondsSinceEpoch ||
+                                _accounts[i].busyUntilMs > DateTime.now().millisecondsSinceEpoch ||
+                                AntiBanPolicy.isQuarantined(_accounts[i].channel)
+                            ? null
+                            : () => unawaited(
                           _guard(() async {
                             final used = await QuotaFetch.syncQuota(_store, _accounts[i]);
                             _snack(used == null ? '额度未知,已停发待刷新' : '额度已用 $used%');
@@ -589,6 +607,7 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           account: widget.account,
           url: descriptor.loginUrl,
           vault: AccountVault(),
+          store: _store,
         );
         if (mask.isEmpty) throw StateError('未捕获到登录 cookie,请完成登录后再确认');
       }
@@ -605,10 +624,13 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           }.contains(widget.account.channel)
           ? AuthSource.verified
           : AuthSource.userAttested;
-      if (widget.account.needsAuth) {
-        await _store.recoverAuth(widget.account, loginConfirmed: true, source: source);
+      // 新鲜重读决定恢复/首认证,不信页面打开时的过期快照。
+      final fresh = (await _store.list()).where((a) => a.id == widget.account.id).firstOrNull;
+      if (fresh == null) throw StateError('账号记录不存在');
+      if (fresh.needsAuth) {
+        await _store.recoverAuth(fresh, loginConfirmed: true, source: source);
       } else {
-        await _store.confirmFirstAuth(widget.account, loginConfirmed: true, source: source);
+        await _store.confirmFirstAuth(fresh, loginConfirmed: true, source: source);
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录态已确认(仍停用,回列表手动启用)')));

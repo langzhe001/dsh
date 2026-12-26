@@ -560,12 +560,12 @@ abstract final class Orchestrator {
   /// 预留透传渠道层复用(不二次 pickAndReserve 双重占号),
   /// 派发结束统一释放。parallel 并行,其余顺序;单目标失败
   /// 不静默改道其他账号(抗封停轮),结果逐目标如实回。
-  static Future<List<({String id, String? text, Object? error})>> dispatchTargets(
+  static Future<List<({String id, String? text, Object? error, String partialText})>> dispatchTargets(
     List<ResolvedTarget> targets,
     String prompt, {
     GroupMode mode = GroupMode.parallel,
   }) async {
-    Future<({String id, String? text, Object? error})> one(ResolvedTarget t) async {
+    Future<({String id, String? text, Object? error, String partialText})> one(ResolvedTarget t) async {
       try {
         final text = await MemberExecutorRegistry.dispatch(
           t.id,
@@ -573,16 +573,22 @@ abstract final class Orchestrator {
           prompt,
           reservation: t.reservation,
         );
-        return (id: t.id, text: text, error: null);
+        return (id: t.id, text: text, error: null, partialText: '');
       } catch (e) {
-        return (id: t.id, text: null, error: e);
+        // 部分文本随结果回 UI 展示,不随异常吞掉。
+        var partial = '';
+        try {
+          final v = (e as dynamic).partialText;
+          if (v is String) partial = v;
+        } catch (_) {}
+        return (id: t.id, text: null, error: e, partialText: partial);
       } finally {
         t.release();
       }
     }
 
     if (isParallel(mode)) return Future.wait([for (final t in targets) one(t)]);
-    final out = <({String id, String? text, Object? error})>[];
+    final out = <({String id, String? text, Object? error, String partialText})>[];
     for (final t in targets) {
       out.add(await one(t));
     }

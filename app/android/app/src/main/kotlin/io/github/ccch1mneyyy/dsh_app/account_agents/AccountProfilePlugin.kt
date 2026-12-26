@@ -525,6 +525,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         ?.takeIf { it.isNotEmpty() } ?: XIAODOU_DEFAULT_BOT_ID
                 } else XIAODOU_DEFAULT_BOT_ID
             } catch (e: Exception) {
+                // 429/登录失效不得吞掉冒充默认 bot 继续发送撞风控。
+                if (e.message?.contains("429") == true || e.message?.contains("NEEDS_AUTH") == true) throw e
                 XIAODOU_DEFAULT_BOT_ID
             }
         }
@@ -1514,15 +1516,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (rem < 2000) break
                     if (round % 3 == 0) {
                         try {
-                            musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
-                        } catch (_: Exception) { }
+                            val (ws, _) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
+                            if (ws == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
+                            if (ws == 401 || ws == 403) throw IllegalStateException("MUSE_NEEDS_AUTH")
+                        } catch (e: Exception) {
+                            if (e.message?.contains("429") == true || e.message?.contains("NEEDS_AUTH") == true) throw e
+                        }
                     }
                     for (vmType in listOf("standard", "hatch_vm")) {
                         val stepRem = deadline - System.currentTimeMillis()
                         if (stepRem < 2000) break
                         val (st, body) = try {
                             musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent))
-                        } catch (e: Exception) { continue }
+                        } catch (e: Exception) {
+                            if (e.message?.contains("429") == true || e.message?.contains("NEEDS_AUTH") == true) throw e
+                            continue
+                        }
                         if (st == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
                         if (st == 401 || st == 403) throw IllegalStateException("MUSE_NEEDS_AUTH")
                         if (st !in 200..299) continue
@@ -1576,7 +1585,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             notaryToken = nv.optString("notaryToken").ifEmpty { nv.optString("notary_token") }
                                 .ifEmpty { null }
                         }
-                    } catch (_: Exception) { }
+                    } catch (e: Exception) {
+                        if (e.message?.contains("429") == true) throw e
+                    }
                 }
                 if (notaryToken?.startsWith("delegation.") == true) {
                     throw IllegalStateException("PRE_CVM_DELEGATION")

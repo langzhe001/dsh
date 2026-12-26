@@ -141,8 +141,26 @@ class MuseStreamAccumulator {
       approvalSignal = true;
       if (hint.isNotEmpty) approvalId = hint;
     }
-    if (low.contains('error') || low.contains('rate_limit') || low.contains('429')) {
-      errorMsg ??= _str(payload['message']).isNotEmpty ? _str(payload['message']) : name;
+    // payload 错误码字段(code/error_code/type)同样参与分类:
+    // 事件名无 error 时 rate_limited/account_disabled 不得漏判。
+    final errCode = [
+      _str(payload['code']),
+      _str(payload['error_code']),
+      _str(payload['errorCode']),
+      _str(ev['code']),
+      _str(ev['error_code']),
+    ].where((e) => e.isNotEmpty).join(' ');
+    final errHint = '$low ${errCode.toLowerCase()}';
+    if (errHint.contains('error') ||
+        errHint.contains('rate_limit') ||
+        errHint.contains('rate limited') ||
+        errHint.contains('429') ||
+        errHint.contains('captcha') ||
+        errHint.contains('banned') ||
+        errHint.contains('account_disabled') ||
+        errHint.contains('risk')) {
+      final msg = _str(payload['message']).isNotEmpty ? _str(payload['message']) : name;
+      errorMsg ??= errCode.isEmpty ? msg : '$errCode $msg';
     }
     switch (name) {
       case 'message.user':

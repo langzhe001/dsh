@@ -58,6 +58,7 @@ class _Msg {
   String content;
   bool streaming;
   String lastDelta = '';
+  final seenPatches = <String>{};
 }
 
 abstract final class HarkSender {
@@ -75,7 +76,7 @@ abstract final class HarkSender {
     final tz = (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone!;
     // 1) 主会话
     final (mainStatus, mainBody) = await _get(t, account, '$_api/conversations/main', {'timezone': tz});
-    _throwIfAuth(mainStatus);
+    _throwIfAuth(mainStatus, mainBody);
     if (mainStatus < 200 || mainStatus >= 300) {
       throw HarkSendException(
         'Hark 主会话 HTTP $mainStatus',
@@ -180,9 +181,13 @@ abstract final class HarkSender {
     }
   }
 
-  static void _throwIfAuth(int status) {
+  static void _throwIfAuth(int status, [String body = '']) {
     if (status == 401 || status == 403) {
-      throw HarkSendException('Hark 登录已过期', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+      // 分类优先:403 带封号/验证码/风控文案按该类停号,不抢先 auth。
+      final kind = ChannelFlow.classify(status, body);
+      throw HarkSendException('Hark 登录已过期或被风控拦截',
+          outcome: TurnOutcome.notSubmitted,
+          kind: kind == ChannelErrorKind.unknown ? ChannelErrorKind.auth : kind);
     }
   }
 
@@ -217,9 +222,10 @@ abstract final class HarkSender {
       'first': '1',
     });
     if (status == 401 || status == 403) {
-      throw HarkSendException('Hark 登录已过期',
+      final kind = ChannelFlow.classify(status, body);
+      throw HarkSendException('Hark 登录已过期或被风控拦截',
           outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
-          kind: ChannelErrorKind.auth);
+          kind: kind == ChannelErrorKind.unknown ? ChannelErrorKind.auth : kind);
     }
     if (status < 200 || status >= 300) {
       final kind = ChannelFlow.classify(status, body);
@@ -279,7 +285,12 @@ abstract final class HarkSender {
     final content = (prev != null && prev.content.startsWith(incoming) && prev.content.length > incoming.length)
         ? prev.content
         : incoming;
-    messages[mid] = _Msg(m['role']?.toString() ?? prev?.role ?? '', content, m['isStreaming'] == true);
+    final msg = _Msg(m['role']?.toString() ?? prev?.role ?? '', content, m['isStreaming'] == true);
+    if (prev != null) {
+      msg.lastDelta = prev.lastDelta;
+      msg.seenPatches.addAll(prev.seenPatches);
+    }
+    messages[mid] = msg;
   }
 
   static void _applyFrame(Map<String, dynamic> frame, Map<String, _Msg> messages) {
@@ -310,9 +321,14 @@ abstract final class HarkSender {
               final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
               final existing = id == null ? null : messages[id];
               if (existing != null) {
+                // patch 指纹去重:同 patch 换帧重放不得 delta 双计。
+                if (!existing.seenPatches.add(jsonEncode(patch))) continue;
                 final c = fields['content'] ?? fields['text'] ?? fields['message'];
                 if (c is String) {
-                  existing.content = c;
+                  // 单调:陈旧全文不回滚已累加内容。
+                  if (!(existing.content.startsWith(c) && existing.content.length > c.length)) {
+                    existing.content = c;
+                  }
                   // 有全文时同 patch delta 不再追加,防双计。
                 } else if (fields['delta'] is String) {
                   final d = fields['delta'] as String;

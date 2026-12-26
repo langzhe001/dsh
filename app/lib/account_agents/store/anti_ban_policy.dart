@@ -54,39 +54,70 @@ abstract final class AntiBanPolicy {
 
   /// 隔离令牌持久:停号落盘失败的隔离跨重启保留;令牌所有权,
   /// 并发他路/unknown 错误不得误清他人隔离。落盘成功后持令牌清。
-  static Future<String> quarantineChannel(AccountChannel c) async {
+  // 隔离操作串行链:并发 quarantine/clear/load 不得竞态覆盖
+  // 持久记录(后写者抹掉先行隔离=换号续打窗口)。
+  static Future<void> _quarantineChain = Future.value();
+  static Future<T> _serializedQuarantine<T>(Future<T> Function() op) {
+    final run = _quarantineChain.then((_) => op());
+    _quarantineChain = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  static Future<String> quarantineChannel(AccountChannel c) => _serializedQuarantine(() async {
     final token = _newToken();
     (_quarantinedChannels[c] ??= {}).add(token);
+    // 落盘失败内存隔离保留(fail-closed),错误上抛不冒充已持久。
     await _persistQuarantine();
     return token;
-  }
+  });
 
-  static Future<void> clearQuarantine(AccountChannel c, String token) async {
+  static Future<void> clearQuarantine(AccountChannel c, String token) => _serializedQuarantine(() async {
     if (!(_quarantinedChannels[c]?.remove(token) ?? false)) return;
     if (_quarantinedChannels[c]!.isEmpty) _quarantinedChannels.remove(c);
-    await _persistQuarantine();
-  }
+    try {
+      await _persistQuarantine();
+    } catch (_) {
+      // 落盘失败恢复内存隔离:磁盘仍隔离时内存不得先放行。
+      (_quarantinedChannels[c] ??= {}).add(token);
+      rethrow;
+    }
+  });
 
   /// 启动/列表时恢复持久隔离(合并内存,不覆盖在飞令牌)。
-  static Future<void> loadQuarantine() async {
+  /// 损坏/畸形记录 fail-closed:全渠道隔离并把恢复态持久化,
+  /// 重启后仍隔离,不因记录损坏静默放行。
+  static Future<void> loadQuarantine() => _serializedQuarantine(() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_quarantineKey);
     if (raw == null || raw.isEmpty) return;
+    var corrupt = false;
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
-      for (final e in decoded.entries) {
-        final channel = AccountChannel.values.where((c) => c.name == e.key).firstOrNull;
-        if (channel == null || e.value is! List) continue;
-        (_quarantinedChannels[channel] ??= {}).addAll((e.value as List).whereType<String>());
+      if (decoded is! Map) {
+        corrupt = true;
+      } else {
+        for (final e in decoded.entries) {
+          final channel = AccountChannel.values.where((c) => c.name == e.key).firstOrNull;
+          if (channel == null || e.value is! List) {
+            corrupt = true;
+            continue;
+          }
+          final tokens = (e.value as List).whereType<String>().where((t) => t.isNotEmpty).toList();
+          if (tokens.length != (e.value as List).length) corrupt = true;
+          (_quarantinedChannels[channel] ??= {}).addAll(tokens);
+        }
       }
     } catch (_) {
-      // 损坏隔离记录 fail-closed:全渠道隔离待人工清理,不放行。
+      corrupt = true;
+    }
+    if (corrupt) {
       for (final c in AccountChannel.values) {
         (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record');
       }
+      // 恢复态落盘:损坏原文被合法隔离记录替换,跨重启仍隔离。
+      await _persistQuarantine();
     }
-  }
+  });
 
   static void _pruneReservations(int nowMs) => _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
 

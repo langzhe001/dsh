@@ -250,20 +250,29 @@ abstract final class ChannelFlow {
 
   /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
-    final hint = bodyHint.toLowerCase();
-    // 封号优先于 429:封号响应带限流码时不得误判冷却重试。
-    if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated')) {
+    // 下划线/连字符形态归一:account_disabled/rate_limited/
+    // captcha_required/risk_control 与空格形态同判。
+    final hint = bodyHint.toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ');
+    // 优先级:封号 > 验证码 > 429 > 风控 > auth。403 带验证码/
+    // 风控文案不得抢先判 auth 清认证后重试撞风控。
+    if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁')) {
       return ChannelErrorKind.banned;
     }
-    if (statusCode == 429) return ChannelErrorKind.rateLimited;
-    if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
-    if (statusCode != null && statusCode >= 300 && statusCode < 400) return ChannelErrorKind.auth;
     if (hint.contains('captcha') || hint.contains('verify you are human') || hint.contains('验证码')) {
       return ChannelErrorKind.captcha;
+    }
+    if (statusCode == 429 ||
+        hint.contains('rate limit') ||
+        hint.contains('too many requests') ||
+        hint.contains('限流') ||
+        hint.contains('请求过于频繁')) {
+      return ChannelErrorKind.rateLimited;
     }
     if (hint.contains('risk') || hint.contains('suspended') || hint.contains('风控')) {
       return ChannelErrorKind.riskControl;
     }
+    if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
+    if (statusCode != null && statusCode >= 300 && statusCode < 400) return ChannelErrorKind.auth;
     if (hint.contains('protocol') ||
         hint.contains('unsupported version') ||
         hint.contains('upgrade required') ||
@@ -307,17 +316,19 @@ abstract final class ChannelFlow {
   /// 原生错误串分类:HTTP_429/WS_HANDSHAKE_429/封禁/验证码/风控
   /// 关键词一律映射停号类,不得落 network 绕过冷却落盘。
   static ChannelErrorKind classifyNativeError(String raw) {
-    final s = raw.toUpperCase();
+    // 下划线形态归一后同判(ACCOUNT_DISABLED/RATE_LIMITED 等);
+    // NEEDS_AUTH/HTTP_429 等码在归一后按空格形态匹配。
+    final s = raw.toUpperCase().replaceAll(RegExp(r'[_\-]+'), ' ');
     // 部分分类优先级:封号 > 验证码 > 429 > 风控 > auth > 协议。
     // NEEDS_AUTH 字样不得掩盖同串的封号/429(部分文本+错误终态)。
-    if (s.contains('BANNED') || s.contains('ACCOUNT_DISABLED') || s.contains('DEACTIVATED')) {
+    if (s.contains('BANNED') || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED')) {
       return ChannelErrorKind.banned;
     }
     if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN') || raw.contains('验证码')) {
       return ChannelErrorKind.captcha;
     }
     if (RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(s) ||
-        s.contains('RATE_LIMIT') ||
+        s.contains('RATE LIMIT') ||
         s.contains('RATE LIMIT') ||
         s.contains('TOO MANY REQUESTS') ||
         raw.contains('限流') ||
@@ -329,11 +340,11 @@ abstract final class ChannelFlow {
         s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('封禁')) {
       return ChannelErrorKind.riskControl;
     }
-    if (s.contains('NEEDS_AUTH') || s.contains('HTTP_401') || s.contains('HTTP_403') ||
-        s.contains('HANDSHAKE_401') || s.contains('HANDSHAKE_403') || raw.contains('登录失效') || raw.contains('登录已过期')) {
+    if (s.contains('NEEDS AUTH') || s.contains('HTTP 401') || s.contains('HTTP 403') ||
+        s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期')) {
       return ChannelErrorKind.auth;
     }
-    if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP_426')) {
+    if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP 426')) {
       return ChannelErrorKind.protocolChanged;
     }
     return ChannelErrorKind.network;
