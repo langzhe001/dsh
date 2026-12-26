@@ -2,11 +2,14 @@
 // 全部默认关。关=零请求且不读缓存供数(2.6.0 缓存形态的反面)。
 // epoch(代际)在任一开关翻转时递增并持久化,缓存条目带 epoch,
 // 翻转/重启后旧缓存一律失效。持久化失败 fail-closed 回滚(见 _save)。
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 账号通道种类。gemini 仅手动浏览(D-4 默认),不自动化。
-enum AccountChannel { muse, hark, cue, xiaodou, dot, custom, gemini }
+enum AccountChannel { muse, hark, cue, xiaodou, dot, custom, gemini, instinct, grok }
 
 class AccountGateClosedException implements Exception {
   const AccountGateClosedException(this.channel);
@@ -43,9 +46,19 @@ class AccountChannelSwitches {
 class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   Future<void>? _loaded;
   Future<void> get ready => _loaded ?? Future<void>.value();
+  // 原子单键:master/channels/epoch 同一 JSON 一次 setString 落盘,
+  // 不存在多键半写(关了 master 没写 epoch 之类)。旧多键只作迁移读。
+  static const _stateKey = 'account_agents.gate.v2';
   static const _masterKey = 'account_agents_master';
   static const _epochKey = 'account_agents_epoch';
   static String _key(AccountChannel c) => 'account_agents_${c.name}';
+  // 串行锁:并发 setMaster/setChannel 排队,防读-改-写互相覆盖。
+  Future<void> _lock = Future<void>.value();
+  Future<T> _serialized<T>(Future<T> Function() op) {
+    final run = _lock.then((_) => op());
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
 
   @override
   AccountChannelSwitches build() {
@@ -53,41 +66,67 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     return const AccountChannelSwitches();
   }
 
+  static String _encode(AccountChannelSwitches s) => jsonEncode({
+    'master': s.master,
+    'channels': [for (final c in s.channels) c.name],
+    'epoch': s.epoch,
+  });
+
+  static AccountChannelSwitches? _decode(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final j = jsonDecode(raw);
+    if (j is! Map) throw const FormatException('GATE_STATE_CORRUPT');
+    return AccountChannelSwitches(
+      master: j['master'] == true,
+      channels: {
+        for (final n in (j['channels'] as List? ?? const [])) ...AccountChannel.values.where((c) => c.name == n),
+      },
+      loaded: true,
+      epoch: (j['epoch'] as num?)?.toInt() ?? 0,
+    );
+  }
+
   Future<void> _load() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final loaded = AccountChannelSwitches(
-        master: prefs.getBool(_masterKey) ?? false,
-        channels: {
-          for (final c in AccountChannel.values)
-            if (prefs.getBool(_key(c)) ?? false) c,
-        },
-        loaded: true,
-        // 代际持久:重启后 epoch 不回退,旧缓存不会因 epoch 撞回而复活。
-        epoch: prefs.getInt(_epochKey) ?? 0,
-      );
+      var loaded = _decode(prefs.getString(_stateKey));
+      if (loaded == null) {
+        // 旧多键迁移读;迁移写失败不供开态(fail-closed)。
+        final legacy = AccountChannelSwitches(
+          master: prefs.getBool(_masterKey) ?? false,
+          channels: {
+            for (final c in AccountChannel.values)
+              if (prefs.getBool(_key(c)) ?? false) c,
+          },
+          loaded: true,
+          epoch: prefs.getInt(_epochKey) ?? 0,
+        );
+        if (!await prefs.setString(_stateKey, _encode(legacy))) {
+          throw StateError('GATE_PERSIST_FAILED');
+        }
+        loaded = legacy;
+      }
       AccountChannelGate.remember(loaded);
       if (ref.mounted) state = loaded;
     } catch (_) {
-      // 加载失败 fail-closed:全关且已加载态,静态门同步记住,不留旧开态。
       final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch);
       AccountChannelGate.remember(closed);
       if (ref.mounted) state = closed;
     }
   }
 
-  /// 先落盘后生效;任一写失败(抛错或返回 false)回滚到
-  /// 「旧态 ∩ 新态」(只保留两者都允许的)并抛错,绝不出现
-  /// 内存开着、重启后状态对不上,或关开关失败却假装已关。
-  Future<void> _save(String key, bool value, AccountChannelSwitches Function() next) async {
+  /// 锁内先落盘(单键原子写)后生效;写失败回滚内存到
+  /// 「旧态 ∩ 新态」并抛错,落盘仍是旧值,重启与内存一致偏关。
+  Future<void> _save(AccountChannelSwitches Function(AccountChannelSwitches) next) => _serialized(() async {
     await ready;
     if (!ref.mounted) return;
     final prev = state;
-    final target = next();
+    final target = next(prev);
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (!await prefs.setBool(key, value)) throw StateError('GATE_PERSIST_FAILED');
-      if (!await prefs.setInt(_epochKey, target.epoch)) throw StateError('GATE_PERSIST_FAILED');
+      if (!await prefs.setString(_stateKey, _encode(target))) {
+        throw StateError('GATE_PERSIST_FAILED');
+      }
     } catch (e) {
       final rolledBack = AccountChannelSwitches(
         master: prev.master && target.master,
@@ -97,24 +136,15 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       );
       if (ref.mounted) state = rolledBack;
       AccountChannelGate.remember(rolledBack);
-      // 尽力把落盘值也拉回回滚态;拉不回时内存仍以回滚态为准并抛错明示。
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool(_masterKey, rolledBack.master);
-        for (final c in AccountChannel.values) {
-          await prefs.setBool(_key(c), rolledBack.channels.contains(c));
-        }
-        await prefs.setInt(_epochKey, rolledBack.epoch);
-      } catch (_) {}
       throw StateError('GATE_PERSIST_FAILED: $e');
     }
     if (ref.mounted) state = target;
     AccountChannelGate.remember(target);
-  }
+  });
 
-  Future<void> setMaster(bool v) => _save(_masterKey, v, () => state.copyWith(master: v));
+  Future<void> setMaster(bool v) => _save((s) => s.copyWith(master: v));
   Future<void> setChannel(AccountChannel c, bool v) =>
-      _save(_key(c), v, () => state.copyWith(channels: v ? {...state.channels, c} : ({...state.channels}..remove(c))));
+      _save((s) => s.copyWith(channels: v ? {...s.channels, c} : ({...s.channels}..remove(c))));
 }
 
 final accountChannelGateProvider = NotifierProvider<AccountChannelGateController, AccountChannelSwitches>(

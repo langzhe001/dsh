@@ -8,9 +8,10 @@
 // - 未确认封号风险/未认证的账号不得进入自动化
 import 'dart:math';
 
+import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
 
-enum AccountHealth { ok, warnQuota, exhausted, cooling, busy, unauthenticated, unacknowledged, disabled }
+enum AccountHealth { ok, warnQuota, exhausted, cooling, busy, unauthenticated, needsAuth, unacknowledged, disabled }
 
 abstract final class AntiBanPolicy {
   static const quotaWarnPercent = 85;
@@ -22,12 +23,13 @@ abstract final class AntiBanPolicy {
   static const maxConcurrentPerAccount = 1;
 
   static AccountHealth health(AccountRecord a, int nowMs) {
+    if (a.needsAuth) return AccountHealth.needsAuth;
     if (!a.enabled) return AccountHealth.disabled;
     if (a.riskAcknowledgedMs == 0) return AccountHealth.unacknowledged;
     if (a.cooldownUntilMs > nowMs) return AccountHealth.cooling;
     if (!a.authenticated) return AccountHealth.unauthenticated;
     if (a.busyUntilMs > nowMs) return AccountHealth.busy;
-    final quota = a.quotaPercent ?? unknownQuotaAssumedPercent;
+    final quota = a.quotaUsedPercent ?? unknownQuotaAssumedPercent;
     if (quota >= quotaStopPercent) return AccountHealth.exhausted;
     if (quota >= quotaWarnPercent) return AccountHealth.warnQuota;
     return AccountHealth.ok;
@@ -38,25 +40,70 @@ abstract final class AntiBanPolicy {
     return h == AccountHealth.ok || h == AccountHealth.warnQuota;
   }
 
-  /// 粘性选号:优先上次用过的可用账号;无则额度最低者。
-  /// 抗封硬线:任一已启用账号在风控冷却中,整轮停选返回 null,
-  /// 不得轮换其他账号续打;粘性账号不可用(冷却/忙/未认证)同样停,
-  /// 不静默换号。全部不可用返回 null,调用方停轮次。
-  static AccountRecord? pick(List<AccountRecord> accounts, int nowMs, {String? stickyId}) {
-    if (accounts.any((a) => a.enabled && a.cooldownUntilMs > nowMs)) return null;
+  /// 额度分档(原 evaluate_account_quota):<85 tier0,85-99 tier1,
+  /// 未知 tier3(按 50% 估),>=100 depleted 不可选。
+  static int quotaTier(AccountRecord a) {
+    final q = a.quotaUsedPercent;
+    if (q == null) return 3;
+    if (q >= quotaStopPercent) return 4;
+    return q >= quotaWarnPercent ? 1 : 0;
+  }
+
+  static int effectiveUsedPercent(AccountRecord a) => a.quotaUsedPercent ?? unknownQuotaAssumedPercent;
+
+  /// 粘性可用:原 sticky_ok = 已用 <85(未知不粘)。
+  static bool stickyOk(AccountRecord a) => a.quotaUsedPercent != null && a.quotaUsedPercent! < quotaWarnPercent;
+
+  /// 选号(原 select_auto_channel_account):渠道门关整轮停选;
+  /// 同渠道任一启用账号冷却中整轮停选不轮换续打;粘性账号
+  /// 可用且 <85 直接复用,粘性不可用(冷却/忙/未认证/NeedsAuth)
+  /// 停选不静默换号,仅额度 >=85 时落入五元排序另选。
+  /// 五元排序:(in_cooldown,is_busy,quota_tier,effective_used_pct,
+  /// last_assigned) 升序。eligibleIds 非空时只选其中账号
+  /// (执行器就绪等上层资格),冷却停轮仍看同渠道全部启用账号。
+  static AccountRecord? pick(
+    List<AccountRecord> accounts,
+    int nowMs, {
+    required AccountChannel channel,
+    String? stickyId,
+    Set<String>? eligibleIds,
+  }) {
+    if (!AccountChannelGate.allows(channel)) return null;
+    final pool = [
+      for (final a in accounts)
+        if (a.channel == channel) a,
+    ];
+    if (pool.any((a) => a.enabled && a.cooldownUntilMs > nowMs)) return null;
+    bool eligible(AccountRecord a) => eligibleIds == null || eligibleIds.contains(a.id);
     if (stickyId != null) {
-      for (final a in accounts) {
-        if (a.id == stickyId) return usable(a, nowMs) ? a : null;
+      for (final a in pool) {
+        if (a.id != stickyId) continue;
+        if (!usable(a, nowMs) || !eligible(a)) return null;
+        if (stickyOk(a)) return a;
+        break;
       }
     }
     final candidates = [
-      for (final a in accounts)
-        if (usable(a, nowMs)) a,
+      for (final a in pool)
+        if (usable(a, nowMs) && eligible(a)) a,
     ];
     if (candidates.isEmpty) return null;
-    candidates.sort(
-      (x, y) => (x.quotaPercent ?? unknownQuotaAssumedPercent).compareTo(y.quotaPercent ?? unknownQuotaAssumedPercent),
-    );
+    int cmp(AccountRecord x, AccountRecord y) {
+      final keys = <int Function(AccountRecord)>[
+        (a) => a.cooldownUntilMs > nowMs ? 1 : 0,
+        (a) => a.busyUntilMs > nowMs ? 1 : 0,
+        quotaTier,
+        effectiveUsedPercent,
+        (a) => a.lastUsedMs,
+      ];
+      for (final k in keys) {
+        final d = k(x).compareTo(k(y));
+        if (d != 0) return d;
+      }
+      return x.id.compareTo(y.id);
+    }
+
+    candidates.sort(cmp);
     return candidates.first;
   }
 
@@ -66,6 +113,16 @@ abstract final class AntiBanPolicy {
   /// 风控命中落到记录:冷却+清忙碌,调用方必须持久化后才算停号。
   static AccountRecord applyRiskHit(AccountRecord a, int nowMs) =>
       a.copyWith(cooldownUntilMs: cooldownAfterRiskHit(nowMs), busyUntilMs: 0);
+
+  /// 封号/账号被禁:禁用+NeedsAuth+清认证,须人工重新登录确认,
+  /// 不得自动换号续打。调用方必须持久化。
+  static AccountRecord applyBanned(AccountRecord a, int nowMs) => a.copyWith(
+    enabled: false,
+    authenticated: false,
+    needsAuth: true,
+    busyUntilMs: 0,
+    cooldownUntilMs: cooldownAfterRiskHit(nowMs),
+  );
 
   /// 下一请求最早时刻:最小间隔+抖动,避免固定节奏。
   static int nextRequestEarliestMs(int lastRequestMs, {Random? random}) =>

@@ -24,7 +24,8 @@ abstract final class AccountProfileStoreBridge {
 
   static Future<void> create(AccountChannel channel, String profileId) async {
     AccountChannelGate.require(channel);
-    final ok = await _channel.invokeMethod<bool>('createProfile', {'profileId': profileId});
+    if (channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
+    final ok = await _channel.invokeMethod<bool>('createProfile', {'profileId': profileId, 'channel': channel.name});
     if (ok != true) throw StateError('PROFILE_CREATE_FAILED');
   }
 
@@ -44,6 +45,7 @@ abstract final class AccountProfileStoreBridge {
     required String url,
     required AccountVault vault,
   }) async {
+    if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
     AccountChannelGate.require(account.channel);
     final descriptor = channelDescriptors[account.channel];
     if (descriptor == null) throw StateError('CHANNEL_NO_COOKIE_DESCRIPTOR');
@@ -53,7 +55,13 @@ abstract final class AccountProfileStoreBridge {
     if (uri == null || uri.scheme != 'https' || !(host == domain || host.endsWith('.$domain'))) {
       throw StateError('COOKIE_URL_DOMAIN_MISMATCH');
     }
-    final cookie = await _channel.invokeMethod<String>('getCookies', {'profileId': account.profileId, 'url': url});
+    // 原生侧再绑 profile->channel+域白名单,绕过 Dart 直调通道也读不到。
+    final cookie = await _channel.invokeMethod<String>('getCookies', {
+      'profileId': account.profileId,
+      'url': url,
+      'channel': account.channel.name,
+      'accountId': account.id,
+    });
     if (cookie == null || cookie.isEmpty) return null;
     await vault.put(account.id, 'cookie:$domain', cookie);
     return AccountVault.mask(cookie);

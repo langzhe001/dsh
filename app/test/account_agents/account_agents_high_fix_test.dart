@@ -69,8 +69,17 @@ void main() {
   });
 
   test('H3 anti-ban: cooling blocks rotation, busy/unauth unusable', () {
-    expect(AntiBanPolicy.pick([rec('a', cooldown: now + 9999), rec('b')], now), isNull);
-    expect(AntiBanPolicy.pick([rec('a', busy: now + 9999), rec('b')], now, stickyId: 'a'), isNull);
+    openGate();
+    expect(AntiBanPolicy.pick([rec('a', cooldown: now + 9999), rec('b')], now, channel: AccountChannel.muse), isNull);
+    expect(
+      AntiBanPolicy.pick(
+        [rec('a', busy: now + 9999), rec('b')],
+        now,
+        channel: AccountChannel.muse,
+        stickyId: 'a',
+      ),
+      isNull,
+    );
     expect(AntiBanPolicy.usable(rec('a', auth: false), now), isFalse);
     expect(AntiBanPolicy.usable(rec('a', busy: now + 1), now), isFalse);
   });
@@ -82,33 +91,40 @@ void main() {
     expect(ChannelFlow.startBlock(rec('a', busy: now + 1), now), ChannelStartBlock.busy);
     expect(() => ChannelFlow.stepsForAccount(AccountChannel.hark, rec('a'), now), throwsStateError);
     expect(ChannelFlow.steps(AccountChannel.muse), isNot(contains(ChannelFlowStep.domFallback)));
-    expect(ChannelFlow.fallbackAllowed(TurnOutcome.notSubmitted), isTrue);
-    expect(ChannelFlow.fallbackAllowed(TurnOutcome.submitted), isFalse);
-    expect(ChannelFlow.fallbackAllowed(TurnOutcome.unknown), isFalse);
+    expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.notSubmitted), isTrue);
+    expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.submitted), isFalse);
+    expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.unknown), isFalse);
   });
 
-  test('H7 approval: no overwrite, rejectable, toolId bound, args immutable', () {
+  test('H7 approval: no overwrite, rejectable, toolId bound, args immutable', () async {
     final q = ApprovalQueue();
-    ApprovalRequest req(String tool) => ApprovalRequest(
-      id: '1',
-      accountId: 'a',
-      toolId: tool,
-      argsHash: 'h',
-      args: {'x': 1},
-      summary: 's',
-      expiryMs: now + 9999,
-    );
+    ApprovalRequest req(String tool) =>
+        ApprovalRequest(id: '1', accountId: 'a', toolId: tool, args: {'x': 1}, summary: 's', expiryMs: now + 9999);
     expect(q.enqueue(req('read')), isTrue);
     expect(q.enqueue(req('payment')), isFalse);
     expect(q.pending.single.toolId, 'read');
     expect(() => q.pending.single.args['x'] = 2, throwsUnsupportedError);
     expect(
-      q.decide('1', accountId: 'a', toolId: 'payment', argsHash: 'h', nowMs: now, approved: true),
+      await q.decide(
+        '1',
+        accountId: 'a',
+        toolId: 'payment',
+        argsHash: q.pending.single.argsHash,
+        nowMs: now,
+        approved: true,
+      ),
       ApprovalOutcome.invalid,
     );
     expect(q.pending, hasLength(1));
     expect(
-      q.decide('1', accountId: 'a', toolId: 'read', argsHash: 'h', nowMs: now, approved: false),
+      await q.decide(
+        '1',
+        accountId: 'a',
+        toolId: 'read',
+        argsHash: q.pending.single.argsHash,
+        nowMs: now,
+        approved: false,
+      ),
       ApprovalOutcome.rejected,
     );
     expect(q.outcomeOf('1'), ApprovalOutcome.rejected);
@@ -118,7 +134,7 @@ void main() {
     openGate();
     final accounts = [rec('a'), rec('b', auth: false)];
     expect(AccountRegistry.fromAccounts(accounts).first.selectable(now), isFalse);
-    final ready = AccountRegistry.fromAccounts(accounts, executorReadyIds: {'a', 'b'});
+    final ready = AccountRegistry.fromAccounts(accounts, executorReadyIds: {'a', 'b'}, webViewBound: true);
     expect(ready[0].selectable(now), isTrue);
     expect(ready[1].selectable(now), isFalse);
     final mismatched = RegistryMember(

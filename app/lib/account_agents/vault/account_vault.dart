@@ -87,6 +87,8 @@ class AccountVault {
 
   Future<bool> has(String accountId, String kind) async => (await _records()).containsKey(_recordId(accountId, kind));
 
+  Future<bool> hasAny(String accountId) async => (await _records()).keys.any((id) => id.startsWith('$accountId\u0000'));
+
   /// 删单条,返回是否原本存在。落盘失败抛错。
   Future<bool> deleteKind(String accountId, String kind) async {
     final records = await _records();

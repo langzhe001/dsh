@@ -10,7 +10,7 @@ import '../store/anti_ban_policy.dart';
 
 enum ChannelFlowStep { loginInProfile, captureCookie, protocolSend, domFallback, manualBrowse, done }
 
-enum ChannelErrorKind { auth, rateLimited, captcha, riskControl, protocolChanged, network, unknown }
+enum ChannelErrorKind { auth, rateLimited, captcha, riskControl, banned, protocolChanged, network, unknown }
 
 /// 一轮发送的提交状态。unknown=可能已提交(超时/断连),按已提交对待。
 enum TurnOutcome { submitted, notSubmitted, unknown }
@@ -22,6 +22,7 @@ enum ChannelStartBlock {
   disabled,
   unacknowledged,
   unauthenticated,
+  needsAuth,
   cooling,
   busy,
   exhausted,
@@ -48,20 +49,20 @@ class ChannelDescriptor {
 const channelDescriptors = <AccountChannel, ChannelDescriptor>{
   AccountChannel.muse: ChannelDescriptor(
     channel: AccountChannel.muse,
-    loginUrl: 'https://www.meta.ai/',
-    cookieDomain: 'meta.ai',
+    loginUrl: 'https://muse.ai/',
+    cookieDomain: 'muse.ai',
     riskLevel: '高(逆向 Noise 协议)',
   ),
   AccountChannel.hark: ChannelDescriptor(
     channel: AccountChannel.hark,
-    loginUrl: 'https://hark.com/',
+    loginUrl: 'https://app.hark.com/',
     cookieDomain: 'hark.com',
     riskLevel: '中(OAuth)',
   ),
   AccountChannel.cue: ChannelDescriptor(
     channel: AccountChannel.cue,
-    loginUrl: 'https://manus.im/',
-    cookieDomain: 'manus.im',
+    loginUrl: 'https://cue.im/',
+    cookieDomain: 'cue.im',
     riskLevel: '高(token 协议)',
   ),
   AccountChannel.xiaodou: ChannelDescriptor(
@@ -72,14 +73,32 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
   ),
   AccountChannel.dot: ChannelDescriptor(
     channel: AccountChannel.dot,
-    loginUrl: 'https://chatgpt.com/',
+    loginUrl: 'https://chatgpt.com/dots',
     cookieDomain: 'chatgpt.com',
     riskLevel: '高(D-3 默认降级 custom)',
   ),
+  AccountChannel.instinct: ChannelDescriptor(
+    channel: AccountChannel.instinct,
+    loginUrl: 'https://app.instinct.com/',
+    cookieDomain: 'instinct.com',
+    riskLevel: '中(原为桩,按 custom DOM)',
+  ),
+  AccountChannel.grok: ChannelDescriptor(
+    channel: AccountChannel.grok,
+    loginUrl: 'https://x.com/i/chat',
+    cookieDomain: 'x.com',
+    riskLevel: '中(原为桩,按 custom DOM)',
+  ),
+  AccountChannel.custom: ChannelDescriptor(
+    channel: AccountChannel.custom,
+    loginUrl: '',
+    cookieDomain: '',
+    riskLevel: '中(用户声明站点)',
+  ),
   AccountChannel.gemini: ChannelDescriptor(
     channel: AccountChannel.gemini,
-    loginUrl: 'https://gemini.google.com/',
-    cookieDomain: 'google.com',
+    loginUrl: 'https://gemini.google.com/app',
+    cookieDomain: 'gemini.google.com',
     riskLevel: '高(仅手动浏览 D-4)',
   ),
 };
@@ -95,6 +114,7 @@ abstract final class ChannelFlow {
       AccountHealth.unacknowledged => ChannelStartBlock.unacknowledged,
       AccountHealth.cooling => ChannelStartBlock.cooling,
       AccountHealth.unauthenticated => ChannelStartBlock.unauthenticated,
+      AccountHealth.needsAuth => ChannelStartBlock.needsAuth,
       AccountHealth.busy => ChannelStartBlock.busy,
       AccountHealth.exhausted => ChannelStartBlock.exhausted,
       AccountHealth.ok || AccountHealth.warnQuota => null,
@@ -107,7 +127,11 @@ abstract final class ChannelFlow {
   /// gemini/dot 默认不走协议:手动浏览/custom 回退。
   static List<ChannelFlowStep> steps(AccountChannel channel) {
     AccountChannelGate.require(channel);
-    if (channel == AccountChannel.gemini || channel == AccountChannel.dot) {
+    if (channel == AccountChannel.gemini ||
+        channel == AccountChannel.dot ||
+        channel == AccountChannel.instinct ||
+        channel == AccountChannel.grok ||
+        channel == AccountChannel.custom) {
       return const [ChannelFlowStep.loginInProfile, ChannelFlowStep.manualBrowse, ChannelFlowStep.done];
     }
     return const [
@@ -128,18 +152,30 @@ abstract final class ChannelFlow {
     return steps(channel);
   }
 
-  /// DOM 回退许可:仅确认未提交。已提交/未知禁止无条件回退重发。
-  static bool fallbackAllowed(TurnOutcome outcome) => outcome == TurnOutcome.notSubmitted;
+  /// 分渠道 DOM 回退(原 group_execution):cue/小豆/dot/gemini
+  /// 永不回退;hark/custom/instinct/grok 仅确认未提交可回退;
+  /// muse 仅 Fallback 原因含 CVM 且未提交可回退。已提交/未知一律禁。
+  static bool fallbackAllowed(AccountChannel channel, TurnOutcome outcome, {String reason = ''}) {
+    if (outcome != TurnOutcome.notSubmitted) return false;
+    return switch (channel) {
+      AccountChannel.hark || AccountChannel.custom || AccountChannel.instinct || AccountChannel.grok => true,
+      AccountChannel.muse => reason.toUpperCase().contains('CVM'),
+      AccountChannel.cue || AccountChannel.xiaodou || AccountChannel.dot || AccountChannel.gemini => false,
+    };
+  }
 
-  static ChannelFlowStep? fallbackStep(TurnOutcome outcome) =>
-      fallbackAllowed(outcome) ? ChannelFlowStep.domFallback : null;
+  static ChannelFlowStep? fallbackStep(AccountChannel channel, TurnOutcome outcome, {String reason = ''}) =>
+      fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
 
   /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
     final hint = bodyHint.toLowerCase();
     if (statusCode == 429) return ChannelErrorKind.rateLimited;
     if (hint.contains('captcha') || hint.contains('verify you are human')) return ChannelErrorKind.captcha;
-    if (hint.contains('risk') || hint.contains('suspended') || hint.contains('banned')) {
+    if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated')) {
+      return ChannelErrorKind.banned;
+    }
+    if (hint.contains('risk') || hint.contains('suspended')) {
       return ChannelErrorKind.riskControl;
     }
     if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
@@ -147,6 +183,19 @@ abstract final class ChannelFlow {
     return ChannelErrorKind.unknown;
   }
 
+  /// 错误落到账号:封号禁用+NeedsAuth,风控冷却,auth 清认证+NeedsAuth。
+  static AccountRecord applyError(AccountRecord a, ChannelErrorKind kind, int nowMs) => switch (kind) {
+    ChannelErrorKind.banned => AntiBanPolicy.applyBanned(a, nowMs),
+    ChannelErrorKind.rateLimited ||
+    ChannelErrorKind.captcha ||
+    ChannelErrorKind.riskControl => AntiBanPolicy.applyRiskHit(a, nowMs),
+    ChannelErrorKind.auth => a.copyWith(authenticated: false, needsAuth: true, busyUntilMs: 0),
+    _ => a,
+  };
+
   static bool shouldCooldown(ChannelErrorKind kind) =>
-      kind == ChannelErrorKind.rateLimited || kind == ChannelErrorKind.captcha || kind == ChannelErrorKind.riskControl;
+      kind == ChannelErrorKind.rateLimited ||
+      kind == ChannelErrorKind.captcha ||
+      kind == ChannelErrorKind.riskControl ||
+      kind == ChannelErrorKind.banned;
 }

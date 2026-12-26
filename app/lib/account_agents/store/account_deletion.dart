@@ -6,7 +6,7 @@ import '../vault/account_vault.dart';
 import '../webview/account_profiles.dart';
 import 'account_store.dart';
 
-enum MediaCleanupStatus { deleted, notConfigured, failed }
+enum MediaCleanupStatus { deleted, notApplicable, notConfigured, failed, cancelled }
 
 class AccountDeletionReceipt {
   const AccountDeletionReceipt({
@@ -32,7 +32,7 @@ class AccountDeletionReceipt {
       disabled &&
       vaultCleared &&
       profileDeleted &&
-      mediaStatus == MediaCleanupStatus.deleted &&
+      (mediaStatus == MediaCleanupStatus.deleted || mediaStatus == MediaCleanupStatus.notApplicable) &&
       recordRemoved &&
       errors.isEmpty;
 }
@@ -44,6 +44,7 @@ class AccountDeletionService {
     Future<bool> Function(String profileId)? profileDeleter,
     Future<bool> Function(String profileId)? profileExists,
     this._mediaDeleter,
+    this._mediaApplicable = true,
   }) : _profileDeleter = profileDeleter ?? AccountProfileStoreBridge.delete,
        _profileExists = profileExists ?? AccountProfileStoreBridge.exists;
 
@@ -55,6 +56,11 @@ class AccountDeletionService {
   /// 媒体清理器未接线时为 null:回执明示 notConfigured 且不删元数据,
   /// 不假装媒体已清。
   final Future<bool> Function(String accountId)? _mediaDeleter;
+  final bool _mediaApplicable;
+  bool _cancelRequested = false;
+
+  /// 取消删除:当前步完成后停,不删元数据,回执明示 cancelled。
+  void cancel() => _cancelRequested = true;
 
   Future<AccountDeletionReceipt> delete(AccountRecord account) async {
     final errors = <String>[];
@@ -86,21 +92,29 @@ class AccountDeletionService {
     // 2) 清 vault 全部记录(含 cookie/proxyUrl)。
     try {
       vaultRemoved = await _vault.deleteAccount(account.id);
-      vaultCleared = true;
+      vaultCleared = !(await _vault.hasAny(account.id));
+      if (!vaultCleared) errors.add('vault:verify_residual');
     } catch (e) {
       errors.add('vault:$e');
     }
 
     // 3) 删隔离 profile;原本不存在视为已清(可重试)。
     try {
-      profileDeleted = !await _profileExists(account.profileId) || await _profileDeleter(account.profileId);
+      profileDeleted =
+          !await _profileExists(account.profileId) ||
+          (await _profileDeleter(account.profileId) && !await _profileExists(account.profileId));
       if (!profileDeleted) errors.add('profile:delete_returned_false');
     } catch (e) {
       errors.add('profile:$e');
     }
 
     // 4) 清媒体;未接线明示,不冒充。
-    if (_mediaDeleter == null) {
+    if (_cancelRequested) {
+      mediaStatus = MediaCleanupStatus.cancelled;
+      errors.add('cancelled');
+    } else if (!_mediaApplicable) {
+      mediaStatus = MediaCleanupStatus.notApplicable;
+    } else if (_mediaDeleter == null) {
       errors.add('media:cleaner_not_configured');
     } else {
       try {
@@ -113,10 +127,13 @@ class AccountDeletionService {
     }
 
     // 5) 前面全清才删元数据;否则保留停用记录供重试。
-    if (vaultCleared && profileDeleted && mediaStatus == MediaCleanupStatus.deleted) {
+    if (!_cancelRequested &&
+        vaultCleared &&
+        profileDeleted &&
+        (mediaStatus == MediaCleanupStatus.deleted || mediaStatus == MediaCleanupStatus.notApplicable)) {
       try {
-        recordRemoved = await _store.remove(account.id);
-        if (!recordRemoved) errors.add('record:not_found');
+        recordRemoved = await _store.remove(account.id) && !(await _store.list()).any((a) => a.id == account.id);
+        if (!recordRemoved) errors.add('record:verify_residual');
       } catch (e) {
         errors.add('record:$e');
       }

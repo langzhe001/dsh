@@ -25,8 +25,9 @@ class AccountRecord {
     this.userAgent,
     this.enabled = false,
     this.authenticated = false,
+    this.needsAuth = false,
     this.busyUntilMs = 0,
-    this.quotaPercent,
+    this.quotaUsedPercent,
     this.cooldownUntilMs = 0,
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
@@ -52,11 +53,14 @@ class AccountRecord {
   /// 登录态是否已确认有效;未认证不得进入自动化流程。
   final bool authenticated;
 
+  /// 封号/风控后置位:禁用且须重新登录确认,不得自动化(NeedsAuth)。
+  final bool needsAuth;
+
   /// 忙碌截止时刻(单账号并发 1);未到时刻不得再派活。
   final int busyUntilMs;
 
   /// 订阅额度已用百分比;null=未知(按 50% 误判明示,见抗封策略)。
-  final int? quotaPercent;
+  final int? quotaUsedPercent;
   final int cooldownUntilMs;
   final int lastUsedMs;
 
@@ -70,12 +74,13 @@ class AccountRecord {
     String? label,
     Object? proxyUrl = _unset,
     bool? hasProxy,
-    String? timezone,
-    String? userAgent,
+    Object? timezone = _unset,
+    Object? userAgent = _unset,
     bool? enabled,
     bool? authenticated,
+    bool? needsAuth,
     int? busyUntilMs,
-    int? quotaPercent,
+    Object? quotaUsedPercent = _unset,
     int? cooldownUntilMs,
     int? lastUsedMs,
     int? riskAcknowledgedMs,
@@ -86,12 +91,13 @@ class AccountRecord {
     profileId: profileId,
     proxyUrl: identical(proxyUrl, _unset) ? this.proxyUrl : proxyUrl as String?,
     hasProxy: hasProxy ?? this.hasProxy,
-    timezone: timezone ?? this.timezone,
-    userAgent: userAgent ?? this.userAgent,
+    timezone: identical(timezone, _unset) ? this.timezone : timezone as String?,
+    userAgent: identical(userAgent, _unset) ? this.userAgent : userAgent as String?,
     enabled: enabled ?? this.enabled,
     authenticated: authenticated ?? this.authenticated,
+    needsAuth: needsAuth ?? this.needsAuth,
     busyUntilMs: busyUntilMs ?? this.busyUntilMs,
-    quotaPercent: quotaPercent ?? this.quotaPercent,
+    quotaUsedPercent: identical(quotaUsedPercent, _unset) ? this.quotaUsedPercent : quotaUsedPercent as int?,
     cooldownUntilMs: cooldownUntilMs ?? this.cooldownUntilMs,
     lastUsedMs: lastUsedMs ?? this.lastUsedMs,
     riskAcknowledgedMs: riskAcknowledgedMs ?? this.riskAcknowledgedMs,
@@ -109,8 +115,9 @@ class AccountRecord {
     'userAgent': userAgent,
     'enabled': enabled,
     'authenticated': authenticated,
+    'needsAuth': needsAuth,
     'busyUntilMs': busyUntilMs,
-    'quotaPercent': quotaPercent,
+    'quotaUsedPercent': quotaUsedPercent,
     'cooldownUntilMs': cooldownUntilMs,
     'lastUsedMs': lastUsedMs,
     'riskAcknowledgedMs': riskAcknowledgedMs,
@@ -128,8 +135,9 @@ class AccountRecord {
     userAgent: j['userAgent'] as String?,
     enabled: j['enabled'] as bool? ?? false,
     authenticated: j['authenticated'] as bool? ?? false,
+    needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
-    quotaPercent: j['quotaPercent'] as int?,
+    quotaUsedPercent: (j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt(),
     cooldownUntilMs: j['cooldownUntilMs'] as int? ?? 0,
     lastUsedMs: j['lastUsedMs'] as int? ?? 0,
     riskAcknowledgedMs: j['riskAcknowledgedMs'] as int? ?? 0,
@@ -178,25 +186,32 @@ class AccountStore {
   Future<void> _save(List<AccountRecord> all) async =>
       _saveRaw(await _prefs, [for (final a in all) a.toJson().cast<String, dynamic>()]);
 
-  /// 写入记录;带 proxyUrl 时先落 vault 再落元数据,元数据落盘失败
-  /// 回滚刚写的代理(仅当此前无代理),整体抛错不假成功。
+  /// 写入记录;proxyUrl 语义绑定:非空=写入 vault,显式 null 且
+  /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
+  /// 保留已有代理。元数据落盘失败时 vault 回滚到写前真值
+  /// (旧值恢复/新写删除/已清恢复),不留元数据与 vault 不一致。
   Future<AccountRecord> upsert(AccountRecord record) async {
     if (record.id.isEmpty || record.profileId.isEmpty) {
       throw ArgumentError('ACCOUNT_ID_OR_PROFILE_EMPTY');
     }
     final all = await list();
     final i = all.indexWhere((a) => a.id == record.id);
-    // profile 独占:新账号不得占用已有账号的 profileId。
     if (all.any((a) => a.id != record.id && a.profileId == record.profileId)) {
       throw StateError('PROFILE_ALREADY_OWNED');
     }
+    final prevProxy = await _vault.get(record.id, proxyKind);
     var stored = record;
-    var wroteProxy = false;
-    final hadProxyBefore = i >= 0 && all[i].proxyConfigured;
+    var proxyTouched = false;
     if (record.proxyUrl != null && record.proxyUrl!.isNotEmpty) {
       await _vault.put(record.id, proxyKind, record.proxyUrl!);
-      wroteProxy = true;
+      proxyTouched = true;
       stored = record.copyWith(hasProxy: true);
+    } else if (!record.hasProxy && prevProxy != null) {
+      await _vault.deleteKind(record.id, proxyKind);
+      proxyTouched = true;
+      stored = record.copyWith(hasProxy: false);
+    } else {
+      stored = record.copyWith(hasProxy: prevProxy != null);
     }
     if (i >= 0) {
       all[i] = stored;
@@ -206,9 +221,13 @@ class AccountStore {
     try {
       await _save(all);
     } catch (_) {
-      if (wroteProxy && !hadProxyBefore) {
+      if (proxyTouched) {
         try {
-          await _vault.deleteKind(record.id, proxyKind);
+          if (prevProxy == null) {
+            await _vault.deleteKind(record.id, proxyKind);
+          } else {
+            await _vault.put(record.id, proxyKind, prevProxy);
+          }
         } catch (_) {}
       }
       rethrow;

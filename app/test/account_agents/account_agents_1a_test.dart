@@ -15,7 +15,7 @@ AccountRecord rec(String id, {int? quota, int cooldown = 0, bool enabled = true,
       hasProxy: proxy != null,
       enabled: enabled,
       authenticated: true,
-      quotaPercent: quota,
+      quotaUsedPercent: quota,
       cooldownUntilMs: cooldown,
       riskAcknowledgedMs: ack,
       createdMs: 0,
@@ -37,14 +37,22 @@ void main() {
   });
 
   test('anti-ban: quota tiers, cooldown, sticky pick, shared egress', () {
+    AccountChannelGate.remember(
+      const AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true),
+    );
     const now = 1000000;
     expect(AntiBanPolicy.health(rec('a', quota: 90), now), AccountHealth.warnQuota);
     expect(AntiBanPolicy.health(rec('a', quota: 100), now), AccountHealth.exhausted);
     expect(AntiBanPolicy.health(rec('a', cooldown: now + 1), now), AccountHealth.cooling);
     expect(AntiBanPolicy.health(rec('a', ack: 0), now), AccountHealth.unacknowledged);
-    final picked = AntiBanPolicy.pick([rec('a', quota: 10), rec('b', quota: 80)], now, stickyId: 'b');
+    final picked = AntiBanPolicy.pick(
+      [rec('a', quota: 10), rec('b', quota: 80)],
+      now,
+      channel: AccountChannel.muse,
+      stickyId: 'b',
+    );
     expect(picked?.id, 'b');
-    expect(AntiBanPolicy.pick([rec('a', cooldown: now + 9999)], now), isNull);
+    expect(AntiBanPolicy.pick([rec('a', cooldown: now + 9999)], now, channel: AccountChannel.muse), isNull);
     expect(AntiBanPolicy.sharedEgressRisk([rec('a'), rec('b')]), isTrue);
     expect(AntiBanPolicy.sharedEgressRisk([rec('a', proxy: 'http://127.0.0.1:1'), rec('b')]), isFalse);
   });

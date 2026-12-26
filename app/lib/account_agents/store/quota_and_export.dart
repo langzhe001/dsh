@@ -28,7 +28,9 @@ abstract final class QuotaBoard {
   /// 门关时显已关闭,不供缓存数(调用方传 gateOpen)。
   static List<QuotaWindow?> board(List<AccountRecord> accounts, {required bool gateOpen}) {
     if (!gateOpen) return [for (final _ in accounts) null];
-    return [for (final a in accounts) a.quotaPercent == null ? null : QuotaWindow(usedPercent: a.quotaPercent!)];
+    return [
+      for (final a in accounts) a.quotaUsedPercent == null ? null : QuotaWindow(usedPercent: a.quotaUsedPercent!),
+    ];
   }
 }
 
@@ -41,9 +43,11 @@ class ImportPreview {
 abstract final class EncryptedExport {
   static const _version = 2;
   static const _kdf = 'pbkdf2-hmac-sha256';
-  static const _iterations = 210000;
+  static const _iterations = 600000;
   static const _maxIterations = 2000000;
   static const _maxAccounts = 200;
+  static const maxExportBytes = 1024 * 1024;
+  static const _maxFieldChars = 512;
   static const _allowedFields = {'id', 'channel', 'label', 'timezone', 'userAgent'};
   static final _aes = DartAesGcm.with256bits();
 
@@ -65,7 +69,9 @@ abstract final class EncryptedExport {
   };
 
   /// 导出账号元数据(allowlist),salt 内部生成,调用方无从复用/弱化。
-  static Future<String> exportAccounts(List<AccountRecord> accounts, String password) async {
+  static Future<String> exportAccounts(List<AccountRecord> accounts, String password, {bool d7OptIn = false}) async {
+    // D-7 默认不做:未显式 opt-in 一律拒绝,不静默提供导出面。
+    if (!d7OptIn) throw StateError('EXPORT_D7_NOT_ENABLED');
     if (password.length < 12) throw ArgumentError('口令至少 12 位');
     if (accounts.length > _maxAccounts) throw ArgumentError('EXPORT_TOO_MANY_ACCOUNTS');
     final random = Random.secure();
@@ -80,18 +86,24 @@ abstract final class EncryptedExport {
       secretKey: await _derive(password, salt, _iterations),
       aad: _aad(_iterations, saltB64),
     );
-    return jsonEncode({
+    final encoded = jsonEncode({
       'version': _version,
       'kdf': _kdf,
       'iterations': _iterations,
       'salt': saltB64,
       'data': base64Encode(box.concatenation()),
     });
+    if (utf8.encode(encoded).length > maxExportBytes) throw StateError('EXPORT_TOO_LARGE');
+    return encoded;
   }
 
   /// 导入预览:只解密校验不落盘。schema 外字段(含一切密钥字段)
   /// 出现即整包拒绝;预览记录不可直接启用。
-  static Future<ImportPreview> previewImport(String exported, String password) async {
+  static Future<ImportPreview> previewImport(String exported, String password, {bool d7OptIn = false}) async {
+    if (!d7OptIn) throw StateError('EXPORT_D7_NOT_ENABLED');
+    if (utf8.encode(exported).length > maxExportBytes) {
+      throw const FormatException('EXPORT_TOO_LARGE');
+    }
     final j = jsonDecode(exported);
     if (j is! Map<String, dynamic>) throw const FormatException('EXPORT_FORMAT_UNSUPPORTED');
     final iterations = j['iterations'];
@@ -133,7 +145,13 @@ abstract final class EncryptedExport {
       final id = e['id'];
       final label = e['label'];
       final channelName = e['channel'];
-      if (id is! String || id.isEmpty || label is! String || label.isEmpty || channelName is! String) {
+      if (id is! String ||
+          id.isEmpty ||
+          id.length > _maxFieldChars ||
+          label is! String ||
+          label.isEmpty ||
+          label.length > _maxFieldChars ||
+          channelName is! String) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
       if (!seen.add(id)) throw const FormatException('EXPORT_DUPLICATE_ID');

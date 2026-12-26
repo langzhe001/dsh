@@ -6,30 +6,29 @@ import 'package:dsh_app/account_agents/store/quota_and_export.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('approval binding anti-replay, never auto approve', () {
+  test('approval binding anti-replay, never auto approve', () async {
     final q = ApprovalQueue();
     final r = ApprovalRequest(
       id: '1',
       accountId: 'a',
       toolId: 'payment',
-      argsHash: 'h',
       args: const {'amount': 1},
       summary: 'pay',
       expiryMs: 9999999999999,
     );
     expect(q.enqueue(r), isTrue);
     expect(r.neverAutoApprove, isTrue);
-    expect(q.tryAutoApprove('1', nowMs: 0), ApprovalOutcome.invalid);
+    expect(await q.tryAutoApprove('1', nowMs: 0), ApprovalOutcome.invalid);
     expect(
-      q.decide('1', accountId: 'b', toolId: 'payment', argsHash: 'h', nowMs: 0, approved: true),
+      await q.decide('1', accountId: 'b', toolId: 'payment', argsHash: r.argsHash, nowMs: 0, approved: true),
       ApprovalOutcome.invalid,
     );
     expect(
-      q.decide('1', accountId: 'a', toolId: 'payment', argsHash: 'h', nowMs: 0, approved: true),
+      await q.decide('1', accountId: 'a', toolId: 'payment', argsHash: r.argsHash, nowMs: 0, approved: true),
       ApprovalOutcome.approved,
     );
     expect(
-      q.decide('1', accountId: 'a', toolId: 'payment', argsHash: 'h', nowMs: 0, approved: true),
+      await q.decide('1', accountId: 'a', toolId: 'payment', argsHash: r.argsHash, nowMs: 0, approved: true),
       ApprovalOutcome.invalid,
     );
   });
@@ -62,8 +61,8 @@ void main() {
       riskAcknowledgedMs: 1,
       createdMs: 0,
     );
-    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123');
-    final preview = await EncryptedExport.previewImport(exported, 'long-password-123');
+    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123', d7OptIn: true);
+    final preview = await EncryptedExport.previewImport(exported, 'long-password-123', d7OptIn: true);
     expect(preview.records.single.id, 'a');
     expect(preview.records.single.enabled, isFalse);
     expect(preview.records.single.proxyUrl, isNull);

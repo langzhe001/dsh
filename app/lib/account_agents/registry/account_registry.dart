@@ -4,6 +4,7 @@
 import '../gate/account_channel_gate.dart';
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
+import '../webview/account_profiles.dart';
 
 enum MemberKind { accountChannel, externalApi, dshBackend, hiveSeat }
 
@@ -34,6 +35,8 @@ class RegistryMember {
       executorReady &&
       channel != null &&
       channel != AccountChannel.gemini &&
+      channel != AccountChannel.instinct &&
+      channel != AccountChannel.grok &&
       account != null &&
       account!.id == id &&
       account!.channel == channel &&
@@ -42,7 +45,13 @@ class RegistryMember {
 }
 
 abstract final class AccountRegistry {
-  static List<RegistryMember> fromAccounts(List<AccountRecord> accounts, {Set<String> executorReadyIds = const {}}) => [
+  /// executorReadyIds 须经核实:WebView 未绑定时一律不算就绪,
+  /// 调用方声称就绪不作数(webViewBound 为唯一事实源)。
+  static List<RegistryMember> fromAccounts(
+    List<AccountRecord> accounts, {
+    Set<String> executorReadyIds = const {},
+    bool webViewBound = AccountProfileStoreBridge.webViewBound,
+  }) => [
     for (final a in accounts)
       RegistryMember(
         id: a.id,
@@ -50,7 +59,7 @@ abstract final class AccountRegistry {
         label: a.label,
         channel: a.channel,
         account: a,
-        executorReady: executorReadyIds.contains(a.id),
+        executorReady: webViewBound && executorReadyIds.contains(a.id),
       ),
   ];
 }
