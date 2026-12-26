@@ -10,6 +10,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../account_agents/channels/channel_adapter.dart';
 import '../../account_agents/channels/cue_sender.dart';
+import '../../account_agents/channels/dom_sender.dart';
+import '../../account_agents/channels/quota_fetch.dart';
 import '../../account_agents/channels/hark_sender.dart';
 import '../../account_agents/channels/muse_sender.dart';
 import '../../account_agents/channels/xiaodou_sender.dart';
@@ -67,6 +69,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       registerCueExecutors(_store, accounts);
       registerXiaodouExecutors(_store, accounts);
       registerMuseExecutors(_store, accounts);
+      registerDomExecutors(_store, accounts);
       final supported = await AccountProfileStoreBridge.isSupported();
       if (mounted) {
         setState(() {
@@ -289,8 +292,8 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('Muse/Hark/Cue/小豆 协议发送已接线(未真机联调,实验性,仅 cookie 核实账号);其余渠道仅登录/管理,启用不代表可发送。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
-          children: [ListTile(title: Text('Muse/Hark/Cue/小豆 发送实验性未联调;其余仅登录/管理'))],
+          footer: Text('Muse/Hark/Cue/小豆 协议发送、自定义/Instinct/Grok DOM 发送已接线(未真机联调,实验性,仅 cookie 核实账号);Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          children: [ListTile(title: Text('协议/DOM 发送实验性未联调;Dot/Gemini 仅手动'))],
         ),
         if (AntiBanPolicy.sharedEgressRisk(_accounts))
           const SettingsSection(
@@ -385,12 +388,27 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         ),
         SettingsSection(
           title: '额度板',
-          footer: const Text('本地缓存百分比,非实时抓取;门关不供数。85% 警告、100% 停号、未知按 50% 估。'),
+          footer: const Text('Cue/小豆可抓取刷新(未联调,60 秒限频);其余本地缓存百分比。门关不供数。85% 警告、100% 停号、未知按 50% 估。'),
           children: [
             for (var i = 0; i < _accounts.length; i++)
               ListTile(
                 title: Text(_accounts[i].label),
-                trailing: Text(quota[i] == null ? '—' : '${quota[i]!.usedPercent}%'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(quota[i] == null ? '—' : '${quota[i]!.usedPercent}%'),
+                    if (QuotaFetch.supports(_accounts[i].channel))
+                      TextButton(
+                        onPressed: () => unawaited(
+                          _guard(() async {
+                            final used = await QuotaFetch.syncQuota(_store, _accounts[i]);
+                            _snack(used == null ? '额度未解析出百分比,保留缓存' : '额度已用 $used%');
+                          }),
+                        ),
+                        child: const Text('刷新'),
+                      ),
+                  ],
+                ),
               ),
             if (_accounts.isEmpty) const ListTile(title: Text('暂无账号')),
           ],
@@ -465,6 +483,9 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
             AccountChannel.hark,
             AccountChannel.cue,
             AccountChannel.xiaodou,
+            AccountChannel.instinct,
+            AccountChannel.grok,
+            AccountChannel.custom,
           }.contains(widget.account.channel)) {
         final mask = await AccountProfileStoreBridge.captureCookieToVault(
           account: widget.account,
@@ -480,6 +501,9 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
             AccountChannel.hark,
             AccountChannel.cue,
             AccountChannel.xiaodou,
+            AccountChannel.instinct,
+            AccountChannel.grok,
+            AccountChannel.custom,
           }.contains(widget.account.channel)
           ? AuthSource.verified
           : AuthSource.userAttested;
@@ -520,7 +544,7 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           : Column(
               children: [
                 const MaterialBanner(
-                  content: Text('Muse/Hark/Cue/小豆 发送实验性未联调;主号永不进此工具,只用小号。其余渠道仅登录管理。'),
+                  content: Text('协议/DOM 发送实验性未联调;主号永不进此工具,只用小号。Dot/Gemini 仅手动浏览。'),
                   actions: [SizedBox.shrink()],
                 ),
                 Expanded(

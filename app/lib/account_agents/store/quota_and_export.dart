@@ -37,8 +37,10 @@ class QuotaWindow {
 }
 
 abstract final class QuotaBoard {
-  /// 额度抓取未实现(无逐渠道官方接口联调),仅缓存壳。
-  static const liveFetchImplemented = false;
+  /// Cue/小豆额度抓取已接线(未真机联调,见 quota_fetch);
+  /// 板面仍读落盘缓存,刷新动作触发抓取。其余渠道无抓取。
+  static const liveFetchImplemented = true;
+  static const liveFetchChannels = {'cue', 'xiaodou'};
 
   /// 内部门判定:逐账号查其渠道门,调用方无从伪造 gateOpen;
   /// 门关显已关闭不供缓存数,百分比钳制 0..100。

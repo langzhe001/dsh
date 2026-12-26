@@ -149,6 +149,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "xiaodouSend" -> xiaodouSend(call, result)
             "xiaodouRecent" -> xiaodouRecent(call, result)
             "museSend" -> museSend(call, result)
+            "domSend" -> domSend(call, result)
+            "quotaFetch" -> quotaFetch(call, result)
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
@@ -292,7 +294,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
                             val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
                             if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
-                            if (channel !in setOf("muse", "hark", "cue", "xiaodou")) return result.error("CHANNEL_BLOCKED", channel, null)
+                            if (channel !in setOf("muse", "hark", "cue", "xiaodou", "instinct", "grok", "custom")) return result.error("CHANNEL_BLOCKED", channel, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             if (bound == null || bound.accountId != accountId || bound.channel != channel) {
                                 return result.error("PROFILE_BINDING_MISMATCH", channel, null)
@@ -1748,6 +1750,257 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return buildString { repeat(22) { append(alphabet[random.nextInt(alphabet.length)]) } }
     }
 
+    // ---- DOM 发送(custom/instinct/grok)+额度抓取(cue/xiaodou) ----
+    // DOM:独占 profile 无头 WebView 内填 composer 发送,cookie 不出
+    // profile。错误码阶段:PRE_=未提交,POST_=已提交,
+    // DOM_NEEDS_AUTH=登录墙,PRE_RISK_CAPTCHA=验证码停号。
+    // 额度:cookie 只在此解密注入,只回额度 JSON。
+
+    private fun boundFor(call: MethodCall, channels: Set<String>): Pair<String, Binding>? {
+        val profileId = call.argument<String>("profileId")
+        val accountId = call.argument<String>("accountId")
+        val channel = call.argument<String>("channel")
+        if (!validId(profileId) || !validId(accountId) || channel !in channels) return null
+        val bound = decodeBinding(bindings().getString(profileId, null)) ?: return null
+        if (bound.accountId != accountId || bound.channel != channel) return null
+        return profileId!! to bound
+    }
+
+    private fun quotaFetch(call: MethodCall, result: MethodChannel.Result) {
+        val bound = boundFor(call, setOf("cue", "xiaodou"))
+        if (bound == null) {
+            result.error("PRE_QUOTA_BINDING_MISMATCH", null, null); return
+        }
+        val (profileId, binding) = bound
+        val cookie = try { decryptCookie(profileId) } catch (e: Exception) { null }
+        if (cookie.isNullOrEmpty()) {
+            result.error("QUOTA_NEEDS_AUTH", null, null); return
+        }
+        thread {
+            try {
+                val json = if (binding.channel == "cue") {
+                    val token = cueToken(cookie)
+                    val (st, body) = cueRpc(cookie, token, "user.v1.UserService/GetAvailableCredits", "{}")
+                    if (st == 401 || st == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
+                    if (st in 200..299) {
+                        org.json.JSONObject().put("credits", org.json.JSONObject(body)).toString()
+                    } else {
+                        val (st2, body2) = cueRpc(cookie, token, "user.v1.UserService/GetFreeQuota", "{}")
+                        if (st2 == 401 || st2 == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
+                        if (st2 !in 200..299) throw IllegalStateException("PRE_QUOTA_HTTP_$st2")
+                        org.json.JSONObject().put("freeQuota", org.json.JSONObject(body2)).toString()
+                    }
+                } else {
+                    if (!xiaodouSessionPresent(cookie)) throw IllegalStateException("QUOTA_NEEDS_AUTH")
+                    val (st, body) = xiaodouPost(
+                        cookie,
+                        "/alice/commerce/sale/subscription/quota/summary/?aid=$XIAODOU_AID",
+                        "{}", "application/json", 30000,
+                    )
+                    if (st == 401 || st == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
+                    if (st !in 200..299) throw IllegalStateException("PRE_QUOTA_HTTP_$st")
+                    val v = org.json.JSONObject(body)
+                    val code = v.optLong("code", -1)
+                    if (code == 710012001L || code == 710012002L) throw IllegalStateException("QUOTA_NEEDS_AUTH")
+                    if (code != 0L) throw IllegalStateException("PRE_QUOTA_CODE_$code")
+                    body
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(json) }
+            } catch (e: Exception) {
+                val msg = e.message ?: "PRE_QUOTA_FAILED"
+                val code = if (msg.contains("NEEDS_AUTH")) "QUOTA_NEEDS_AUTH" else msg
+                android.os.Handler(android.os.Looper.getMainLooper()).post { result.error(code, msg, null) }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun domSend(call: MethodCall, result: MethodChannel.Result) {
+        if (!supported) {
+            result.error("PRE_DOM_MULTI_PROFILE_UNSUPPORTED", null, null); return
+        }
+        val bound = boundFor(call, setOf("custom", "instinct", "grok"))
+        val prompt = call.argument<String>("prompt") ?: ""
+        val loginUrl = call.argument<String>("loginUrl") ?: ""
+        @Suppress("UNCHECKED_CAST")
+        val allowedHosts = (call.argument<List<String>>("allowedHosts") ?: emptyList())
+            .map { it.lowercase().trim() }.filter { it.isNotEmpty() }.distinct()
+        fun selectors(name: String): List<String> {
+            @Suppress("UNCHECKED_CAST")
+            val raw = call.argument<List<String>>(name) ?: emptyList()
+            return raw.filter { it.length in 1..200 && !it.contains("<") }.take(8)
+        }
+        val composerSel = selectors("composerSelectors")
+        val sendSel = selectors("sendButtonSelectors")
+        val stopSel = selectors("stopButtonSelectors")
+        val assistantSel = selectors("assistantSelectors")
+        val uri = try { URI(loginUrl) } catch (e: Exception) { null }
+        val host = uri?.host?.lowercase()
+        // 渠道↔域绑定:custom 恰绑定域,instinct/grok 认证域集固定。
+        val expectedHosts = mapOf(
+            "instinct" to setOf("app.instinct.com", "instinct.com"),
+            "grok" to setOf("x.com", "twitter.com", "grok.com", "x.ai"),
+        )
+        val hostsOk = bound != null && if (bound.second.channel == "custom") {
+            allowedHosts.toSet() == bound.second.domains.toSet() && bound.second.domains.size == 1
+        } else {
+            allowedHosts.toSet() == expectedHosts[bound.second.channel]
+        }
+        if (bound == null || prompt.isBlank() || prompt.length > 20000 || uri == null ||
+            uri.scheme != "https" || uri.userInfo != null || (uri.port != -1 && uri.port != 443) ||
+            host == null || isPrivateHost(host) || !hostsOk ||
+            allowedHosts.none { host == it || host.endsWith(".$it") } ||
+            composerSel.isEmpty() || assistantSel.isEmpty()
+        ) {
+            result.error("PRE_DOM_REQUEST_REJECTED", null, null); return
+        }
+        val profileId = bound.first
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.post {
+            var done = false
+            var submitted = false
+            val wv = WebView(appContext)
+            fun finish(value: String?, error: String?) {
+                if (done) return
+                done = true
+                try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
+                if (error != null) result.error(error, error, null) else result.success(value ?: "")
+            }
+            try {
+                WebViewCompat.setProfile(wv, profileId)
+            } catch (e: Exception) {
+                finish(null, "PRE_DOM_PROFILE_BIND_FAILED"); return@post
+            }
+            wv.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                javaScriptCanOpenWindowsAutomatically = false
+                safeBrowsingEnabled = true
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+            wv.setDownloadListener { _, _, _, _, _ -> }
+            fun allowed(url: String?): Boolean {
+                val u = try { URI(url ?: "") } catch (e: Exception) { return false }
+                val h = u.host?.lowercase() ?: return false
+                return u.scheme == "https" && u.userInfo == null &&
+                    (u.port == -1 || u.port == 443) && !isPrivateHost(h) &&
+                    allowedHosts.any { h == it || h.endsWith(".$it") }
+            }
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    !allowed(request.url.toString())
+                override fun onReceivedSslError(view: WebView, handler2: SslErrorHandler, error: SslError) {
+                    handler2.cancel()
+                    finish(null, if (submitted) "POST_DOM_SSL" else "PRE_DOM_SSL")
+                }
+            }
+            fun jsArray(list: List<String>) =
+                list.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
+            val probeJs = """
+                (function(){
+                  var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
+                  function first(sels){for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(e)return e;}return null;}
+                  var texts=[];
+                  for(var i=0;i<asst.length;i++){var els=document.querySelectorAll(asst[i]);
+                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t);}if(texts.length)break;}
+                  var body=(document.body?document.body.innerText:'')||'';
+                  return JSON.stringify({composer:!!first(comp),texts:texts.slice(-5),
+                    stopping:!!first(stop),captcha:/captcha|verify you are human|人机验证|验证码/i.test(body.slice(0,4000)),
+                    loginWall:/log in|sign in|登录|登入/i.test(body.slice(0,2000)) && !first(comp)});
+                })()
+            """.trimIndent()
+            val fillJs = """
+                (function(){
+                  var comp=${jsArray(composerSel)}, send=${jsArray(sendSel)};
+                  var text=${org.json.JSONObject.quote(prompt)};
+                  function first(sels){for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(e)return e;}return null;}
+                  var el=first(comp); if(!el) return 'no-composer';
+                  el.focus();
+                  if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){
+                    var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+                    var setter=Object.getOwnPropertyDescriptor(proto,'value').set;
+                    setter.call(el,text);
+                  } else { document.execCommand('selectAll',false,null); document.execCommand('insertText',false,text); }
+                  el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+                  el.dispatchEvent(new Event('change',{bubbles:true}));
+                  var btn=first(send);
+                  if(btn && !btn.disabled){ btn.click(); return 'clicked'; }
+                  el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));
+                  el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}));
+                  return 'enter';
+                })()
+            """.trimIndent()
+            var baseline = listOf<String>()
+            var phase = 0 // 0 等 composer,1 等回复
+            var stable = 0
+            var lastText = ""
+            val deadline = System.currentTimeMillis() + 180_000
+            fun tick() {
+                if (done) return
+                if (System.currentTimeMillis() > deadline) {
+                    finish(null, if (submitted) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT")
+                    return
+                }
+                wv.evaluateJavascript(probeJs) { raw ->
+                    if (done) return@evaluateJavascript
+                    val json = try {
+                        org.json.JSONObject(org.json.JSONTokener(raw).nextValue().toString())
+                    } catch (e: Exception) { null }
+                    if (json == null) {
+                        handler.postDelayed({ tick() }, 900); return@evaluateJavascript
+                    }
+                    if (json.optBoolean("captcha")) {
+                        finish(null, if (submitted) "POST_DOM_CAPTCHA" else "PRE_RISK_CAPTCHA")
+                        return@evaluateJavascript
+                    }
+                    if (phase == 0) {
+                        if (json.optBoolean("loginWall")) {
+                            finish(null, "DOM_NEEDS_AUTH"); return@evaluateJavascript
+                        }
+                        if (!json.optBoolean("composer")) {
+                            handler.postDelayed({ tick() }, 900); return@evaluateJavascript
+                        }
+                        val arr = json.optJSONArray("texts")
+                        baseline = buildList {
+                            if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
+                        }
+                        wv.evaluateJavascript(fillJs) { fillRaw ->
+                            if (done) return@evaluateJavascript
+                            val how = fillRaw?.trim('"') ?: ""
+                            if (how == "no-composer") {
+                                finish(null, "PRE_DOM_NO_COMPOSER")
+                            } else {
+                                submitted = true
+                                phase = 1
+                                handler.postDelayed({ tick() }, 1200)
+                            }
+                        }
+                    } else {
+                        val arr = json.optJSONArray("texts")
+                        val texts = buildList {
+                            if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
+                        }
+                        val fresh = texts.lastOrNull { it.isNotEmpty() && it !in baseline } ?: ""
+                        if (fresh.isNotEmpty() && fresh == lastText && !json.optBoolean("stopping")) {
+                            if (++stable >= 3) {
+                                finish(fresh.take(20000), null); return@evaluateJavascript
+                            }
+                        } else {
+                            stable = 0
+                            lastText = fresh
+                        }
+                        handler.postDelayed({ tick() }, 900)
+                    }
+                }
+            }
+            wv.loadUrl(loginUrl)
+            handler.postDelayed({ tick() }, 1500)
+        }
+    }
+
     companion object {
         const val CHANNEL = "dsh/account_profiles"
         const val LOGIN_VIEW_TYPE = "dsh/account_login_webview"
@@ -1799,8 +2052,8 @@ private class AccountLoginView(
             "cue" to setOf("cue.im", "manus.im", "api.manus.im"),
             "xiaodou" to setOf("www.doubao.com", "doubao.com"),
             "dot" to setOf("chatgpt.com", "auth.openai.com"),
-            "instinct" to setOf("app.instinct.com"),
-            "grok" to setOf("x.com", "twitter.com"),
+            "instinct" to setOf("app.instinct.com", "instinct.com"),
+            "grok" to setOf("x.com", "twitter.com", "grok.com", "x.ai"),
         )
         val boundDomains = parts?.getOrNull(2)?.split(",")?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
         val authHostsOk = if (channel == "custom") {

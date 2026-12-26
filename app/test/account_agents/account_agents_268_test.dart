@@ -133,7 +133,7 @@ void main() {
       ),
       isNull,
     );
-    expect(QuotaBoard.liveFetchImplemented, isFalse);
+    expect(QuotaBoard.liveFetchImplemented, isTrue); // 2.6.18 cue/xiaodou 抓取接线
   });
 
   test('negative: approval alias + pending persist opt-in + audit append', () async {

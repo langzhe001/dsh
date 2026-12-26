@@ -123,18 +123,22 @@ abstract final class AccountProfileStoreBridge {
     required String url,
     required AccountVault vault,
   }) async {
-    // 捕获步白名单:仅流程含 captureCookie 的渠道可捕获;
-    // dot/instinct/grok/custom/gemini 无捕获步,一律拒绝。
+    // 捕获步白名单:仅流程含 captureCookie 的渠道可捕获
+    // (协议四渠道+DOM 三渠道);dot/gemini 手动,一律拒绝。
     if (!const {
       AccountChannel.muse,
       AccountChannel.hark,
       AccountChannel.cue,
       AccountChannel.xiaodou,
+      AccountChannel.instinct,
+      AccountChannel.grok,
+      AccountChannel.custom,
     }.contains(account.channel)) {
       throw StateError('COOKIE_CAPTURE_NOT_IN_FLOW:${account.channel.name}');
     }
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
+    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     // 捕获白名单(H1):登录确认发生在启用前,故禁用+未认证、
     // 禁用+needsAuth(重新登录)必须可捕获;启用中正常/额度警告
     // 可刷新捕获。忙碌一律拒绝;启用态冷却/耗尽拒绝(停号不撞)。
@@ -283,6 +287,68 @@ abstract final class AccountProfileStoreBridge {
       lines: ((r['lines'] as List?) ?? const []).map((e) => '$e').toList(),
       approvalJson: r['approvalJson'] as String?,
     );
+  }
+
+  /// DOM 发送一轮(custom/instinct/grok):原生独占 profile 无头
+  /// WebView 内填 composer 并发送,cookie 不出 profile,Dart 只收
+  /// 回复文本。原生错误码带阶段前缀(PRE_/POST_/DOM_NEEDS_AUTH)。
+  static Future<String> domSend(AccountRecord account, {required String prompt}) async {
+    if (!const {AccountChannel.custom, AccountChannel.instinct, AccountChannel.grok}.contains(account.channel)) {
+      throw StateError('DOM_CHANNEL_ONLY');
+    }
+    _requireValidIds(account);
+    AccountChannelGate.require(account.channel);
+    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+    final descriptor = descriptorForAccount(account);
+    if (descriptor == null || descriptor.loginUrl.isEmpty || descriptor.authHosts.isEmpty) {
+      throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
+    }
+    // 选择器单源在 dom_sender genericDomAdapter;此处内联同集避免循环 import。
+    final r = await _channel.invokeMethod<String>('domSend', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': account.channel.name,
+      'loginUrl': descriptor.loginUrl,
+      'allowedHosts': descriptor.authHosts,
+      'prompt': prompt,
+      'composerSelectors': const ['textarea', '[contenteditable="true"]', '[role="textbox"]'],
+      'sendButtonSelectors': const [
+        'button[data-testid*="send" i]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="发送"]',
+        'button[type="submit"]',
+      ],
+      'stopButtonSelectors': const [
+        'button[aria-label*="Stop" i]',
+        'button[aria-label*="停止"]',
+        'button[data-testid*="stop" i]',
+        '[aria-busy="true"]',
+      ],
+      'assistantSelectors': const [
+        '[data-message-author-role="assistant"]',
+        '[data-role="assistant"]',
+        '[data-testid*="assistant" i]',
+      ],
+    });
+    if (r == null) throw StateError('DOM_NATIVE_NO_RESPONSE');
+    return r;
+  }
+
+  /// 额度抓取(cue/xiaodou):cookie 只在原生解密注入,Dart 只收
+  /// 额度 JSON。auth 失效原生抛 NEEDS_AUTH。
+  static Future<String> quotaFetch(AccountRecord account) async {
+    if (!const {AccountChannel.cue, AccountChannel.xiaodou}.contains(account.channel)) {
+      throw StateError('QUOTA_CHANNEL_ONLY');
+    }
+    _requireValidIds(account);
+    AccountChannelGate.require(account.channel);
+    final r = await _channel.invokeMethod<String>('quotaFetch', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': account.channel.name,
+    });
+    if (r == null) throw StateError('QUOTA_NATIVE_NO_RESPONSE');
+    return r;
   }
 
   /// 小豆轮询回退:原生拉 recent_conv,Dart 只收消息 JSON 解析。

@@ -102,7 +102,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://app.instinct.com/',
     cookieDomain: 'app.instinct.com',
     cookieDomains: ['app.instinct.com'],
-    authHosts: ['app.instinct.com'],
+    authHosts: ['app.instinct.com', 'instinct.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.grok: ChannelDescriptor(
@@ -110,7 +110,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://x.com/i/chat',
     cookieDomain: 'x.com',
     cookieDomains: ['x.com'],
-    authHosts: ['x.com', 'twitter.com'],
+    authHosts: ['x.com', 'twitter.com', 'grok.com', 'x.ai'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.custom: ChannelDescriptor(
@@ -186,6 +186,7 @@ abstract final class ChannelFlow {
       AccountChannel.dot => const [ChannelFlowStep.loginInProfile, ChannelFlowStep.manualBrowse, ChannelFlowStep.done],
       AccountChannel.instinct || AccountChannel.grok || AccountChannel.custom => const [
         ChannelFlowStep.loginInProfile,
+        ChannelFlowStep.captureCookie,
         ChannelFlowStep.domFallback,
         ChannelFlowStep.done,
       ],

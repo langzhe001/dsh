@@ -1,0 +1,204 @@
+// DOM 渠道发送(custom/instinct/grok,手写对照原版 site_adapters
+// generic 适配器 + browser DOM 自动化逻辑,借方法不抄代码):
+// 隔离 profile 内打开站点 -> 等 composer -> 记基线 assistant 文本
+// -> 填入并点发送(或 Enter) -> 轮询新 assistant 文本稳定收尾。
+// 原版 instinct/grok 为 builtin_web_provider 桩、custom 为用户站点,
+// 三者均无私有协议,统一走 generic DOM 适配器;选择器下发原生,
+// 原生在独占 profile 的无头 WebView 内执行,Dart 不接触 cookie。
+// Dot 按 D-3 默认降级手动:不注册执行器、不自动化发送,
+// 仅隔离 profile 手动浏览(steps manualBrowse)。
+// 抗风控加严:发送前 pickAndReserve(冷却停轮/间隔抖动/并发1/
+// 粘性/额度85警告100停),只认 verified(cookie 核实)账号,
+// 配代理拒绝直连,错误生产者落盘冷却/NeedsAuth/协议变更。
+// TurnOutcome 三态:composer 缺失/登录墙/验证码=notSubmitted,
+// 点击后超时=submitted,点击结果未知=unknown,一律不重发。
+// 诚实标注:未真机联调,实验性;站点改版选择器即断。
+import '../executors/member_executors.dart';
+import '../gate/account_channel_gate.dart';
+import '../registry/account_registry.dart' show MemberKind;
+import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
+import '../webview/account_profiles.dart';
+import 'channel_adapter.dart';
+
+/// DOM 适配器(原 generic):composer/send/stop/assistant 选择器。
+class DomSiteAdapter {
+  const DomSiteAdapter({
+    required this.composerSelectors,
+    required this.sendButtonSelectors,
+    required this.stopButtonSelectors,
+    required this.assistantSelectors,
+    required this.preferEnterSubmit,
+  });
+  final List<String> composerSelectors;
+  final List<String> sendButtonSelectors;
+  final List<String> stopButtonSelectors;
+  final List<String> assistantSelectors;
+  final bool preferEnterSubmit;
+
+  Map<String, Object?> toNative() => {
+    'composerSelectors': composerSelectors,
+    'sendButtonSelectors': sendButtonSelectors,
+    'stopButtonSelectors': stopButtonSelectors,
+    'assistantSelectors': assistantSelectors,
+    'preferEnterSubmit': preferEnterSubmit,
+  };
+}
+
+/// 原版 generic 兜底适配器选择器(顺序即优先级)。
+const genericDomAdapter = DomSiteAdapter(
+  composerSelectors: ['textarea', '[contenteditable="true"]', '[role="textbox"]'],
+  sendButtonSelectors: [
+    'button[data-testid*="send" i]',
+    'button[aria-label*="Send" i]',
+    'button[aria-label*="发送"]',
+    'button[type="submit"]',
+  ],
+  stopButtonSelectors: [
+    'button[aria-label*="Stop" i]',
+    'button[aria-label*="停止"]',
+    'button[data-testid*="stop" i]',
+    '[aria-busy="true"]',
+  ],
+  assistantSelectors: [
+    '[data-message-author-role="assistant"]',
+    '[data-role="assistant"]',
+    '[data-testid*="assistant" i]',
+  ],
+  preferEnterSubmit: false,
+);
+
+/// 渠道 -> DOM 适配器;非 DOM 渠道(dot/gemini/协议渠道)返回 null。
+DomSiteAdapter? domAdapterFor(AccountChannel channel) => switch (channel) {
+  AccountChannel.custom || AccountChannel.instinct || AccountChannel.grok => genericDomAdapter,
+  _ => null,
+};
+
+typedef DomTransport = Future<String> Function(AccountRecord account, {required String prompt});
+
+class DomSendException implements Exception {
+  DomSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  final String message;
+  final TurnOutcome outcome;
+  final ChannelErrorKind kind;
+  @override
+  String toString() => 'DomSendException($outcome,$kind): $message';
+}
+
+/// 原生错误码 -> 三态/分类:PRE_=未提交,POST_=已提交,
+/// DOM_NEEDS_AUTH=登录失效,PRE_RISK=验证码/风控停号。
+DomSendException mapDomNativeError(String code, String message) {
+  if (code.contains('NEEDS_AUTH')) {
+    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+  }
+  if (code.startsWith('PRE_RISK') || code.contains('CAPTCHA')) {
+    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.captcha);
+  }
+  if (code.startsWith('PRE_BANNED')) {
+    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.banned);
+  }
+  if (code.startsWith('PRE_')) {
+    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelFlow.classify(null, message));
+  }
+  if (code.startsWith('POST_')) {
+    return DomSendException(message, outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+  }
+  return DomSendException(message, outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+}
+
+abstract final class DomSender {
+  /// 纯 DOM 一轮(不含选号):transport 可注入供测试;生产走原生桥。
+  static Future<String> sendOnce(AccountRecord account, String prompt, {DomTransport? transport}) async {
+    if (domAdapterFor(account.channel) == null) {
+      // dot/gemini/协议渠道永不走 DOM 发送(dot 手动 D-3)。
+      throw DomSendException(
+        '${account.channel.name} 不走 DOM 发送(dot 仅手动浏览)',
+        outcome: TurnOutcome.notSubmitted,
+      );
+    }
+    if (prompt.trim().isEmpty) {
+      throw DomSendException('prompt 为空', outcome: TurnOutcome.notSubmitted);
+    }
+    final t = transport ?? AccountProfileStoreBridge.domSend;
+    final text = await t(account, prompt: prompt);
+    if (text.trim().isEmpty) {
+      throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);
+    }
+    return text.trim();
+  }
+
+  /// 完整一轮:门/健康/已验证/代理未接线拒绝 -> 抗封选号预留 ->
+  /// markUsed 落盘 -> DOM 发送 -> 错误生产者落盘停号/冷却。
+  static Future<String> sendWithAntiBan(
+    AccountStore store,
+    String accountId,
+    String prompt, {
+    DomTransport? transport,
+    int? nowMs,
+  }) async {
+    final accounts = await store.list();
+    final target = accounts.where((a) => a.id == accountId).firstOrNull;
+    if (target == null) {
+      throw DomSendException('账号不存在', outcome: TurnOutcome.notSubmitted);
+    }
+    AccountChannelGate.require(target.channel);
+    if (target.channel == AccountChannel.custom) {
+      AccountChannelGate.requireCustomOrigin(target.customSiteOrigin);
+    }
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final picked = AntiBanPolicy.pickAndReserve(
+      accounts,
+      now,
+      channel: target.channel,
+      stickyId: accountId,
+      eligibleIds: {accountId},
+    );
+    if (picked == null) {
+      throw DomSendException('账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
+    }
+    final (account, reservation) = picked;
+    try {
+      if (account.authSource != AuthSource.verified) {
+        throw DomSendException('登录未经 cookie 核实(用户自证),拒绝 DOM 发送', outcome: TurnOutcome.notSubmitted);
+      }
+      if (account.hasProxy) {
+        throw DomSendException('代理尚未接线:拒绝直连发送防出口泄漏', outcome: TurnOutcome.notSubmitted);
+      }
+      final block = ChannelFlow.startBlock(account, now);
+      if (block != null) {
+        throw DomSendException('启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
+      }
+      await store.markUsed(account, now, reservationToken: reservation.token);
+      return await sendOnce(account, prompt, transport: transport);
+    } on DomSendException catch (e) {
+      final errNow = DateTime.now().millisecondsSinceEpoch;
+      await (switch (e.kind) {
+        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
+        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
+        ChannelErrorKind.rateLimited ||
+        ChannelErrorKind.captcha ||
+        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
+        _ => Future.value(account),
+      }).catchError((_) => account);
+      rethrow;
+    } finally {
+      AntiBanPolicy.releaseReservation(reservation.token);
+    }
+  }
+}
+
+/// 注册 DOM 渠道执行器:只认 verified(cookie 核实)账号,
+/// 用户自证不注册、selectable 恒 false。dot 永不注册(手动 D-3)。
+/// 未联调实验性:注册不等于已验证可达。
+void registerDomExecutors(AccountStore store, List<AccountRecord> accounts) {
+  for (final a in accounts) {
+    if (domAdapterFor(a.channel) == null || a.authSource != AuthSource.verified) continue;
+    MemberExecutorRegistry.register(
+      MemberExecutor(
+        id: a.id,
+        kind: MemberKind.accountChannel,
+        send: (prompt) => DomSender.sendWithAntiBan(store, a.id, prompt),
+      ),
+    );
+  }
+}
