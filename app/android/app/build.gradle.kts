@@ -155,13 +155,6 @@ android {
         // the ADB key store and the root gate (privileged self-update transports), and the
         // system-TTS voice plugin (speech). Everything else under those four packages, the
         // phone assets and the phone/companion resources are excluded from the APK.
-        val stageCKeep = setOf(
-            "phone/Json.kt",
-            "phone/PhoneNotificationMarker.kt",
-            "phone/background/AdbKeyStore.kt",
-            "companion/CompanionVoicePlugin.kt",
-            "root/RootAccessGate.kt",
-        )
         val stageCTestKeep = setOf("phone/JsonTest.kt", "root/RootAccessGateTest.kt")
         // AGP 9 new DSL: AndroidSourceDirectorySet has no exclude(); the backing
         // DefaultAndroidSourceDirectorySet still carries a PatternFilterable filter
@@ -184,18 +177,20 @@ android {
             }
         }
         getByName("main") {
-            excludeSuites(this, file("src/main/kotlin/io/github/ccch1mneyyy/dsh_app"), stageCKeep)
+            // lz 2.4.3: AGP 9's Kotlin compile ignores the PatternFilterable filter on
+            // source directory sets (2.4.2 cloud build compiled the excluded suites and
+            // failed), so exclusion is by directory listing instead: only retained
+            // package dirs are source dirs. The five stage-C keep files and the two
+            // root files moved to core/ (package declarations unchanged); the
+            // phone-skill installers and pet-screenshot helpers moved to
+            // app/android/excluded-src/ at their upstream relative paths.
+            val appRoot = file("src/main/kotlin/io/github/ccch1mneyyy/dsh_app")
+            val retainedDirs = appRoot.listFiles()
+                .filter { it.isDirectory && it.name !in setOf("phone", "companion", "pet", "root") }
+                .sortedBy { it.name }
+            java.setSrcDirs(retainedDirs + file("src/main/java"))
+            kotlin.setSrcDirs(retainedDirs)
             excludeFrom(assets, "phone/**")
-            // Phone-skill installers live in runtime/ upstream; they only served phone control.
-            for (name in listOf("PhoneSkillBundleInstaller.kt", "PhoneSkillBundleReader.kt", "PhoneSkillInstaller.kt")) {
-                excludeFrom(java, "io/github/ccch1mneyyy/dsh_app/runtime/$name"); excludeFrom(kotlin, "io/github/ccch1mneyyy/dsh_app/runtime/$name")
-                excludeFrom(java, "kotlin/io/github/ccch1mneyyy/dsh_app/runtime/$name")
-            }
-            // Pet-screenshot entry helpers in shortcuts/ upstream; the pet is gone.
-            for (name in listOf("ScreenshotEntry.kt", "ScreenshotFiles.kt")) {
-                excludeFrom(java, "io/github/ccch1mneyyy/dsh_app/shortcuts/$name"); excludeFrom(kotlin, "io/github/ccch1mneyyy/dsh_app/shortcuts/$name")
-                excludeFrom(java, "kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/$name")
-            }
             excludeFrom(
                 res,
                 "values*/phone_*.xml", "values*/skydive_*.xml", "values*/companion_*.xml",
