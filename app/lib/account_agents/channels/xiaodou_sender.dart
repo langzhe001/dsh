@@ -305,11 +305,12 @@ String? findXiaodouReplyInRecent(
   for (final msg in messages) {
     if ((msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) != 2) continue;
     final cid = msg['conversation_id']?.toString().trim() ?? '';
-    if (conversationId != null && conversationId.isNotEmpty && cid != conversationId) continue;
+    if (conversationId != null && conversationId.isNotEmpty && cid.isNotEmpty && cid != conversationId) continue;
     final replyId = msg['reply_id']?.toString() ?? '';
     final createTime = (msg['create_time'] is num ? (msg['create_time'] as num).toInt() : int.tryParse('${msg['create_time'] ?? ''}')) ?? 0;
     final matchesQid = questionId != null && questionId.isNotEmpty && replyId == questionId;
-    if (!matchesQid && (questionId != null && questionId.isNotEmpty || createTime < startedSec - 2)) continue;
+    // qid 优先,无匹配回退 create_time 窗口(reply_id 缺失不全杀)。
+    if (!matchesQid && createTime < startedSec - 2) continue;
     final txt = XiaodouSseAccumulator.extractMessageText(msg).trim();
     if (txt.isEmpty || merged.contains(txt)) continue;
     merged = merged.isEmpty ? txt : (txt.contains(merged) ? txt : '$merged\n\n$txt');

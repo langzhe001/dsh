@@ -30,7 +30,7 @@ void main() {
     acc.pushEvent('SSE_ACK', '{"status_code":429}');
     expect(acc.structuredKind, ChannelErrorKind.rateLimited);
     expect(findXiaodouReplyInRecent([
-      {'user_type': 2, 'conversation_id': '', 'create_time': 9999999999, 'content': 'x'}
+      {'user_type': 2, 'conversation_id': 'other', 'create_time': 9999999999, 'content': 'x'}
     ], conversationId: 'c1', startedSec: 0), isNull);
   });
   test('原生残项静态核', () {

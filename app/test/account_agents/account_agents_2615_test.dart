@@ -106,7 +106,7 @@ void main() {
       CueSender.sendOnce(_cue(), 'hi', transport: failing('CUE_NEEDS_AUTH')),
       throwsA(
         isA<CueSendException>()
-            .having((e) => e.outcome, 'o', TurnOutcome.notSubmitted)
+            .having((e) => e.outcome, 'o', TurnOutcome.unknown)
             .having((e) => e.kind, 'k', ChannelErrorKind.auth),
       ),
     );

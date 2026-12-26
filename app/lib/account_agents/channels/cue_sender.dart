@@ -100,7 +100,7 @@ class CueStreamAccumulator {
     // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态。
     if (settled && errorMsg != null) { _noteStructured(obj); return; }
     final sid = obj['sessionId']?.toString() ?? '';
-    if (sid.isNotEmpty && sid != sessionUid) return;
+    if (sid.isNotEmpty && sessionUid.isNotEmpty && sid != sessionUid) return;
     _noteStructured(obj);
     final topType = obj['type']?.toString() ?? '';
     if (topType == 'agent_error') {
@@ -245,7 +245,7 @@ abstract final class CueSender {
         }
       }
       if (s.contains('CUE_NEEDS_AUTH')) {
-        throw CueSendException('Cue 登录已失效', outcome: partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth, partialText: partial);
+        throw CueSendException('Cue 登录已失效', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.auth, partialText: partial);
       }
       if (s.contains('PRE_')) {
         throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);

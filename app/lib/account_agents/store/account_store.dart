@@ -634,7 +634,7 @@ final class AccountStore {
   /// 手动额度消费:一轮提交/未知/成功后失效,快照不得 24h 连发。
   Future<void> invalidateManualQuota(AccountRecord record) => _serialized(() async {
     final stored = await _bound(record);
-    if (stored.quotaSource != 'manual' || stored.quotaUsedPercent == null) return;
+    if (stored.quotaUsedPercent == null) return; // manual/fetched 一轮后均失效防连发
     await _recordQuota(stored, null, source: null);
   });
 

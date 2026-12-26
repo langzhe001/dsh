@@ -84,7 +84,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val raw = prefs.getString("flutter.account_agents.gate.v2", null) ?: throw IllegalStateException("gate missing")
             val o = org.json.JSONObject(raw)
             val channels = o.optJSONArray("channels")
-            var open = o.optBoolean("master", false) && o.opt("confirmed") != false && o.optLong("epoch", -1) == ctx.second
+            var open = o.opt("master") == true && o.opt("confirmed") == true && o.has("epoch") && o.optLong("epoch", -1) >= 0 && o.optLong("epoch", -1) == ctx.second && ctx.second >= 0
             if (open) {
                 open = false
                 if (channels != null) for (i in 0 until channels.length()) if (channels.optString(i) == ctx.first) open = true
@@ -2026,6 +2026,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             wv.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                     !allowed(request.url.toString())
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                    // 页面自发流量同受门+主机白名单:关门/异主机一律拦截。
+                    try { requireGate(submitted) } catch (e: Exception) {
+                        return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                    }
+                    if (!allowed(request.url.toString())) {
+                        return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+                    }
+                    return null
+                }
                 override fun onReceivedSslError(view: WebView, handler2: SslErrorHandler, error: SslError) {
                     handler2.cancel()
                     finish(null, if (submitted) "POST_DOM_SSL" else "PRE_DOM_SSL")

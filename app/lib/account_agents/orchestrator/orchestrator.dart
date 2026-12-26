@@ -666,6 +666,9 @@ abstract final class Orchestrator {
       }
     }
 
+    // 目标去重:同 kind:id 重复只派一份,防 external 双发。
+    final seen = <String>{};
+    targets = [for (final t in targets) if (seen.add('${t.member.kind.name}:${t.id}')) t];
     if (isParallel(mode)) return Future.wait([for (final t in targets) one(t)]);
     final out = <({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})>[];
     for (final t in targets) {
