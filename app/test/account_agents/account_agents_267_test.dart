@@ -162,16 +162,54 @@ void main() {
   });
 
   test('fallback steps consistent + CVM exact token', () {
-    openGate();
     for (final ch in AccountChannel.values) {
       AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: {ch}, loaded: true));
       final hasStep = ChannelFlow.steps(ch).contains(ChannelFlowStep.domFallback);
-      final allowed = ChannelFlow.fallbackAllowed(ch, TurnOutcome.notSubmitted, reason: 'CVM lease failed');
+      final account = AccountRecord(
+        id: 'a',
+        channel: ch,
+        label: 'a',
+        profileId: 'p-a',
+        customSiteOrigin: ch == AccountChannel.custom ? 'https://example.com' : null,
+        enabled: true,
+        authenticated: true,
+        riskAcknowledgedMs: 1,
+        createdMs: 0,
+      );
+      if (ch == AccountChannel.custom) {
+        AccountChannelGate.rememberForTest(
+          const AccountChannelSwitches(
+            master: true,
+            channels: {AccountChannel.custom},
+            customOrigins: {'https://example.com'},
+            loaded: true,
+          ),
+        );
+      }
+      final allowed =
+          ChannelFlow.fallbackStep(
+            ch,
+            TurnOutcome.notSubmitted,
+            account: account,
+            nowMs: now,
+            reason: 'CVM lease failed',
+          ) !=
+          null;
       expect(hasStep, allowed, reason: ch.name);
     }
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.muse, TurnOutcome.notSubmitted, reason: 'XCVMX'), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.muse, TurnOutcome.notSubmitted, reason: 'cvm failed'), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.muse, TurnOutcome.notSubmitted, reason: 'CVM: lease'), isTrue);
+    openGate();
+    bool fb(String reason) =>
+        ChannelFlow.fallbackStep(
+          AccountChannel.muse,
+          TurnOutcome.notSubmitted,
+          account: rec('a'),
+          nowMs: now,
+          reason: reason,
+        ) !=
+        null;
+    expect(fb('XCVMX'), isFalse);
+    expect(fb('cvm failed'), isFalse);
+    expect(fb('CVM: lease'), isTrue);
   });
 
   test('approval consume-before-await no double decide; audit restores decided', () async {
@@ -186,7 +224,7 @@ void main() {
       summary: 's',
       expiryMs: now + 9999,
     );
-    q.enqueue(r);
+    await q.enqueue(r);
     final results = await Future.wait([
       q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
       q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
@@ -194,7 +232,7 @@ void main() {
     expect(results.where((o) => o == ApprovalOutcome.approved).length, 1);
     final q2 = ApprovalQueue(prefs: prefs, auditOptIn: true);
     await q2.loadAudit();
-    expect(q2.enqueue(r), isFalse);
+    expect(await q2.enqueue(r), isFalse);
     q2.audit.first['outcome'] = 'hacked';
     expect(q2.audit.first['outcome'], 'approved');
   });
@@ -243,7 +281,7 @@ void main() {
     for (final d in channelDescriptors.values) {
       if (d.cookieDomain.isNotEmpty) expect(d.cookieDomains, contains(d.cookieDomain));
     }
-    expect(channelDescriptors[AccountChannel.muse]?.cookieDomains, contains('meta.ai'));
+    expect(channelDescriptors[AccountChannel.muse]?.cookieDomains, ['muse.ai']);
     // 导出 JSON 不含代理真值(负例)
     expect(jsonEncode(rec('a', proxy: 'http://u:p@h').toJson()).contains('u:p'), isFalse);
   });

@@ -2,6 +2,8 @@
 // 删元数据,每步带回执。任一步失败保留元数据记录(已停用),
 // 可重试续删;绝不出现记录没了、凭据/profile 还留着的假删除。
 // 删除不查渠道门:关门状态下也必须能清理。
+import 'dart:math';
+
 import 'package:flutter/foundation.dart' show kDebugMode;
 
 import '../vault/account_vault.dart';
@@ -41,7 +43,7 @@ class AccountDeletionReceipt {
       errors.isEmpty;
 }
 
-class AccountDeletionService {
+final class AccountDeletionService {
   AccountDeletionService({
     required this._store,
     required this._vault,
@@ -53,7 +55,12 @@ class AccountDeletionService {
   }) : _profileDeleter = profileDeleter ?? AccountProfileStoreBridge.delete,
        _profileExists = profileExists ?? AccountProfileStoreBridge.exists,
        _mediaExists = mediaExists {
-    if (!kDebugMode && (profileDeleter != null || profileExists != null || mediaExists != null)) {
+    if (!kDebugMode &&
+        (profileDeleter != null ||
+            profileExists != null ||
+            mediaExists != null ||
+            _mediaDeleter != null ||
+            !_mediaApplicable)) {
       throw StateError('DI_SEALED');
     }
   }
@@ -72,30 +79,38 @@ class AccountDeletionService {
   static Future<void> _lock = Future<void>.value();
   static String? _activeToken;
   static final _cancelledTokens = <String>{};
-  static var _tokenSeq = 0;
+  static final _issuedTokens = <String>{};
   bool get _cancelRequested => _activeToken != null && _cancelledTokens.contains(_activeToken);
 
   /// 取消删除:须带本轮 token,旧 token/无 token 不得误取消新一轮。
   void cancel(String token) {
-    if (token.isNotEmpty) _cancelledTokens.add(token);
+    // 只认本服务签发且未完成的 token,预注册毒化/猜测无效。
+    if (_issuedTokens.contains(token)) _cancelledTokens.add(token);
   }
 
-  String newToken() => 'del-${DateTime.now().millisecondsSinceEpoch}-${_tokenSeq++}';
+  String newToken() {
+    final r = Random.secure();
+    final token = 'del-${List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+    _issuedTokens.add(token);
+    return token;
+  }
 
   Future<AccountDeletionReceipt> delete(AccountRecord input, {String? token}) {
-    final run = _lock.then((_) => _delete(input, token ?? newToken()));
+    final effective = (token != null && _issuedTokens.contains(token)) ? token : newToken();
+    final run = _lock.then((_) => _delete(input, effective));
     _lock = run.then((_) {}, onError: (_) {});
     return run;
   }
 
   Future<AccountDeletionReceipt> _delete(AccountRecord input, String token) async {
     _activeToken = token;
-    AccountStore.beginDeletion(input.id);
+    final deletionPermit = AccountStore.beginDeletion(input.id);
     try {
       return await _deleteInner(input, token);
     } finally {
-      AccountStore.endDeletion(input.id);
+      AccountStore.endDeletion(input.id, deletionPermit);
       _cancelledTokens.remove(token);
+      _issuedTokens.remove(token);
       if (_activeToken == token) _activeToken = null;
     }
   }
@@ -150,10 +165,9 @@ class AccountDeletionService {
     try {
       if (_cancelRequested) throw StateError('cancelled');
       final before = await _profileExists(account);
-      if (before == ProfileExistence.unboundOrMismatch) {
-        throw StateError('profile_unbound_or_mismatch');
-      }
-      if (before == ProfileExistence.bound) {
+      if (before != ProfileExistence.absent) {
+        // unboundOrMismatch 也尝试删除:原生对 cookie 残留可清,
+        // 对真无绑定 profile 拒绝;最终以 exists 复读三态为准。
         await _profileDeleter(account.profileId, account.id);
       }
       profileDeleted = await _profileExists(account) == ProfileExistence.absent;

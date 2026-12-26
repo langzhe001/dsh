@@ -62,7 +62,9 @@ class RegistryMember {
       account != null &&
       account!.id == id &&
       account!.channel == channel &&
-      (channel != AccountChannel.custom || AccountStore.validCustomOrigin(account!.customSiteOrigin)) &&
+      (channel != AccountChannel.custom ||
+          (AccountStore.validCustomOrigin(account!.customSiteOrigin) &&
+              AccountChannelGate.allowsCustomOrigin(account!.customSiteOrigin))) &&
       AccountChannelGate.allows(channel!) &&
       AntiBanPolicy.usable(account!, nowMs);
 }

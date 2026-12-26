@@ -92,17 +92,25 @@ void main() {
     expect(ChannelFlow.startBlock(rec('a', busy: now + 1), now), ChannelStartBlock.busy);
     expect(() => ChannelFlow.stepsForAccount(AccountChannel.hark, rec('a'), now), throwsStateError);
     expect(ChannelFlow.steps(AccountChannel.muse), contains(ChannelFlowStep.domFallback)); // 条件步,仅 CVM+未提交执行
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.notSubmitted), isTrue);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.submitted), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.unknown), isFalse);
+    bool fb(TurnOutcome o) =>
+        ChannelFlow.fallbackStep(
+          AccountChannel.hark,
+          o,
+          account: rec('a', channel: AccountChannel.hark),
+          nowMs: now,
+        ) !=
+        null;
+    expect(fb(TurnOutcome.notSubmitted), isTrue);
+    expect(fb(TurnOutcome.submitted), isFalse);
+    expect(fb(TurnOutcome.unknown), isFalse);
   });
 
   test('H7 approval: no overwrite, rejectable, toolId bound, args immutable', () async {
     final q = ApprovalQueue();
     ApprovalRequest req(String tool) =>
         ApprovalRequest(id: '1', accountId: 'a', toolId: tool, args: {'x': 1}, summary: 's', expiryMs: now + 9999);
-    expect(q.enqueue(req('read')), isTrue);
-    expect(q.enqueue(req('payment')), isFalse);
+    expect(await q.enqueue(req('read')), isTrue);
+    expect(await q.enqueue(req('payment')), isFalse);
     expect(q.pending.single.toolId, 'read');
     expect(() => q.pending.single.args['x'] = 2, throwsUnsupportedError);
     expect(

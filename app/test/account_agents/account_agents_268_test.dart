@@ -151,7 +151,7 @@ void main() {
     );
     expect(r.toolId, 'payment');
     expect(r.neverAutoApprove, isTrue);
-    expect(q.enqueue(r), isTrue);
+    expect(await q.enqueue(r), isTrue);
     await q.flushPersistence();
     expect(prefs.getString('account_agents.approval_pending.v1'), contains('alias-1'));
     expect(await q.tryAutoApprove('alias-1', nowMs: now), ApprovalOutcome.invalid);

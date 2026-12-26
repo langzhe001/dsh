@@ -80,9 +80,17 @@ abstract final class AccountProfileStoreBridge {
     required String url,
     required AccountVault vault,
   }) async {
-    if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
+    // 捕获步白名单:仅流程含 captureCookie 的渠道可捕获;
+    // dot/instinct/grok/custom/gemini 无捕获步,一律拒绝。
+    if (!const {
+      AccountChannel.muse,
+      AccountChannel.hark,
+      AccountChannel.cue,
+      AccountChannel.xiaodou,
+    }.contains(account.channel)) {
+      throw StateError('COOKIE_CAPTURE_NOT_IN_FLOW:${account.channel.name}');
+    }
     AccountChannelGate.require(account.channel);
-    if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     // 捕获白名单:仅未认证(登录中)/正常/额度警告可捕获;
     // 禁用/未确认/needsAuth/冷却/忙/耗尽一律拒绝。
     final block = ChannelFlow.startBlock(account, DateTime.now().millisecondsSinceEpoch);

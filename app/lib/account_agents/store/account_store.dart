@@ -27,7 +27,7 @@ class AccountRecord {
     this.userAgent,
     this.customSiteOrigin,
     this.enabled = false,
-    this.authenticated = false,
+    bool authenticated = false,
     this.needsAuth = false,
     this.busyUntilMs = 0,
     int? quotaUsedPercent,
@@ -35,7 +35,8 @@ class AccountRecord {
     this.lastUsedMs = 0,
     this.riskAcknowledgedMs = 0,
     required this.createdMs,
-  }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100);
+  }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100),
+       authenticated = needsAuth ? false : authenticated;
 
   final String id;
   final AccountChannel channel;
@@ -157,7 +158,7 @@ class AccountRecord {
 
 int? _clampQuota(int? q) => q?.clamp(0, 100);
 
-class AccountStore {
+final class AccountStore {
   AccountStore({SharedPreferences? prefs, AccountVault? vault})
     : _prefsOverride = prefs,
       _vault = vault ?? AccountVault(prefs: prefs) {
@@ -182,41 +183,57 @@ class AccountStore {
     final prefs = await _prefs;
     final raw = prefs.getString(_key);
     if (raw == null || raw.isEmpty) return [];
-    final entries = [for (final e in jsonDecode(raw) as List) (e as Map).cast<String, dynamic>()];
-    // 碰撞先于迁移:重复 id/profile 时绝不先迁代理覆盖他人凭据。
-    final known = [
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) throw const FormatException('ACCOUNT_STORE_CORRUPT');
+    final entries = <Map<String, dynamic>>[];
+    var sanitized = false;
+    for (final e in decoded) {
+      if (e is! Map) {
+        sanitized = true; // 畸形条目隔离:不供数,保存时丢弃不毒化整店
+        continue;
+      }
+      entries.add(e.cast<String, dynamic>());
+    }
+    bool validId(Object? v) => v is String && v.isNotEmpty && v.length <= 128 && !v.contains('\u0000');
+    bool known(Map<String, dynamic> e) =>
+        AccountChannel.values.any((c) => c.name == e['channel']) &&
+        validId(e['id']) &&
+        validId(e['profileId']) &&
+        e['label'] is String &&
+        (e['label'] as String).length <= 512;
+    // 隔离项进全部碰撞检查:未知/畸形条目的 id/profile 与已知碰撞也拒绝。
+    final ids = [
       for (final e in entries)
-        if (AccountChannel.values.any((c) => c.name == e['channel'])) e,
+        if (validId(e['id'])) e['id'],
     ];
-    if (known.map((e) => e['id']).toSet().length != known.length ||
-        known.map((e) => e['profileId']).toSet().length != known.length) {
+    final profiles = [
+      for (final e in entries)
+        if (validId(e['profileId'])) e['profileId'],
+    ];
+    if (ids.toSet().length != ids.length || profiles.toSet().length != profiles.length) {
       throw StateError('ACCOUNT_STORE_DUPLICATE_ID_OR_PROFILE');
     }
-    // 旧版明文 proxyUrl 迁移:vault 落盘成功后才抹除明文并回写;
-    // 任一步失败抛错,绝不把带明文代理的记录供出去。
-    var migrated = false;
+    // 迁移只校验已知合法条目;未知/畸形条目的明文代理直接抹除不进 vault。
+    var migrated = sanitized;
     for (final e in entries) {
       if (!e.containsKey('proxyUrl')) continue;
       final legacy = e['proxyUrl'] as String?;
-      if (legacy != null && legacy.isNotEmpty) {
+      if (known(e) && legacy != null && legacy.isNotEmpty) {
         await _vault.put(e['id'] as String, proxyKind, legacy);
+        // 迁移回读核实后才抹明文。
+        if (await _vault.get(e['id'] as String, proxyKind) != legacy) {
+          throw StateError('PROXY_MIGRATION_VERIFY_FAILED');
+        }
         e['hasProxy'] = true;
       }
       e.remove('proxyUrl');
       migrated = true;
     }
     if (migrated) await _saveRaw(prefs, entries);
-    // 未知渠道枚举隔离:不供数、不删除,保存时原样保留(见 _save)。
-    final records = [
+    return [
       for (final e in entries)
-        if (AccountChannel.values.any((c) => c.name == e['channel'])) AccountRecord.fromJson(e),
+        if (known(e)) AccountRecord.fromJson(e),
     ];
-    // id/profile 碰撞=数据损坏,拒绝供数防串账号。
-    if (records.map((a) => a.id).toSet().length != records.length ||
-        records.map((a) => a.profileId).toSet().length != records.length) {
-      throw StateError('ACCOUNT_STORE_DUPLICATE_ID_OR_PROFILE');
-    }
-    return records;
   }
 
   Future<void> _saveRaw(SharedPreferences prefs, List<Map<String, dynamic>> entries) async {
@@ -230,68 +247,46 @@ class AccountStore {
     final raw = prefs.getString(_key);
     final unknown = <Map<String, dynamic>>[];
     if (raw != null && raw.isNotEmpty) {
-      for (final e in jsonDecode(raw) as List) {
-        final m = (e as Map).cast<String, dynamic>();
-        if (!AccountChannel.values.any((c) => c.name == m['channel'])) unknown.add(m);
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          for (final e in decoded) {
+            if (e is! Map) continue;
+            final m = e.cast<String, dynamic>();
+            if (!AccountChannel.values.any((c) => c.name == m['channel'])) {
+              // 隔离项重存前抹秘密字段,防明文代理原样落盘。
+              m.removeWhere(
+                (k, _) => const {'proxyUrl', 'cookie', 'token', 'password', 'secret', 'apiKey'}.contains(k),
+              );
+              unknown.add(m);
+            }
+          }
+        }
+      } catch (_) {
+        // 损坏原始数据不毒化保存:已知记录照常落盘。
       }
     }
     await _saveRaw(prefs, [for (final a in all) a.toJson().cast<String, dynamic>(), ...unknown]);
-    // 落盘核实:复读条数一致才算成功。
     final verify = prefs.getString(_key);
     if (verify == null || (jsonDecode(verify) as List).length != all.length + unknown.length) {
       throw StateError('ACCOUNT_STORE_PERSIST_VERIFY_FAILED');
     }
   }
 
-  static bool validCustomOrigin(String? origin) {
-    if (origin == null) return false;
-    final uri = Uri.tryParse(origin);
-    if (uri == null || _isPrivateHost(uri.host.toLowerCase())) return false;
-    return uri.scheme == 'https' &&
-        uri.host.contains('.') &&
-        uri.userInfo.isEmpty &&
-        (uri.path.isEmpty || uri.path == '/') &&
-        uri.query.isEmpty &&
-        uri.fragment.isEmpty &&
-        origin == 'https://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
-  }
-
-  /// 私网/回环/链路本地/保留地址与本地名一律拒绝(SSRF 面)。
-  static bool _isPrivateHost(String host) {
-    if (host == 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan'))
-      return true;
-    if (host.contains(':')) {
-      final h = host.replaceAll('[', '').replaceAll(']', '');
-      return h == '::1' ||
-          h.startsWith('fe8') ||
-          h.startsWith('fe9') ||
-          h.startsWith('fea') ||
-          h.startsWith('feb') ||
-          h.startsWith('fc') ||
-          h.startsWith('fd') ||
-          h.startsWith('::ffff:');
-    }
-    final parts = host.split('.');
-    if (parts.length == 4 && parts.every((x) => int.tryParse(x) != null)) {
-      final a = int.parse(parts[0]), b = int.parse(parts[1]);
-      return a == 0 ||
-          a == 10 ||
-          a == 127 ||
-          (a == 169 && b == 254) ||
-          (a == 172 && b >= 16 && b <= 31) ||
-          (a == 192 && b == 168) ||
-          (a == 100 && b >= 64 && b <= 127) ||
-          a >= 224;
-    }
-    // 纯数字/十六进制 IP 伪装形态拒绝。
-    if (RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(host)) return true;
-    return false;
-  }
+  static bool validCustomOrigin(String? origin) => isValidCustomOrigin(origin);
 
   /// 删除互斥:删除进行中 upsert 一律拒绝,防复活/重新启用。
-  static final _deleting = <String>{};
-  static void beginDeletion(String id) => _deleting.add(id);
-  static void endDeletion(String id) => _deleting.remove(id);
+  static final _deleting = <String, String>{};
+  static var _deletionSeq = 0;
+  static String beginDeletion(String id) {
+    final token = 'del-${_deletionSeq++}-${DateTime.now().microsecondsSinceEpoch}';
+    _deleting[id] = token;
+    return token;
+  }
+
+  static void endDeletion(String id, String token) {
+    if (_deleting[id] == token) _deleting.remove(id);
+  }
 
   /// 写入记录;proxyUrl 语义绑定:非空=写入 vault,显式 null 且
   /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
@@ -329,7 +324,7 @@ class AccountStore {
             all[i].customSiteOrigin != record.customSiteOrigin)) {
       throw StateError('ACCOUNT_REBIND_REJECTED');
     }
-    if (_deleting.contains(record.id) && !trustedTransition) throw StateError('ACCOUNT_DELETION_IN_PROGRESS');
+    if (_deleting.containsKey(record.id) && !trustedTransition) throw StateError('ACCOUNT_DELETION_IN_PROGRESS');
     // 转移守卫:启用/认证/风险确认/needsAuth 恢复只能由生产者方法,
     // 通用 upsert 不得伪造。新建记录不得直接启用/已认证。
     if (!trustedTransition) {
@@ -345,6 +340,22 @@ class AccountStore {
               (!old.authenticated && record.authenticated) ||
               (record.riskAcknowledgedMs != old.riskAcknowledgedMs))) {
         throw StateError('ACCOUNT_TRANSITION_GUARD');
+      }
+      // 抗封守卫:冷却/忙碌/额度/最近使用只能由生产者方法改,
+      // 通用 upsert 不得清冷却、清忙、改额度复活账号。
+      if (old == null &&
+          (record.cooldownUntilMs != 0 ||
+              record.busyUntilMs != 0 ||
+              record.lastUsedMs != 0 ||
+              record.quotaUsedPercent != null)) {
+        throw StateError('ACCOUNT_ANTIBAN_GUARD');
+      }
+      if (old != null &&
+          (record.cooldownUntilMs != old.cooldownUntilMs ||
+              record.busyUntilMs != old.busyUntilMs ||
+              record.lastUsedMs != old.lastUsedMs ||
+              record.quotaUsedPercent != old.quotaUsedPercent)) {
+        throw StateError('ACCOUNT_ANTIBAN_GUARD');
       }
     }
     if (all.any((a) => a.id != record.id && a.profileId == record.profileId)) {
@@ -426,7 +437,42 @@ class AccountStore {
   });
 
   /// needsAuth 生产者:风控/auth 落盘(禁用+清认证+冷却),不靠调用方记得存。
+  void _requireNotDeleting(String id) {
+    if (_deleting.containsKey(id)) throw StateError('ACCOUNT_DELETION_IN_PROGRESS');
+  }
+
+  /// 风控命中生产者:冷却落盘,不靠调用方记得存。
+  Future<AccountRecord> recordRiskHit(AccountRecord record, int nowMs) => _serialized(() async {
+    _requireNotDeleting(record.id);
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(cooldownUntilMs: nowMs + 120000, busyUntilMs: 0, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
+
+  /// 额度生产者:抓取/人工录入后落盘(钳制在构造)。
+  Future<AccountRecord> recordQuota(AccountRecord record, int? usedPercent) => _serialized(() async {
+    _requireNotDeleting(record.id);
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(quotaUsedPercent: usedPercent, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
+
+  /// 使用生产者:最近使用+忙碌截止落盘(间隔/并发依据)。
+  Future<AccountRecord> markUsed(AccountRecord record, int nowMs, {int busyMs = 300000}) => _serialized(() async {
+    _requireNotDeleting(record.id);
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(lastUsedMs: nowMs, busyUntilMs: nowMs + busyMs, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
+
   Future<AccountRecord> markNeedsAuth(AccountRecord record, int nowMs) => _serialized(() async {
+    _requireNotDeleting(record.id);
     final stored = await _bound(record);
     return _upsert(
       stored.copyWith(
@@ -445,7 +491,10 @@ class AccountStore {
   /// needsAuth 恢复:仅人工重新登录确认后;恢复后仍停用,须手动启用。
   Future<AccountRecord> recoverAuth(AccountRecord record, {required bool loginConfirmed}) => _serialized(() async {
     if (!loginConfirmed) throw StateError('AUTH_RECOVERY_NOT_CONFIRMED');
+    _requireNotDeleting(record.id);
+    AccountChannelGate.require(record.channel);
     final stored = await _bound(record);
+    if (!stored.needsAuth) throw StateError('AUTH_RECOVERY_NOT_NEEDED');
     return _upsert(
       stored.copyWith(
         enabled: false,
@@ -463,6 +512,7 @@ class AccountStore {
   /// 风险确认生产者:人工确认后才写 riskAcknowledgedMs。
   Future<AccountRecord> acknowledgeRisk(AccountRecord record, int nowMs) => _serialized(() async {
     if (nowMs <= 0) throw StateError('RISK_ACK_INVALID');
+    _requireNotDeleting(record.id);
     final stored = await _bound(record);
     return _upsert(
       stored.copyWith(riskAcknowledgedMs: nowMs, proxyUrl: null, hasProxy: stored.hasProxy),
@@ -482,7 +532,14 @@ class AccountStore {
   /// 删除元数据记录,返回是否原本存在;落盘失败抛错、记录保留。
   /// 完整删除(vault/profile/媒体)走 AccountDeletionService,勿直接调此。
   Future<bool> remove(String id) => _serialized(() async {
+    // 删除互斥内仅删除服务可删元数据:beginDeletion 持有时 remove 放行,
+    // 其余路径与删除并发时由删除服务串行锁保证;此处拒绝无互斥的裸删
+    // 已启用账号,防绕过 vault/profile 清理。
     final all = await _list();
+    final target = all.where((a) => a.id == id).firstOrNull;
+    if (target != null && target.enabled && !_deleting.containsKey(id)) {
+      throw StateError('ACCOUNT_REMOVE_REQUIRES_DELETION_SERVICE');
+    }
     if (!all.any((a) => a.id == id)) return false;
     await _save([
       for (final a in all)

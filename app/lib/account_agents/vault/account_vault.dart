@@ -12,7 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../secrets/secure_storage.dart';
 
-class AccountVault {
+final class AccountVault {
   AccountVault({AppSecureStorage? storage, SharedPreferences? prefs})
     : _storage = storage ?? const AppSecureStorage(),
       _prefsOverride = prefs {
@@ -84,19 +84,32 @@ class AccountVault {
     }
   }
 
-  static String _recordId(String accountId, String kind) => '$accountId\u0000$kind';
+  static String _recordId(String accountId, String kind) => jsonEncode([accountId, kind]);
+  static void _checkId(String accountId, [String? kind]) {
+    if (accountId.isEmpty ||
+        accountId.length > 128 ||
+        accountId.contains('\u0000') ||
+        (kind != null && (kind.isEmpty || kind.length > 128 || kind.contains('\u0000')))) {
+      throw ArgumentError('VAULT_ID_INVALID');
+    }
+  }
+
+  static bool _belongs(String recordId, String accountId) {
+    try {
+      final d = jsonDecode(recordId);
+      return d is List && d.length == 2 && d[0] == accountId;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static List<int> _aad(String accountId, String kind) => utf8.encode('account-vault-v1\u0000$accountId\u0000$kind');
 
   Future<void> put(String accountId, String kind, String secret) => _serialized(() => _put(accountId, kind, secret));
 
   Future<void> _put(String accountId, String kind, String secret) async {
-    if (accountId.isEmpty ||
-        kind.isEmpty ||
-        secret.isEmpty ||
-        accountId.contains('\u0000') ||
-        kind.contains('\u0000')) {
-      throw ArgumentError('VAULT_PUT_EMPTY');
-    }
+    _checkId(accountId, kind);
+    if (secret.isEmpty) throw ArgumentError('VAULT_PUT_EMPTY');
     final box = await _aes.encrypt(utf8.encode(secret), secretKey: await _masterKey(), aad: _aad(accountId, kind));
     final records = await _records();
     records[_recordId(accountId, kind)] = base64Encode(box.concatenation());
@@ -107,6 +120,7 @@ class AccountVault {
   Future<String?> get(String accountId, String kind) => _serialized(() => _get(accountId, kind));
 
   Future<String?> _get(String accountId, String kind) async {
+    _checkId(accountId, kind);
     final encoded = (await _records())[_recordId(accountId, kind)];
     if (encoded == null) return null;
     final clear = await _aes.decrypt(
@@ -117,16 +131,21 @@ class AccountVault {
     return utf8.decode(clear);
   }
 
-  Future<bool> has(String accountId, String kind) =>
-      _serialized(() async => (await _records()).containsKey(_recordId(accountId, kind)));
+  Future<bool> has(String accountId, String kind) => _serialized(() async {
+    _checkId(accountId, kind);
+    return (await _records()).containsKey(_recordId(accountId, kind));
+  });
 
-  Future<bool> hasAny(String accountId) =>
-      _serialized(() async => (await _records()).keys.any((id) => id.startsWith('$accountId\u0000')));
+  Future<bool> hasAny(String accountId) => _serialized(() async {
+    _checkId(accountId);
+    return (await _records()).keys.any((id) => _belongs(id, accountId));
+  });
 
   /// 删单条,返回是否原本存在。落盘失败抛错。
   Future<bool> deleteKind(String accountId, String kind) => _serialized(() => _deleteKind(accountId, kind));
 
   Future<bool> _deleteKind(String accountId, String kind) async {
+    _checkId(accountId, kind);
     final records = await _records();
     if (records.remove(_recordId(accountId, kind)) == null) return false;
     await _saveRecords(records);
@@ -137,12 +156,13 @@ class AccountVault {
   Future<int> deleteAccount(String accountId) => _serialized(() => _deleteAccount(accountId));
 
   Future<int> _deleteAccount(String accountId) async {
+    _checkId(accountId);
     final records = await _records();
     final before = records.length;
-    records.removeWhere((id, _) => id.startsWith('$accountId\u0000'));
+    records.removeWhere((id, _) => _belongs(id, accountId));
     await _saveRecords(records);
     final after = await _records();
-    if (after.keys.any((id) => id.startsWith('$accountId\u0000'))) {
+    if (after.keys.any((id) => _belongs(id, accountId))) {
       throw StateError('VAULT_DELETE_INCOMPLETE');
     }
     return before - records.length;

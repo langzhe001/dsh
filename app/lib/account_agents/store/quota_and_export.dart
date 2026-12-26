@@ -20,7 +20,13 @@ import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
 
 class QuotaWindow {
-  QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds}) : usedPercent = usedPercent.clamp(0, 100);
+  QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds})
+    : usedPercent = usedPercent.clamp(0, 100) {
+    if ((resetAtMs != null && (resetAtMs! < 0 || resetAtMs! > 4102444800000)) ||
+        (windowSeconds != null && (windowSeconds! <= 0 || windowSeconds! > 31536000))) {
+      throw ArgumentError('QUOTA_WINDOW_INVALID');
+    }
+  }
   final int usedPercent;
   final int? resetAtMs;
   final int? windowSeconds;
@@ -38,7 +44,9 @@ abstract final class QuotaBoard {
   /// 门关显已关闭不供缓存数,百分比钳制 0..100。
   static List<QuotaWindow?> board(List<AccountRecord> accounts) => [
     for (final a in accounts)
-      if (!AccountChannelGate.allows(a.channel) || a.quotaUsedPercent == null)
+      if (!AccountChannelGate.allows(a.channel) ||
+          (a.channel == AccountChannel.custom && !AccountChannelGate.allowsCustomOrigin(a.customSiteOrigin)) ||
+          a.quotaUsedPercent == null)
         null
       else
         QuotaWindow(usedPercent: a.quotaUsedPercent!.clamp(0, 100)),
@@ -46,9 +54,11 @@ abstract final class QuotaBoard {
 }
 
 class ImportPreview {
-  const ImportPreview({required this.records, required this.warnings});
+  ImportPreview._({required List<AccountRecord> records, required this.warnings, required this.issuedMs})
+    : records = List.unmodifiable(records);
   final List<AccountRecord> records;
   final List<String> warnings;
+  final int issuedMs;
 }
 
 abstract final class EncryptedExport {
@@ -84,16 +94,26 @@ abstract final class EncryptedExport {
   static const _consentKey = 'account_agents.export.d7_opt_in';
 
   /// D-7 同意须持久化(设置页动作落盘),调用方布尔不作数。
+  static const _consentSeqKey = 'account_agents.export.d7_opt_in.seq';
   static Future<void> setExportConsent(bool enabled) async {
     final p = await SharedPreferences.getInstance();
-    if (!await p.setBool(_consentKey, enabled) || p.getBool(_consentKey) != enabled) {
+    final seq = (p.getInt(_consentSeqKey) ?? 0) + 1;
+    if (!await p.setBool(_consentKey, enabled) ||
+        !await p.setInt(_consentSeqKey, seq) ||
+        p.getBool(_consentKey) != enabled) {
       throw StateError('EXPORT_CONSENT_PERSIST_FAILED');
     }
   }
 
-  static Future<void> _requireConsent() async {
+  /// 返回同意代际;导出/预览结束复查代际未变(撤销 TOCTOU)。
+  static Future<int> _requireConsent() async {
     final p = await SharedPreferences.getInstance();
     if (p.getBool(_consentKey) != true) throw StateError('EXPORT_D7_NOT_ENABLED');
+    return p.getInt(_consentSeqKey) ?? 0;
+  }
+
+  static Future<void> _recheckConsent(int seq) async {
+    if (await _requireConsent() != seq) throw StateError('EXPORT_CONSENT_CHANGED');
   }
 
   static void _checkField(String? v, int max, String name) {
@@ -101,7 +121,7 @@ abstract final class EncryptedExport {
   }
 
   static Future<String> exportAccounts(List<AccountRecord> accounts, String password) async {
-    await _requireConsent();
+    final consentSeq = await _requireConsent();
     if (password.length < 12 || password.length > 256) throw ArgumentError('口令须 12..256 位');
     if (accounts.length > _maxAccounts) throw ArgumentError('EXPORT_TOO_MANY_ACCOUNTS');
     if (accounts.map((a) => a.id).toSet().length != accounts.length) {
@@ -112,7 +132,9 @@ abstract final class EncryptedExport {
       _checkField(a.label, _maxFieldChars, 'label');
       _checkField(a.timezone, 64, 'timezone');
       _checkField(a.userAgent, _maxFieldChars, 'userAgent');
-      if (a.id.isEmpty || a.label.isEmpty) throw ArgumentError('EXPORT_FIELD_EMPTY');
+      if (a.id.isEmpty || a.label.isEmpty || a.id.contains('\u0000') || a.label.contains('\u0000')) {
+        throw ArgumentError('EXPORT_FIELD_EMPTY');
+      }
       if (a.channel == AccountChannel.custom
           ? !AccountStore.validCustomOrigin(a.customSiteOrigin)
           : a.customSiteOrigin != null) {
@@ -139,15 +161,15 @@ abstract final class EncryptedExport {
       'data': base64Encode(box.concatenation()),
     });
     if (utf8.encode(encoded).length > maxExportBytes) throw StateError('EXPORT_TOO_LARGE');
+    await _recheckConsent(consentSeq);
     return encoded;
   }
 
   /// 导入预览:只解密校验不落盘。schema 外字段(含一切密钥字段)
   /// 出现即整包拒绝;预览记录不可直接启用。
+  static final _issuedPreviews = <ImportPreview>{};
   static Future<ImportPreview> previewImport(String exported, String password) async {
-    await _requireConsent();
-    // existingIds 强制内部读 store,调用方无从省略/伪造碰撞检查。
-    final existingIds = {for (final a in await AccountStore().list()) a.id};
+    final consentSeq = await _requireConsent();
     if (password.length < 12 || password.length > 256) throw ArgumentError('口令须 12..256 位');
     if (utf8.encode(exported).length > maxExportBytes) {
       throw const FormatException('EXPORT_TOO_LARGE');
@@ -195,6 +217,7 @@ abstract final class EncryptedExport {
       final channelName = e['channel'];
       if (id is! String ||
           id.isEmpty ||
+          id.contains('\u0000') ||
           id.length > 128 ||
           label is! String ||
           label.isEmpty ||
@@ -202,7 +225,7 @@ abstract final class EncryptedExport {
           channelName is! String) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
-      if (!seen.add(id) || existingIds.contains(id)) {
+      if (!seen.add(id)) {
         throw const FormatException('EXPORT_ID_COLLISION');
       }
       final channel = AccountChannel.values.where((c) => c.name == channelName).firstOrNull;
@@ -236,7 +259,55 @@ abstract final class EncryptedExport {
         ),
       );
     }
-    return ImportPreview(records: records, warnings: const ['导入不含任何凭据,每账号须重新登录', '导入账号默认停用,须重建隔离 profile 并重新确认封号风险']);
+    // 解密后复查:同意代际 + existingIds 新鲜快照碰撞。
+    await _recheckConsent(consentSeq);
+    final existingIds = {for (final a in await AccountStore().list()) a.id};
+    if (records.any((r) => existingIds.contains(r.id))) {
+      throw const FormatException('EXPORT_ID_COLLISION');
+    }
+    final preview = ImportPreview._(
+      records: records,
+      warnings: const ['导入不含任何凭据,每账号须重新登录', '导入账号默认停用,须重建隔离 profile 并重新确认封号风险'],
+      issuedMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _issuedPreviews.add(preview);
+    return preview;
+  }
+
+  /// 提交导入:预览须本服务签发且未过期,同意与碰撞提交时复查;
+  /// profileId 由本机重建回调分配,记录停用未认证落盘。
+  static Future<List<AccountRecord>> commitImport(
+    ImportPreview preview, {
+    required String Function(AccountRecord record) newProfileId,
+  }) async {
+    if (!_issuedPreviews.remove(preview)) throw StateError('IMPORT_PREVIEW_NOT_ISSUED');
+    if (DateTime.now().millisecondsSinceEpoch - preview.issuedMs > 600000) {
+      throw StateError('IMPORT_PREVIEW_EXPIRED');
+    }
+    await _requireConsent();
+    final store = AccountStore();
+    final existing = await store.list();
+    if (preview.records.any((r) => existing.any((a) => a.id == r.id))) {
+      throw const FormatException('EXPORT_ID_COLLISION');
+    }
+    final out = <AccountRecord>[];
+    for (final r in preview.records) {
+      out.add(
+        await store.upsert(
+          AccountRecord(
+            id: r.id,
+            channel: r.channel,
+            label: r.label,
+            profileId: newProfileId(r),
+            timezone: r.timezone,
+            userAgent: r.userAgent,
+            customSiteOrigin: r.customSiteOrigin,
+            createdMs: DateTime.now().millisecondsSinceEpoch,
+          ),
+        ),
+      );
+    }
+    return out;
   }
 }
 

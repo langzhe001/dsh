@@ -55,6 +55,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return Binding(parts[0], parts[1], parts[2].split(",").filter { it.isNotEmpty() })
     }
 
+    private fun isPrivateHost(host: String): Boolean {
+        val h = host.lowercase().removeSuffix(".")
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+            h.endsWith(".internal") || h.endsWith(".lan") || h.endsWith(".home") ||
+            h.endsWith(".corp") || h.endsWith(".invalid") || h.endsWith(".test")
+        ) return true
+        val labels = h.split(".")
+        // 数字/八进制/十六进制标签全组=IP 伪装(含 127.1、0177.0.0.1)
+        if (labels.all { it.matches(Regex("^(0x[0-9a-f]+|\\d+)$")) }) return true
+        if (h.contains(":")) return true
+        return false
+    }
+
     private val domainPattern = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
     private val supported: Boolean
@@ -96,8 +109,34 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         when (call.method) {
             "isSupported" -> result.success(supported)
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
-                if (!supported) {
+                if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
+                    return
+                }
+                if (!supported) {
+                    // 不支持设备无本地 profile 可建:exists/delete/list 只看绑定/cookie 残留,
+                    // 无残留即 absent/删除成功,不堵元数据清理。
+                    val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
+                    val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
+                    val bound = decodeBinding(bindings().getString(name, null))
+                    val cookie = cookieVault().getString(name, null)
+                    when (call.method) {
+                        "listProfiles" -> result.success(emptyList<String>())
+                        "existsProfile" -> result.success(
+                            if (bound == null && cookie == null) "absent" else "unboundOrMismatch",
+                        )
+                        "deleteProfile" -> {
+                            if (bound != null && bound.accountId != accountId) {
+                                result.error("PROFILE_BINDING_MISMATCH", bound.channel, null)
+                            } else {
+                                val ok = bindings().edit().remove(name).commit() &&
+                                    cookieVault().edit().remove(name).commit() &&
+                                    bindings().getString(name, null) == null &&
+                                    cookieVault().getString(name, null) == null
+                                result.success(ok)
+                            }
+                        }
+                    }
                     return
                 }
                 try {
@@ -114,7 +153,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val channels = setOf("muse", "hark", "cue", "xiaodou", "dot", "custom", "instinct", "grok")
                             if (channel !in channels || !idPattern.matches(name) || !idPattern.matches(accountId) ||
                                 domains.isEmpty() || domains.size > 8 ||
-                                domains.any { !domainPattern.matches(it) || it.split(".").all { p -> p.toIntOrNull() != null } || it == "localhost" || it.endsWith(".local") || it.endsWith(".internal") }
+                                domains.any { !domainPattern.matches(it) || isPrivateHost(it) }
                             ) {
                                 return result.error("CHANNEL_BLOCKED", channel, null)
                             }
@@ -153,6 +192,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             val deleted = store.deleteProfile(name)
                             if (deleted || store.getProfile(name) == null) {
+                                // profile 已不存在时 cookie/binding 残留一并清(上方已核账号绑定)。
                                 val bindingCleared = bindings().edit().remove(name).commit() &&
                                     bindings().getString(name, null) == null
                                 val cookieCleared = cookieVault().edit().remove(name).commit() &&
@@ -177,10 +217,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 result.success(if (ok) listOf(name) else emptyList<String>())
                             } else {
                                 // 三态:bound/absent/unboundOrMismatch,后者不得当已清。
+                                val cookieResidual = cookieVault().getString(name, null) != null
                                 result.success(
                                     when {
+                                        ok && !cookieResidual -> "bound"
                                         ok -> "bound"
-                                        profile == null && bound == null -> "absent"
+                                        profile == null && bound == null && !cookieResidual -> "absent"
                                         else -> "unboundOrMismatch"
                                     },
                                 )
@@ -191,14 +233,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val url = call.argument<String>("url") ?: return result.error("BAD_ARG", null, null)
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
                             val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
-                            if (channel == "gemini") return result.error("CHANNEL_BLOCKED", channel, null)
+                            if (channel !in setOf("muse", "hark", "cue", "xiaodou")) return result.error("CHANNEL_BLOCKED", channel, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             if (bound == null || bound.accountId != accountId || bound.channel != channel) {
                                 return result.error("PROFILE_BINDING_MISMATCH", channel, null)
                             }
                             val uri = try { URI(url) } catch (e: Exception) { return result.error("BAD_URL", null, null) }
                             val host = uri.host?.lowercase() ?: return result.error("BAD_URL", null, null)
-                            if (uri.scheme != "https" || uri.userInfo != null || (uri.port != -1 && uri.port != 443) || bound.domains.none { host == it || host.endsWith(".$it") }) {
+                            if (uri.scheme != "https" || uri.userInfo != null || isPrivateHost(host) || (uri.port != -1 && uri.port != 443) || bound.domains.none { host == it || host.endsWith(".$it") }) {
                                 return result.error("COOKIE_DOMAIN_MISMATCH", host, null)
                             }
                             val profile = store.getProfile(name)

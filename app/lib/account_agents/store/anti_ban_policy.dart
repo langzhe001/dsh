@@ -68,6 +68,10 @@ abstract final class AntiBanPolicy {
     return AccountHealth.ok;
   }
 
+  static int _jitterMs(AccountRecord a) => a.lastUsedMs == 0 ? 0 : (a.id.hashCode ^ a.lastUsedMs) % maxJitterMs;
+  static bool intervalOk(AccountRecord a, int nowMs) =>
+      a.lastUsedMs == 0 || nowMs >= a.lastUsedMs + minRequestIntervalMs + _jitterMs(a);
+
   static bool usable(AccountRecord a, int nowMs) {
     final h = health(a, nowMs);
     return h == AccountHealth.ok || h == AccountHealth.warnQuota;
@@ -105,24 +109,32 @@ abstract final class AntiBanPolicy {
   }) {
     if (!AccountChannelGate.allows(channel)) return null;
     _pruneReservations(nowMs);
-    // 去重:同 id 冲突记录整组排除,完全相同只留一份。
+    final channelAccounts = [
+      for (final a in accounts)
+        if (a.channel == channel) a,
+    ];
+    // 冲突组也停轮:任一同渠道记录冷却/NeedsAuth 整轮停选,
+    // 不得靠重复冲突藏起封号账号绕停轮。
+    if (channelAccounts.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
+    // 去重:同 id 或同 profile 冲突整组排除,完全相同只留一份。
     final byId = <String, List<AccountRecord>>{};
-    for (final a in accounts) {
-      if (a.channel == channel) byId.putIfAbsent(a.id, () => []).add(a);
+    for (final a in channelAccounts) {
+      byId.putIfAbsent(a.id, () => []).add(a);
     }
     final pool = <AccountRecord>[];
     for (final group in byId.values) {
       final first = group.first;
-      // 重复全字段冲突:任一字段不同整组排除,不只看 profile/origin。
       if (group.every(
         (a) => a.toJson().toString() == first.toJson().toString() && a.proxyConfigured == first.proxyConfigured,
       )) {
         pool.add(first);
       }
     }
-    // 封号/认证停轮:同渠道任一账号冷却中或 NeedsAuth(封号禁用后
-    // enabled=false 也算)整轮停选,不得换号续打;人工重新登录后才恢复。
-    if (pool.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
+    final profileCounts = <String, int>{};
+    for (final a in pool) {
+      profileCounts[a.profileId] = (profileCounts[a.profileId] ?? 0) + 1;
+    }
+    pool.removeWhere((a) => (profileCounts[a.profileId] ?? 0) > 1);
     bool eligible(AccountRecord a) =>
         (eligibleIds == null || eligibleIds.contains(a.id)) &&
         !excludedIds.contains(a.id) &&
@@ -132,20 +144,19 @@ abstract final class AntiBanPolicy {
         if (a.id != stickyId) continue;
         // 粘性耗尽/警告(>=85 含 100)落入排序另选;冷却/忙/未认证/
         // NeedsAuth/禁用停选不静默换号。
-        if (usable(a, nowMs) &&
-            eligible(a) &&
-            stickyOk(a) &&
-            (a.lastUsedMs == 0 || nowMs >= a.lastUsedMs + minRequestIntervalMs))
+        if (usable(a, nowMs) && eligible(a) && stickyOk(a) && intervalOk(a, nowMs)) {
           return a;
+        }
         if (health(a, nowMs) == AccountHealth.exhausted) break;
-        if (excludedIds.contains(a.id) || _reservations.containsKey(a.id)) break;
+        if (_reservations.containsKey(a.id)) return null;
+        if (excludedIds.contains(a.id)) break;
         if (!usable(a, nowMs) || !eligible(a)) return null;
         break;
       }
     }
     final candidates = [
       for (final a in pool)
-        if (usable(a, nowMs) && eligible(a) && (a.lastUsedMs == 0 || nowMs >= a.lastUsedMs + minRequestIntervalMs)) a,
+        if (usable(a, nowMs) && eligible(a) && intervalOk(a, nowMs)) a,
     ];
     if (candidates.isEmpty) return null;
     int cmp(AccountRecord x, AccountRecord y) {

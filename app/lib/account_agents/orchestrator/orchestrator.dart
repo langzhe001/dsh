@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../channels/channel_adapter.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart';
+import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 
 enum GroupMode { parallel, review, a2aRelay, commander }
@@ -27,7 +28,21 @@ class ApprovalRequest {
     this.autoApproveAllowed = false,
   }) : toolId = canonicalToolId(toolId),
        args = _deepFreeze(args),
-       argsHash = computeArgsHash(args);
+       argsHash = computeArgsHash(args),
+       argsRedacted = false;
+
+  ApprovalRequest._restored({
+    required this.id,
+    required this.accountId,
+    required String toolId,
+    required Map<String, Object?> args,
+    required this.summary,
+    required this.expiryMs,
+    required this.argsHash,
+    this.autoApproveAllowed = false,
+  }) : toolId = canonicalToolId(toolId),
+       args = _deepFreeze(args),
+       argsRedacted = true;
   final String id;
   final String accountId;
   final String toolId;
@@ -40,6 +55,10 @@ class ApprovalRequest {
   final String summary;
   final int expiryMs;
   final bool autoApproveAllowed;
+
+  /// 重启恢复的 pending 参数已脱敏:哈希绑存储值,参数不可执行。
+  final bool argsRedacted;
+  Map<String, Object?>? get executableArgs => argsRedacted ? null : args;
 
   /// 别名规范化:大小写/分隔符/同义名统一,防 payment 别名绕永不自动批。
   static String canonicalToolId(String raw) {
@@ -64,7 +83,23 @@ class ApprovalRequest {
           'bash': 'command_exec',
           'terminal': 'command_exec',
         }[n] ??
-        n;
+        _segmentAlias(n);
+  }
+
+  static String _segmentAlias(String n) {
+    final seg = n.split('_').toSet();
+    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge'}).isNotEmpty) return 'payment';
+    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy'}).isNotEmpty) return 'file_delete';
+    if (seg.intersection({'exec', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn'}).isNotEmpty) {
+      return 'command_exec';
+    }
+    if (seg.intersection({'credential', 'password', 'passwd', 'autofill', 'secret'}).isNotEmpty) {
+      return 'credential_fill';
+    }
+    if (seg.intersection({'send', 'message', 'email', 'mail', 'notify', 'post'}).isNotEmpty) {
+      return 'send_to_recipient';
+    }
+    return n;
   }
 
   bool get neverAutoApprove =>
@@ -73,6 +108,7 @@ class ApprovalRequest {
   static Object? _freeze(Object? v) => switch (v) {
     Map m => Map<String, Object?>.unmodifiable({for (final e in m.entries) '${e.key}': _freeze(e.value)}),
     List l => List<Object?>.unmodifiable([for (final e in l) _freeze(e)]),
+    Set st => Set<Object?>.unmodifiable(st.map(_freeze)),
     _ => v,
   };
 
@@ -89,11 +125,18 @@ class ApprovalRequest {
       }[k] ??
       k;
   static Object? _canonical(Object? v) => switch (v) {
+    // 键带类型前缀:{1:'a'} 与 {'1':'a'} 不得同哈希。
     Map m => {
-      for (final k in (m.keys.map((e) => _canonicalKey('$e')).toList()..sort()))
-        k: _canonical(m.entries.firstWhere((e) => _canonicalKey('${e.key}') == k).value),
+      for (final e
+          in (m.entries.toList()..sort(
+            (a, b) => '${a.key.runtimeType}:${_canonicalKey('${a.key}')}'.compareTo(
+              '${b.key.runtimeType}:${_canonicalKey('${b.key}')}',
+            ),
+          )))
+        '${e.key.runtimeType}:${_canonicalKey('${e.key}')}': _canonical(e.value),
     },
     List l => [for (final e in l) _canonical(e)],
+    Set st => ([for (final e in st) jsonEncode(_canonical(e))]..sort()),
     _ => v,
   };
 
@@ -101,7 +144,7 @@ class ApprovalRequest {
       sha256.convert(utf8.encode(jsonEncode(_canonical(args)))).toString();
 }
 
-class ApprovalQueue {
+final class ApprovalQueue {
   ApprovalQueue({SharedPreferences? prefs, this.auditOptIn = false}) : _prefsOverride = prefs {
     if (!kDebugMode && prefs != null) throw StateError('DI_SEALED');
   }
@@ -130,6 +173,7 @@ class ApprovalQueue {
   static final _pending = <String, ApprovalRequest>{};
   static final _decided = <String, ApprovalOutcome>{};
   static final _audit = <Map<String, Object?>>[];
+  static var _corruptBlocked = false;
   static Future<void> _lock = Future<void>.value();
   Future<void> _pendingPersist = Future<void>.value();
   Future<void> flushPersistence() => _pendingPersist;
@@ -166,43 +210,65 @@ class ApprovalQueue {
     await _persistPending();
   }
 
-  Future<void> loadAudit() async {
+  Future<void> loadAudit() {
+    final run = _lock.then((_) => _loadAuditLocked());
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<void> _loadAuditLocked() async {
     if (!await _consentOk()) return;
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+    // 逐键隔离:一键损坏只隔离该键并阻断决策,另一键历史保留不重放。
     try {
-      await _loadAuditInner(prefs);
+      await _loadPending(prefs);
     } catch (_) {
-      // 损坏恢复:隔离损坏键、pending 不供数、已决策不重放(fail-closed)。
-      await prefs.remove(_pendingKey);
-      await prefs.remove(_auditKey);
+      await _quarantine(prefs, _pendingKey);
       _pending.clear();
+      _corruptBlocked = true;
+    }
+    try {
+      await _loadAuditEntries(prefs);
+    } catch (_) {
+      await _quarantine(prefs, _auditKey);
+      _corruptBlocked = true;
     }
   }
 
-  Future<void> _loadAuditInner(SharedPreferences prefs) async {
+  Future<void> _quarantine(SharedPreferences prefs, String key) async {
+    final raw = prefs.getString(key);
+    if (raw != null) await prefs.setString('$key.corrupt', raw);
+    await prefs.remove(key);
+  }
+
+  Future<void> _loadPending(SharedPreferences prefs) async {
     final pendingRaw = prefs.getString(_pendingKey);
-    if (pendingRaw != null && pendingRaw.isNotEmpty) {
-      for (final e in jsonDecode(pendingRaw) as List) {
-        final m = (e as Map).cast<String, dynamic>();
-        final r = ApprovalRequest(
-          id: m['id'] as String,
-          accountId: m['accountId'] as String,
-          toolId: m['toolId'] as String,
-          args: (m['args'] as Map).cast<String, Object?>(),
-          summary: m['summary'] as String,
-          expiryMs: m['expiryMs'] as int,
-          autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
-        );
-        if (!_decided.containsKey(r.id)) _pending[r.id] = r;
-      }
+    if (pendingRaw == null || pendingRaw.isEmpty) return;
+    for (final e in jsonDecode(pendingRaw) as List) {
+      final m = (e as Map).cast<String, dynamic>();
+      final storedHash = m['argsHash'];
+      if (storedHash is! String || storedHash.isEmpty) throw const FormatException('PENDING_HASH_MISSING');
+      final r = ApprovalRequest._restored(
+        id: m['id'] as String,
+        accountId: m['accountId'] as String,
+        toolId: m['toolId'] as String,
+        args: (m['args'] as Map).cast<String, Object?>(),
+        summary: m['summary'] as String,
+        expiryMs: m['expiryMs'] as int,
+        argsHash: storedHash,
+        autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
+      );
+      if (!_decided.containsKey(r.id)) _pending[r.id] = r;
     }
+  }
+
+  Future<void> _loadAuditEntries(SharedPreferences prefs) async {
     final raw = prefs.getString(_auditKey);
     if (raw == null || raw.isEmpty) return;
     final entries = [for (final e in jsonDecode(raw) as List) Map<String, Object?>.of((e as Map).cast())];
     _audit
       ..clear()
       ..addAll(entries);
-    // 已决策集随审计持久恢复:重启后同 id 不得重放再批。
     for (final e in entries) {
       final id = e['id'];
       final outcome = ApprovalOutcome.values.where((o) => o.name == e['outcome']).firstOrNull;
@@ -238,7 +304,15 @@ class ApprovalQueue {
           'toolId': r.toolId,
           'args': _redact(r.args),
           'argsHash': r.argsHash,
-          'summary': r.summary.replaceAll(RegExp(r'(password|token|cookie|secret)\\S*', caseSensitive: false), '***'),
+          'summary': r.summary
+              .replaceAll(
+                RegExp(
+                  r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer)\s*[:=]?\s*\S+',
+                  caseSensitive: false,
+                ),
+                '***',
+              )
+              .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***'),
           'expiryMs': r.expiryMs,
           'autoApproveAllowed': r.autoApproveAllowed,
         },
@@ -248,23 +322,26 @@ class ApprovalQueue {
     }
   }
 
-  /// 入队不覆盖:同 id 已 pending 或已决策一律拒绝,返回 false。
-  bool enqueue(ApprovalRequest r) {
-    if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
-    if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
-    if (auditOptIn) {
-      try {
-        jsonEncode(r.args);
-      } catch (_) {
-        return false;
+  /// 入队不覆盖:同 id 已 pending 或已决策一律拒绝。串行锁内执行,
+  /// 与 load/decide 不交错。
+  Future<bool> enqueue(ApprovalRequest r) {
+    final run = _lock.then((_) async {
+      if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
+      if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
+      if (auditOptIn) {
+        try {
+          jsonEncode(r.args);
+        } catch (_) {
+          return false;
+        }
       }
-    }
-    _pending[r.id] = r;
-    if (auditOptIn) {
-      _pendingPersist = _lock.then((_) => _persistPending());
-      _lock = _pendingPersist.then((_) {}, onError: (_) {});
-    }
-    return true;
+      _pending[r.id] = r;
+      if (auditOptIn) await _persistPending();
+      return true;
+    });
+    _lock = run.then((_) {}, onError: (_) {});
+    _pendingPersist = run.then((_) {}, onError: (_) {});
+    return run;
   }
 
   /// 人工决策,可批准可拒绝。绑定 accountId+toolId+argsHash+expiry,
@@ -294,6 +371,9 @@ class ApprovalQueue {
     required int nowMs,
     required bool approved,
   }) async {
+    // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
+    if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
+    if (_corruptBlocked) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.expiryMs <= nowMs) {
@@ -321,9 +401,15 @@ class ApprovalQueue {
   }
 
   Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs}) async {
+    if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
+    if (_corruptBlocked) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
-    if (r.neverAutoApprove || !r.autoApproveAllowed || r.expiryMs <= nowMs) {
+    if (r.neverAutoApprove ||
+        !r.autoApproveAllowed ||
+        !_autoApproveRegistry.contains(r.toolId) ||
+        r.argsRedacted ||
+        r.expiryMs <= nowMs) {
       return ApprovalOutcome.invalid;
     }
     _decided[id] = ApprovalOutcome.approved;
@@ -332,15 +418,31 @@ class ApprovalQueue {
     return ApprovalOutcome.approved;
   }
 
+  static final _autoApproveRegistry = <String>{};
+
+  /// 自动批准 opt-in 注册表:设置页显式注册工具,请求自称不作数。
+  static void registerAutoApproveTool(String toolId) =>
+      _autoApproveRegistry.add(ApprovalRequest.canonicalToolId(toolId));
+  static void unregisterAutoApproveTool(String toolId) =>
+      _autoApproveRegistry.remove(ApprovalRequest.canonicalToolId(toolId));
+
   ApprovalOutcome? outcomeOf(String id) => _decided[id];
   List<ApprovalRequest> get pending => List.unmodifiable(_pending.values);
+}
+
+class ResolvedTarget {
+  const ResolvedTarget(this.member, this.reservation);
+  final RegistryMember member;
+  final AccountReservation reservation;
+  String get id => member.id;
+  bool release() => AntiBanPolicy.releaseReservation(reservation.token);
 }
 
 abstract final class Orchestrator {
   /// 轮次目标解析:账号成员按渠道经 AntiBanPolicy.pick 选号
   /// (渠道门关/同渠道冷却整轮停选、粘性 <85、五元排序),
   /// 每渠道至多一个自动目标;门关不改道未授权目标。
-  static List<RegistryMember> resolveTargets(
+  static List<ResolvedTarget> resolveTargets(
     List<RegistryMember> members,
     int nowMs, {
     Map<AccountChannel, String> stickyByChannel = const {},
@@ -368,7 +470,7 @@ abstract final class Orchestrator {
     for (final m in deduped) {
       byChannel.putIfAbsent(m.channel!, () => []).add(m);
     }
-    final out = <RegistryMember>[];
+    final out = <ResolvedTarget>[];
     for (final entry in byChannel.entries) {
       final accounts = [for (final m in entry.value) m.account!];
       // 过 selectable 全查(执行器/门/渠道/抗封),不只看 executorReady。
@@ -395,14 +497,19 @@ abstract final class Orchestrator {
         },
       );
       if (picked == null) continue;
-      out.add(entry.value.firstWhere((m) => m.id == picked.$1.id));
+      out.add(ResolvedTarget(entry.value.firstWhere((m) => m.id == picked.$1.id), picked.$2));
     }
     return out;
   }
 
-  /// 分渠道回退判定转发(编排器一处收口)。
-  static bool fallbackAllowed(AccountChannel channel, TurnOutcome outcome, {String reason = ''}) =>
-      ChannelFlow.fallbackAllowed(channel, outcome, reason: reason);
+  /// 分渠道回退步转发:带门+健康全查,无无门判定面。
+  static ChannelFlowStep? fallbackStep(
+    AccountChannel channel,
+    TurnOutcome outcome, {
+    required AccountRecord account,
+    required int nowMs,
+    String reason = '',
+  }) => ChannelFlow.fallbackStep(channel, outcome, account: account, nowMs: nowMs, reason: reason);
 
   /// 按模式排执行顺序:parallel 全并行,review/a2aRelay/commander 顺序。
   static bool isParallel(GroupMode mode) => mode == GroupMode.parallel;

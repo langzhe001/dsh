@@ -17,7 +17,7 @@ void main() {
       summary: 'pay',
       expiryMs: 9999999999999,
     );
-    expect(q.enqueue(r), isTrue);
+    expect(await q.enqueue(r), isTrue);
     expect(r.neverAutoApprove, isTrue);
     expect(await q.tryAutoApprove('1', nowMs: 0), ApprovalOutcome.invalid);
     expect(

@@ -56,28 +56,28 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     channel: AccountChannel.muse,
     loginUrl: 'https://muse.ai/',
     cookieDomain: 'muse.ai',
-    cookieDomains: ['muse.ai', 'meta.ai'],
+    cookieDomains: ['muse.ai'],
     riskLevel: '高(逆向 Noise 协议)',
   ),
   AccountChannel.hark: ChannelDescriptor(
     channel: AccountChannel.hark,
     loginUrl: 'https://app.hark.com/',
-    cookieDomain: 'hark.com',
-    cookieDomains: ['hark.com'],
+    cookieDomain: 'app.hark.com',
+    cookieDomains: ['app.hark.com'],
     riskLevel: '中(OAuth)',
   ),
   AccountChannel.cue: ChannelDescriptor(
     channel: AccountChannel.cue,
     loginUrl: 'https://cue.im/',
     cookieDomain: 'cue.im',
-    cookieDomains: ['cue.im', 'manus.im'],
+    cookieDomains: ['cue.im'],
     riskLevel: '高(token 协议)',
   ),
   AccountChannel.xiaodou: ChannelDescriptor(
     channel: AccountChannel.xiaodou,
     loginUrl: 'https://www.doubao.com/',
-    cookieDomain: 'doubao.com',
-    cookieDomains: ['doubao.com'],
+    cookieDomain: 'www.doubao.com',
+    cookieDomains: ['www.doubao.com'],
     riskLevel: '高(冒充客户端)',
   ),
   AccountChannel.dot: ChannelDescriptor(
@@ -90,15 +90,15 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
   AccountChannel.instinct: ChannelDescriptor(
     channel: AccountChannel.instinct,
     loginUrl: 'https://app.instinct.com/',
-    cookieDomain: 'instinct.com',
-    cookieDomains: ['instinct.com'],
+    cookieDomain: 'app.instinct.com',
+    cookieDomains: ['app.instinct.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.grok: ChannelDescriptor(
     channel: AccountChannel.grok,
     loginUrl: 'https://x.com/i/chat',
     cookieDomain: 'x.com',
-    cookieDomains: ['x.com', 'grok.com'],
+    cookieDomains: ['x.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.custom: ChannelDescriptor(
@@ -198,7 +198,7 @@ abstract final class ChannelFlow {
   /// 分渠道 DOM 回退(原 group_execution):cue/小豆/dot/gemini
   /// 永不回退;hark/custom/instinct/grok 仅确认未提交可回退;
   /// muse 仅 Fallback 原因含 CVM 且未提交可回退。已提交/未知一律禁。
-  static bool fallbackAllowed(AccountChannel channel, TurnOutcome outcome, {String reason = ''}) {
+  static bool _fallbackAllowed(AccountChannel channel, TurnOutcome outcome, {String reason = ''}) {
     if (outcome != TurnOutcome.notSubmitted) return false;
     return switch (channel) {
       AccountChannel.hark || AccountChannel.custom || AccountChannel.instinct || AccountChannel.grok => true,
@@ -220,20 +220,19 @@ abstract final class ChannelFlow {
     if (account.channel != channel || !AccountChannelGate.allows(channel)) return null;
     final block = startBlock(account, nowMs);
     if (block != null && block != ChannelStartBlock.busy) return null;
-    return fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
+    return _fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
   }
 
   /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
     final hint = bodyHint.toLowerCase();
-    if (statusCode == 429) return ChannelErrorKind.rateLimited;
-    if (hint.contains('captcha') || hint.contains('verify you are human')) return ChannelErrorKind.captcha;
+    // 封号优先于 429:封号响应带限流码时不得误判冷却重试。
     if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated')) {
       return ChannelErrorKind.banned;
     }
-    if (hint.contains('risk') || hint.contains('suspended')) {
-      return ChannelErrorKind.riskControl;
-    }
+    if (hint.contains('captcha') || hint.contains('verify you are human')) return ChannelErrorKind.captcha;
+    if (hint.contains('risk') || hint.contains('suspended')) return ChannelErrorKind.riskControl;
+    if (statusCode == 429) return ChannelErrorKind.rateLimited;
     if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
     if (statusCode != null && statusCode >= 500) return ChannelErrorKind.network;
     return ChannelErrorKind.unknown;

@@ -60,10 +60,50 @@ class AccountChannelSwitches {
       loaded: loaded ?? this.loaded,
       // 代际单调:显式传小 epoch 也不得回退,防旧缓存复活。
       epoch: flipped
-          ? (epoch == null || epoch <= this.epoch ? this.epoch + 1 : epoch)
+          ? (epoch == null || epoch <= this.epoch
+                ? (this.epoch >= 9007199254740990 ? this.epoch : this.epoch + 1)
+                : epoch)
           : (epoch == null || epoch < this.epoch ? this.epoch : epoch),
     );
   }
+}
+
+/// custom origin 规范化校验(单源):https 精确 origin,拒私网/回环/
+/// 本地名/数字 IP 伪装(foo.localhost、127.1、0177.0.0.1、localhost.)。
+bool isValidCustomOrigin(String? origin) {
+  if (origin == null) return false;
+  final uri = Uri.tryParse(origin);
+  if (uri == null) return false;
+  final host = uri.host.toLowerCase();
+  if (uri.scheme != 'https' ||
+      uri.userInfo.isNotEmpty ||
+      (uri.path.isNotEmpty && uri.path != '/') ||
+      uri.query.isNotEmpty ||
+      uri.fragment.isNotEmpty ||
+      origin != 'https://$host${uri.hasPort ? ':${uri.port}' : ''}' ||
+      (uri.hasPort && (uri.port == 443 || uri.port < 1 || uri.port > 65535))) {
+    return false;
+  }
+  if (host.endsWith('.') || !host.contains('.')) return false;
+  if (host == 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.lan') ||
+      host.endsWith('.home') ||
+      host.endsWith('.corp') ||
+      host.endsWith('.invalid') ||
+      host.endsWith('.test')) {
+    return false;
+  }
+  final labels = host.split('.');
+  if (labels.any((l) => !RegExp(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?$').hasMatch(l) || l.length > 63)) return false;
+  if (!RegExp(r'^[a-z]{2,}$').hasMatch(labels.last)) return false;
+  // 全数字/八进制/十六进制标签=IP 伪装形态,一律拒绝(含 127.1 短式)。
+  bool numericLabel(String l) => RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(l);
+  if (labels.every(numericLabel)) return false;
+  if (host.contains(':')) return false;
+  return true;
 }
 
 class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
@@ -90,7 +130,8 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     return const AccountChannelSwitches();
   }
 
-  static String _encode(AccountChannelSwitches s) => jsonEncode({
+  static String _encode(AccountChannelSwitches s, {bool confirmed = true}) => jsonEncode({
+    'confirmed': confirmed,
     'master': s.master,
     'channels': [for (final c in s.channels) c.name],
     'customOrigins': s.customOrigins.toList()..sort(),
@@ -100,16 +141,25 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   static AccountChannelSwitches? _decode(String? raw) {
     if (raw == null || raw.isEmpty) return null;
     final j = jsonDecode(raw);
-    if (j is! Map || j['master'] is! bool || j['channels'] is! List || j['epoch'] is! int || (j['epoch'] as int) < 0) {
+    if (j is! Map ||
+        j['master'] is! bool ||
+        j['channels'] is! List ||
+        j['epoch'] is! int ||
+        (j['epoch'] as int) < 0 ||
+        (j['epoch'] as int) > 9007199254740990) {
       throw const FormatException('GATE_STATE_CORRUPT');
     }
     final names = j['channels'] as List;
     final origins = j['customOrigins'] ?? const [];
-    if (origins is! List || origins.any((o) => o is! String || !o.startsWith('https://'))) {
+    if (origins is! List || origins.any((o) => o is! String || !isValidCustomOrigin(o))) {
       throw const FormatException('GATE_STATE_CORRUPT');
     }
     if (names.any((n) => n is! String || !AccountChannel.values.any((c) => c.name == n))) {
       throw const FormatException('GATE_STATE_CORRUPT');
+    }
+    // 未确认写(两阶段提交中断):按全关供数,防回滚失败后重启复活开态。
+    if (j['confirmed'] == false) {
+      return AccountChannelSwitches(loaded: true, epoch: j['epoch'] as int);
     }
     return AccountChannelSwitches(
       master: j['master'] as bool,
@@ -121,11 +171,29 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   }
 
   Future<void> _load() async {
+    final legacyKeys = [_masterKey, _epochKey, for (final c in AccountChannel.values) _key(c)];
     try {
       final prefs = await SharedPreferences.getInstance();
-      var loaded = _decode(prefs.getString(_stateKey));
+      AccountChannelSwitches? loaded;
+      var corrupt = false;
+      try {
+        loaded = _decode(prefs.getString(_stateKey));
+      } catch (_) {
+        corrupt = true;
+      }
+      if (corrupt) {
+        // 损坏 v2:先清旧键再写全关态,绝不让旧开态在清除前被供出/复活。
+        final legacyEpoch = prefs.getInt(_epochKey) ?? 0;
+        for (final k in legacyKeys) {
+          await prefs.remove(k);
+        }
+        final closed = AccountChannelSwitches(loaded: true, epoch: legacyEpoch + 1);
+        await prefs.setString(_stateKey, _encode(closed));
+        AccountChannelGate._remember(closed);
+        if (ref.mounted) state = closed;
+        return;
+      }
       if (loaded == null) {
-        // 旧多键迁移读;迁移写失败不供开态(fail-closed)。
         final legacy = AccountChannelSwitches(
           master: prefs.getBool(_masterKey) ?? false,
           channels: {
@@ -140,8 +208,6 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         }
         loaded = legacy;
       }
-      // 旧多键一律删除:留着会在 v2 键丢失时复活旧开态。
-      final legacyKeys = [_masterKey, _epochKey, for (final c in AccountChannel.values) _key(c)];
       for (final k in legacyKeys) {
         if (!await prefs.remove(k)) throw StateError('GATE_LEGACY_KEY_REMOVE_FAILED');
       }
@@ -151,48 +217,71 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       AccountChannelGate._remember(loaded);
       if (ref.mounted) state = loaded;
     } catch (_) {
+      // 失败一律全关;尽力清旧键防下次启动复活。
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        for (final k in legacyKeys) {
+          await prefs.remove(k);
+        }
+      } catch (_) {}
       final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch);
       AccountChannelGate._remember(closed);
       if (ref.mounted) state = closed;
     }
   }
 
-  /// 锁内先落盘(单键原子写)后生效;写失败回滚内存到
-  /// 「旧态 ∩ 新态」并抛错,落盘仍是旧值,重启与内存一致偏关。
+  /// 锁内双合并:先读磁盘态与本实例态交集为基(双控制器过期开态
+  /// 不得覆盖另一实例已落盘的关闭),意图 mutator 作用于合并基。
+  /// 两阶段提交:先写未确认态再写确认态;任一步失败回滚交集,
+  /// 磁盘残留未确认态时加载按全关供数(耐久回滚)。
   Future<void> _save(AccountChannelSwitches Function(AccountChannelSwitches) next) => _serialized(() async {
     await ready;
     if (!ref.mounted) throw StateError('GATE_UNMOUNTED');
-    final prev = state;
+    final prefs = await SharedPreferences.getInstance();
+    AccountChannelSwitches? disk;
+    try {
+      disk = _decode(prefs.getString(_stateKey));
+    } catch (_) {
+      disk = null;
+    }
+    final prev = disk == null
+        ? state
+        : AccountChannelSwitches(
+            master: state.master && disk.master,
+            channels: state.channels.intersection(disk.channels),
+            customOrigins: state.customOrigins.intersection(disk.customOrigins),
+            loaded: state.loaded && disk.loaded,
+            epoch: state.epoch > disk.epoch ? state.epoch : disk.epoch,
+          );
     final target = next(prev);
     try {
-      final prefs = await SharedPreferences.getInstance();
-      if (!await prefs.setString(_stateKey, _encode(target)) || prefs.getString(_stateKey) != _encode(target)) {
+      final unconfirmed = _encode(target, confirmed: false);
+      if (!await prefs.setString(_stateKey, unconfirmed) || prefs.getString(_stateKey) != unconfirmed) {
+        throw StateError('GATE_PERSIST_FAILED');
+      }
+      final confirmed = _encode(target);
+      if (!await prefs.setString(_stateKey, confirmed) || prefs.getString(_stateKey) != confirmed) {
         throw StateError('GATE_PERSIST_FAILED');
       }
     } catch (e) {
-      // 回滚态=旧∩新(偏关)+目标代际,并尝试把回滚态落盘,
-      // 使磁盘与内存一致;落盘再失败内存仍偏关且代际不回退。
-      // 磁盘态也并入交集:写可能已落盘只是核实失败,三方交集偏关。
-      AccountChannelSwitches? disk;
+      AccountChannelSwitches? diskNow;
       try {
-        disk = _decode((await SharedPreferences.getInstance()).getString(_stateKey));
+        diskNow = _decode(prefs.getString(_stateKey));
       } catch (_) {}
       final rolledBack = AccountChannelSwitches(
-        master: prev.master && target.master && (disk?.master ?? false),
-        channels: prev.channels.intersection(target.channels).intersection(disk?.channels ?? const {}),
+        master: prev.master && target.master && (diskNow?.master ?? false),
+        channels: prev.channels.intersection(target.channels).intersection(diskNow?.channels ?? const {}),
         customOrigins: prev.customOrigins
             .intersection(target.customOrigins)
-            .intersection(disk?.customOrigins ?? const {}),
+            .intersection(diskNow?.customOrigins ?? const {}),
         loaded: true,
-        epoch: [prev.epoch, target.epoch, disk?.epoch ?? 0].reduce((a, b) => a > b ? a : b),
+        epoch: [prev.epoch, target.epoch, diskNow?.epoch ?? 0].reduce((a, b) => a > b ? a : b),
       );
       var rollbackPersisted = false;
       try {
-        final prefs = await SharedPreferences.getInstance();
         rollbackPersisted =
             await prefs.setString(_stateKey, _encode(rolledBack)) && prefs.getString(_stateKey) == _encode(rolledBack);
       } catch (_) {}
-      // 回滚落盘未核实:内存全关,不供任何开态。
       final effective = rollbackPersisted ? rolledBack : AccountChannelSwitches(loaded: true, epoch: rolledBack.epoch);
       if (ref.mounted) state = effective;
       AccountChannelGate._remember(effective);
@@ -205,9 +294,12 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   Future<void> setMaster(bool v) => _save((s) => s.copyWith(master: v));
   Future<void> setChannel(AccountChannel c, bool v) =>
       _save((s) => s.copyWith(channels: v ? {...s.channels, c} : ({...s.channels}..remove(c))));
-  Future<void> setCustomOrigin(String origin, bool v) => _save(
-    (s) => s.copyWith(customOrigins: v ? {...s.customOrigins, origin} : ({...s.customOrigins}..remove(origin))),
-  );
+  Future<void> setCustomOrigin(String origin, bool v) {
+    if (v && !isValidCustomOrigin(origin)) throw ArgumentError('CUSTOM_ORIGIN_INVALID');
+    return _save(
+      (s) => s.copyWith(customOrigins: v ? {...s.customOrigins, origin} : ({...s.customOrigins}..remove(origin))),
+    );
+  }
 }
 
 final accountChannelGateProvider = NotifierProvider<AccountChannelGateController, AccountChannelSwitches>(

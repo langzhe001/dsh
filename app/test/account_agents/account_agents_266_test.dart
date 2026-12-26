@@ -86,16 +86,25 @@ void main() {
   });
 
   test('fallback per channel + banned disables NeedsAuth', () {
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.cue, TurnOutcome.notSubmitted), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.xiaodou, TurnOutcome.notSubmitted), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.dot, TurnOutcome.notSubmitted), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.gemini, TurnOutcome.notSubmitted), isFalse);
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.muse, TurnOutcome.notSubmitted), isFalse);
-    expect(
-      ChannelFlow.fallbackAllowed(AccountChannel.muse, TurnOutcome.notSubmitted, reason: 'CVM lease failed'),
-      isTrue,
+    AccountChannelGate.rememberForTest(
+      const AccountChannelSwitches(master: true, channels: {...AccountChannel.values}, loaded: true),
     );
-    expect(ChannelFlow.fallbackAllowed(AccountChannel.instinct, TurnOutcome.notSubmitted), isTrue);
+    bool fb(AccountChannel ch, {String reason = ''}) =>
+        ChannelFlow.fallbackStep(
+          ch,
+          TurnOutcome.notSubmitted,
+          account: rec('a', channel: ch),
+          nowMs: now,
+          reason: reason,
+        ) !=
+        null;
+    expect(fb(AccountChannel.cue), isFalse);
+    expect(fb(AccountChannel.xiaodou), isFalse);
+    expect(fb(AccountChannel.dot), isFalse);
+    expect(fb(AccountChannel.gemini), isFalse);
+    expect(fb(AccountChannel.muse), isFalse);
+    expect(fb(AccountChannel.muse, reason: 'CVM lease failed'), isTrue);
+    expect(fb(AccountChannel.instinct), isTrue);
     final banned = ChannelFlow.applyError(rec('a'), ChannelFlow.classify(403, 'account banned'), now);
     expect(banned.enabled, isFalse);
     expect(banned.needsAuth, isTrue);
@@ -125,7 +134,7 @@ void main() {
     expect((r.args['nested'] as Map)['x'], 1);
     expect(() => (r.args['nested'] as Map)['x'] = 2, throwsUnsupportedError);
     final q = ApprovalQueue(prefs: prefs, auditOptIn: true);
-    q.enqueue(r);
+    await q.enqueue(r);
     expect(
       await q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
       ApprovalOutcome.approved,

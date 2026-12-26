@@ -23,9 +23,16 @@ AccountRecord rec(String id, {int lastUsed = 0, int quota = 10, String label = '
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const now = 1000000;
-  setUp(() => AccountChannelGate.rememberForTest(
-    const AccountChannelSwitches(master: true, channels: {AccountChannel.muse, AccountChannel.custom}, loaded: true, epoch: 9),
-  ));
+  setUp(
+    () => AccountChannelGate.rememberForTest(
+      const AccountChannelSwitches(
+        master: true,
+        channels: {AccountChannel.muse, AccountChannel.custom},
+        loaded: true,
+        epoch: 9,
+      ),
+    ),
+  );
 
   test('negative: private custom origins rejected, per-origin gate', () {
     for (final o in [
@@ -59,7 +66,9 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     final store = AccountStore(prefs: prefs);
     expect(() => store.upsert(rec('a')), throwsStateError);
-    final seeded = await store.seedForTest(rec('a').copyWith(enabled: false, authenticated: false, riskAcknowledgedMs: 0));
+    final seeded = await store.seedForTest(
+      rec('a').copyWith(enabled: false, authenticated: false, riskAcknowledgedMs: 0),
+    );
     expect(() => store.upsert(seeded.copyWith(authenticated: true)), throwsStateError);
     final acked = await store.acknowledgeRisk(seeded, 5);
     expect(acked.riskAcknowledgedMs, 5);
@@ -75,7 +84,17 @@ void main() {
     await q.loadAudit(); // 不抛,损坏键隔离
     expect(prefs.getString('account_agents.approval_audit.v1'), isNull);
     expect(
-      q.enqueue(ApprovalRequest(id: 'x1', accountId: 'a', toolId: 'wire', args: {'pwd': 's'}, summary: 's', expiryMs: now + 1000, autoApproveAllowed: true)),
+      await q.enqueue(
+        ApprovalRequest(
+          id: 'x1',
+          accountId: 'a',
+          toolId: 'wire',
+          args: {'pwd': 's'},
+          summary: 's',
+          expiryMs: now + 1000,
+          autoApproveAllowed: true,
+        ),
+      ),
       isTrue,
     );
     expect(await q.tryAutoApprove('x1', nowMs: now), ApprovalOutcome.invalid);
