@@ -3,8 +3,6 @@
 name: Build APK
 
 on:
-  push:
-    tags: ['build-*']
   workflow_dispatch:
     inputs:
       version_name:
