@@ -58,6 +58,11 @@ abstract final class MemberExecutorRegistry {
     // 防编排重试/双击造成重复提交撞风控。
     final key = _key(id, kind);
     if (!_inFlight.add(key)) throw StateError('DISPATCH_DUPLICATE_IN_FLIGHT:$id');
-    return executor.send(prompt, reservation: reservation).whenComplete(() => _inFlight.remove(key));
+    try {
+      return executor.send(prompt, reservation: reservation).whenComplete(() => _inFlight.remove(key));
+    } catch (_) {
+      _inFlight.remove(key); // 同步抛清锁,不永久堵该成员
+      rethrow;
+    }
   }
 }

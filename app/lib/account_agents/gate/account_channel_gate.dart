@@ -194,8 +194,16 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       final prefs = await SharedPreferences.getInstance();
       AccountChannelSwitches? loaded;
       var corrupt = false;
+      var legacyNoConfirmed = false;
       try {
-        loaded = _decode(prefs.getString(_stateKey));
+        final rawState = prefs.getString(_stateKey);
+        loaded = _decode(rawState);
+        // 旧 v2 无 confirmed 字段:原生严格门只认 confirmed==true,
+        // Dart 认开态而原生全拦=死路;加载时回写 confirmed 迁移。
+        if (loaded != null && rawState != null) {
+          final j = jsonDecode(rawState);
+          legacyNoConfirmed = j is Map && !j.containsKey('confirmed');
+        }
       } catch (_) {
         corrupt = true;
       }
@@ -229,6 +237,12 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
           throw StateError('GATE_PERSIST_FAILED');
         }
         loaded = legacy;
+      }
+      if (legacyNoConfirmed) {
+        final migrated = _encode(loaded);
+        if (!await prefs.setString(_stateKey, migrated) || prefs.getString(_stateKey) != migrated) {
+          throw StateError('GATE_CONFIRMED_MIGRATE_FAILED');
+        }
       }
       for (final k in legacyKeys) {
         if (!await prefs.remove(k)) throw StateError('GATE_LEGACY_KEY_REMOVE_FAILED');

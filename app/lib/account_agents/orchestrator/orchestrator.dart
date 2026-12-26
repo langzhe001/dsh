@@ -250,18 +250,27 @@ final class ApprovalQueue {
     if (prefs.getBool(_corruptKey) == true) _corruptBlocked = true;
     // pending 持久呈现不依赖审计同意:重启恢复待批(脱敏落盘)。
     // 逐键隔离:一键损坏只隔离该键并阻断决策,另一键历史保留不重放。
+    // 逐键隔离:decided 损坏只隔离 decided 键,pending 损坏只隔离
+    // pending 键;一键损坏不连带清另一键历史(隔离残余)。
     try {
       final draw = prefs.getString(_decidedKey);
       if (draw != null && draw.isNotEmpty) {
         final dm = jsonDecode(draw);
         if (dm is! Map) throw const FormatException('DECIDED_SCHEMA_INVALID');
+        final parsed = <String, ApprovalOutcome>{};
         for (final e in dm.entries) {
           final o = ApprovalOutcome.values.where((x) => x.name == e.value).firstOrNull;
           if (o == null || '${e.key}'.isEmpty) throw const FormatException('DECIDED_SCHEMA_INVALID');
           if (_decided.containsKey('${e.key}') && _decided['${e.key}'] != o) throw const FormatException('DECIDED_CONFLICT');
-          _decided['${e.key}'] = o;
+          parsed['${e.key}'] = o;
         }
+        _decided.addAll(parsed);
       }
+    } catch (_) {
+      await _quarantine(prefs, _decidedKey);
+      _corruptBlocked = true;
+    }
+    try {
       await _loadPending(prefs);
     } catch (_) {
       await _quarantine(prefs, _pendingKey);
@@ -353,11 +362,20 @@ final class ApprovalQueue {
 
   static Object? _redactValue(String key, Object? v) {
     final k = key.toLowerCase();
-    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization|密码|口令|令牌|密钥|凭证|验证码').hasMatch(k)) {
+    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization|auth|session|otp|pin|密码|口令|令牌|密钥|凭证|验证码').hasMatch(k)) {
       return '***redacted***';
     }
     if (v is Map) return {for (final e in v.entries) '${e.key}': _redactValue('${e.key}', e.value)};
     if (v is List) return [for (final e in v) _redactValue(key, e)];
+    if (v is String) {
+      // 良性键名下字符串值也脱敏:bearer/键值形态/邮箱不落盘。
+      return v
+          .replaceAll(
+            RegExp(r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+', caseSensitive: false),
+            '***',
+          )
+          .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***');
+    }
     return v;
   }
 
@@ -480,14 +498,14 @@ final class ApprovalQueue {
 
   /// 自动批准:neverAutoApprove/未声明可自动/过期一律 invalid,
   /// 且不消费 pending,留给人工决策。
-  Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs}) {
-    final run = _lock.then((_) => _tryAutoLocked(id, nowMs: nowMs));
+  Future<ApprovalOutcome> tryAutoApprove(String id, {required int nowMs, String source = 'local'}) {
+    final run = _lock.then((_) => _tryAutoLocked(id, nowMs: nowMs, source: source));
     _lock = run.then((_) {}, onError: (_) {});
     _pendingPersist = run.then((_) {}, onError: (_) {});
     return run;
   }
 
-  Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs}) async {
+  Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs, String source = 'local'}) async {
     if (!_loaded) await _loadAuditLocked();
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
@@ -495,7 +513,8 @@ final class ApprovalQueue {
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.expiryMs <= nowMs) { _pending.remove(id); await _persistPending(); return ApprovalOutcome.invalid; }
-    if (r.neverAutoApprove ||
+    if (r.source != source ||
+        r.neverAutoApprove ||
         !r.autoApproveAllowed ||
         !_autoRegistered(r.toolId, nowMs) ||
         r.argsRedacted) {
@@ -529,8 +548,13 @@ final class ApprovalQueue {
 }
 
 class ResolvedTarget {
-  const ResolvedTarget(this.member, this.reservation);
+  const ResolvedTarget(this.member, this.reservation, {this.channel, this.gateEpoch});
   final RegistryMember member;
+  /// 账号渠道(缺省取 member.channel);dispatch 每目标据此复查门 epoch。
+  final AccountChannel? channel;
+  /// resolve 时捕获的门 epoch;dispatch 前翻转即拒发该目标。
+  final int? gateEpoch;
+  AccountChannel? get effectiveChannel => channel ?? member.channel;
 
   /// 账号成员的抗封预留;externalApi/dshBackend 无账号预留为 null。
   final AccountReservation? reservation;
@@ -612,7 +636,7 @@ abstract final class Orchestrator {
         claim: false, // 编排预留不 claim,sender adopt 成功才 claim
       );
       if (picked == null) continue;
-      out.add(ResolvedTarget(entry.value.firstWhere((m) => m.id == picked.$1.id), picked.$2));
+      out.add(ResolvedTarget(entry.value.firstWhere((m) => m.id == picked.$1.id), picked.$2, channel: entry.key, gateEpoch: AccountChannelGate.epoch));
     }
     // externalApi/dshBackend:执行器就绪即可选,无抗封预留;同 id 去重。
     final seenExternal = <String>{};
@@ -637,6 +661,15 @@ abstract final class Orchestrator {
   }) async {
     Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})> one(ResolvedTarget t) async {
       try {
+        // 每目标 requireEpoch:resolve 后门翻转/关闭,该目标拒发
+        // (顺序模式下前一目标发送期间翻转同样拦后一目标)。
+        final ch = t.effectiveChannel;
+        if (t.member.kind == MemberKind.accountChannel && ch != null) {
+          AccountChannelGate.requireEpoch(ch, t.gateEpoch ?? AccountChannelGate.epoch);
+          if (ch == AccountChannel.custom) {
+            AccountChannelGate.requireCustomOrigin(t.member.account?.customSiteOrigin);
+          }
+        }
         final text = await MemberExecutorRegistry.dispatch(
           t.id,
           t.member.kind,
@@ -666,10 +699,32 @@ abstract final class Orchestrator {
       }
     }
 
-    // 目标去重:同 kind:id 重复只派一份,防 external 双发。
+    // 目标去重:同 kind:id 重复只派一份,防 external 双发;
+    // 被去重目标的预留必须 release(与保留目标同 token 时不误放)。
     final seen = <String>{};
-    targets = [for (final t in targets) if (seen.add('${t.member.kind.name}:${t.id}')) t];
-    if (isParallel(mode)) return Future.wait([for (final t in targets) one(t)]);
+    final kept = <ResolvedTarget>[];
+    final droppedTargets = <ResolvedTarget>[];
+    for (final t in targets) {
+      (seen.add('${t.member.kind.name}:${t.id}') ? kept : droppedTargets).add(t);
+    }
+    final keptTokens = {for (final t in kept) if (t.reservation != null) t.reservation!.token};
+    for (final t in droppedTargets) {
+      if (t.reservation == null || !keptTokens.contains(t.reservation!.token)) t.release();
+    }
+    targets = kept;
+    if (isParallel(mode)) {
+      // 渠道级锁:同渠道多目标串行派发,异渠道/external 并行。
+      final chains = <AccountChannel, Future<void>>{};
+      Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})> chained(ResolvedTarget t) {
+        final ch = t.member.kind == MemberKind.accountChannel ? t.effectiveChannel : null;
+        if (ch == null) return one(t);
+        final prev = chains[ch] ?? Future<void>.value();
+        final run = prev.then((_) => one(t));
+        chains[ch] = run.then((_) {}, onError: (_) {});
+        return run;
+      }
+      return Future.wait([for (final t in targets) chained(t)]);
+    }
     final out = <({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})>[];
     for (final t in targets) {
       out.add(await one(t));

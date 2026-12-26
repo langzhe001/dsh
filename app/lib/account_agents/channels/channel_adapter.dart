@@ -279,7 +279,13 @@ abstract final class ChannelFlow {
         hint.contains('请求过于频繁') || hint.contains('操作频繁') || hint.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
-    if (hint.contains('just a moment') || hint.contains('cloudflare') || hint.contains('waf') ||
+    // WAF 一分类器:词界判定,子串误杀(wafers/随机串含 waf)不算;
+    // 挑战页特征(cf-ray/challenge-platform/attention required)同判风控。
+    if (hint.contains('just a moment') || hint.contains('attention required') ||
+        hint.contains('challenge platform') || hint.contains('cf ray') ||
+        hint.contains('web application firewall') ||
+        RegExp(r'(^|[^a-z])waf([^a-z]|$)').hasMatch(hint) ||
+        (hint.contains('cloudflare') && (hint.contains('challenge') || hint.contains('blocked') || hint.contains('ray id'))) ||
         hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
@@ -454,8 +460,12 @@ abstract final class ChannelFlow {
         raw.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
-    if (RegExp(r'(^| )RISK( |$)').hasMatch(s) || s.contains('SUSPENDED') || s.contains('WAF') ||
-        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
+    if (RegExp(r'(^| )RISK( |$)').hasMatch(s) || s.contains('SUSPENDED') ||
+        RegExp(r'(^|[^A-Z])WAF([^A-Z]|$)').hasMatch(s) ||
+        s.contains('WEB APPLICATION FIREWALL') || s.contains('CHALLENGE PLATFORM') ||
+        s.contains('ATTENTION REQUIRED') ||
+        (s.contains('CLOUDFLARE') && (s.contains('CHALLENGE') || s.contains('BLOCKED') || s.contains('RAY'))) ||
+        s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('风险控制') || raw.contains('安全验证') || raw.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
     if (s.contains('QUOTA EXCEEDED') || s.contains('INSUFFICIENT QUOTA') || s.contains('QUOTA EXHAUSTED') ||
@@ -509,14 +519,31 @@ abstract final class ChannelFlow {
       };
     } catch (_) {
       if (token != null) AntiBanPolicy.deactivateQuarantineToken(token);
-      try { await store.invalidateManualQuota(account); } catch (_) {}
+      await invalidateQuotaOrQuarantine(store, account);
       return; // 隔离保留 fail-closed,原异常(含 partial/审批)由调用方重抛
     }
-    try { await store.invalidateManualQuota(account); } catch (_) {}
+    // invalidate 失败隔离:额度未失效时新隔离令牌保留,不清旧令牌放行。
+    var invalidateOk = true;
+    try { await store.invalidateManualQuota(account); } catch (_) { invalidateOk = false; }
+    if (!invalidateOk) {
+      try { await AntiBanPolicy.quarantineChannelToken(account.channel); } catch (_) {}
+      if (token != null) AntiBanPolicy.deactivateQuarantineToken(token);
+      return;
+    }
     // 停号已落盘:只清自己令牌。并发他人/无主/损坏令牌保留,
     // 不得整渠道清除放行未落盘的停号(换号续打窗口)。
     if (token != null) {
       try { await AntiBanPolicy.clearQuarantine(account.channel, token); } catch (_) {}
+    }
+  }
+
+  /// 额度失效:失败即渠道隔离保留(额度仍显已知时不得放行连发),
+  /// 人工恢复隔离后才可再发。成功路径与停号路径共用。
+  static Future<void> invalidateQuotaOrQuarantine(AccountStore store, AccountRecord account) async {
+    try {
+      await store.invalidateManualQuota(account);
+    } catch (_) {
+      try { await AntiBanPolicy.quarantineChannelToken(account.channel); } catch (_) {}
     }
   }
 

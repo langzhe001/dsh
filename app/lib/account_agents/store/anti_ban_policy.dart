@@ -232,9 +232,21 @@ abstract final class AntiBanPolicy {
   static final _claimedTokens = <String, int>{};
   static bool isClaimed(String token) => _claimedTokens.containsKey(token);
   static final _quotaBusy = <String>{};
-  static bool beginQuotaFetch(String id) =>
-      !_reservations.containsKey(id) && _quotaBusy.add(id);
-  static void endQuotaFetch(String id) => _quotaBusy.remove(id);
+  static final _quotaBusyChannels = <AccountChannel, String>{};
+  /// 额度抓取锁:先 prune 过期预留(过期占号不永久堵抓取),
+  /// 同账号并发拒;带渠道时同渠道异账号也拒(渠道级锁防并发撞风控)。
+  static bool beginQuotaFetch(String id, {AccountChannel? channel, int? nowMs}) {
+    _pruneReservations(nowMs ?? DateTime.now().millisecondsSinceEpoch);
+    if (_reservations.containsKey(id) || _quotaBusy.contains(id)) return false;
+    if (channel != null && _quotaBusyChannels.containsKey(channel)) return false;
+    _quotaBusy.add(id);
+    if (channel != null) _quotaBusyChannels[channel] = id;
+    return true;
+  }
+  static void endQuotaFetch(String id) {
+    _quotaBusy.remove(id);
+    _quotaBusyChannels.removeWhere((_, v) => v == id);
+  }
   static bool isQuotaBusy(String id) => _quotaBusy.contains(id);
   static final _consumedTokens = <String>{};
   static bool consumeClaimed(String token) {

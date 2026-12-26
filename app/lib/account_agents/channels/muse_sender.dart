@@ -472,7 +472,7 @@ abstract final class MuseSender {
       if (AccountChannelGate.epoch != gateEpoch) {
         throw MuseSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
-      try { await store.invalidateManualQuota(account); } catch (_) {}
+      await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
       return result;
     } on MuseSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome, needsApproval: e.needsApproval);

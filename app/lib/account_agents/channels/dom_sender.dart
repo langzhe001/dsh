@@ -51,24 +51,10 @@ class DomSiteAdapter {
 
 /// 原版 generic 兜底适配器选择器(顺序即优先级)。
 const genericDomAdapter = DomSiteAdapter(
-  composerSelectors: ['textarea', '[contenteditable="true"]', '[role="textbox"]'],
-  sendButtonSelectors: [
-    'button[data-testid*="send" i]',
-    'button[aria-label*="Send" i]',
-    'button[aria-label*="发送"]',
-    'button[type="submit"]',
-  ],
-  stopButtonSelectors: [
-    'button[aria-label*="Stop" i]',
-    'button[aria-label*="停止"]',
-    'button[data-testid*="stop" i]',
-    '[aria-busy="true"]',
-  ],
-  assistantSelectors: [
-    '[data-message-author-role="assistant"]',
-    '[data-role="assistant"]',
-    '[data-testid*="assistant" i]',
-  ],
+  composerSelectors: domComposerSelectors,
+  sendButtonSelectors: domSendButtonSelectors,
+  stopButtonSelectors: domStopButtonSelectors,
+  assistantSelectors: domAssistantSelectors,
   preferEnterSubmit: false,
 );
 
@@ -106,7 +92,9 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
       ? TurnOutcome.notSubmitted
       : TurnOutcome.unknown;
   var kind = ChannelFlow.classifyNativeError('$code $message');
-  if (extracted.contains('NO_COMPOSER') || extracted.contains('COMPOSER_TIMEOUT') || extracted.contains('PROFILE_BIND')) {
+  if (extracted.contains('CAPTCHA')) {
+    kind = ChannelErrorKind.captcha; // iframe 验证码墙停号冷却,不反复撞
+  } else if (extracted.contains('NO_COMPOSER') || extracted.contains('COMPOSER_TIMEOUT') || extracted.contains('PROFILE_BIND')) {
     // 站点改版/选择器失效:协议变更停号待人工,不反复撞。
     kind = ChannelErrorKind.protocolChanged;
   }
@@ -207,7 +195,7 @@ abstract final class DomSender {
       if (AccountChannelGate.epoch != gateEpoch) {
         throw DomSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
-      try { await store.invalidateManualQuota(account); } catch (_) {}
+      await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
       return result;
     } on DomSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);

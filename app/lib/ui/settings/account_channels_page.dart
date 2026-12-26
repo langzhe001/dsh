@@ -202,6 +202,22 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       ),
     );
     if (ok != true) return;
+    // custom origin 规范化+校验:尾斜杠/大小写主机归一,非法当场
+    // 拒绝,不建出登录/capture/逐 origin 开关全死路的账号。
+    String? customOrigin;
+    if (channel == AccountChannel.custom) {
+      var raw = origin.text.trim();
+      if (raw.endsWith('/')) raw = raw.substring(0, raw.length - 1);
+      final uri = Uri.tryParse(raw);
+      if (uri != null && uri.host.isNotEmpty) {
+        raw = 'https://${uri.host.toLowerCase()}${uri.hasPort && uri.port != 443 ? ':${uri.port}' : ''}';
+      }
+      if (!isValidCustomOrigin(raw)) {
+        _snack('站点 origin 不合法:须为 https 精确 origin,如 https://example.com');
+        return;
+      }
+      customOrigin = raw;
+    }
     await _guard(() async {
       final id = _newId('acct');
       final record = AccountRecord(
@@ -210,7 +226,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         label: label.text.trim().isEmpty ? _channelLabels[channel]! : label.text.trim(),
         profileId: _newId('profile'),
         proxyUrl: proxy.text.trim().isEmpty ? null : proxy.text.trim(),
-        customSiteOrigin: channel == AccountChannel.custom ? origin.text.trim() : null,
+        customSiteOrigin: customOrigin,
         createdMs: DateTime.now().millisecondsSinceEpoch,
       );
       await _store.upsert(record);
@@ -247,7 +263,19 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
     );
     if (prompt == null || prompt.trim().isEmpty || !mounted) return;
     await _guard(() async {
-      final accounts = await _store.list();
+      var accounts = await _store.list();
+      // dispatch 前 quotaUnknown 自动 syncQuota 后重读重 resolve:
+      // cue/小豆额度未知不再直接死在选号,先抓一次再判定。
+      final targetNow = accounts.where((a) => a.id == account.id).firstOrNull;
+      if (targetNow != null) {
+        try {
+          if (await QuotaFetch.ensureQuotaForDispatch(_store, targetNow)) {
+            accounts = await _store.list();
+          }
+        } catch (_) {
+          accounts = await _store.list(); // 同步失败停号已落盘,resolve 如实排除
+        }
+      }
       registerHarkExecutors(_store, accounts);
       registerCueExecutors(_store, accounts);
       registerXiaodouExecutors(_store, accounts);

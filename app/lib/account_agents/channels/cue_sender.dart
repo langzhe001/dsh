@@ -70,6 +70,10 @@ class CueStreamAccumulator {
   int? _ackTs;
   bool seenRunning = false;
   bool settled = false;
+  // ack 前到达的 assistant 帧缓冲:ack 到达后按序重放,不丢 delta;
+  // 历史帧靠 stale 时间窗过滤,重放不再用 ack 时刻误杀先到帧。
+  final _preAck = <Map<String, dynamic>>[];
+  bool _replaying = false;
   String? errorMsg;
   ChannelErrorKind? structuredKind;
   void _noteStructured(Map<String, dynamic> m) {
@@ -96,19 +100,28 @@ class CueStreamAccumulator {
     if (payload is Map) pushFrame(payload.cast<String, dynamic>(), sessionUid);
   }
 
+  bool get _terminalSuccess => settled && errorMsg == null && _streams.isNotEmpty;
+
   void pushFrame(Map<String, dynamic> obj, String sessionUid) {
     // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态。
     if (settled && errorMsg != null) { _noteStructured(obj); return; }
     final sid = obj['sessionId']?.toString() ?? '';
     if (sid.isNotEmpty && sessionUid.isNotEmpty && sid != sessionUid) return;
-    _noteStructured(obj);
     final topType = obj['type']?.toString() ?? '';
     if (topType == 'agent_error') {
+      // 历史错误同过相序:带时间戳且早于发送窗的顶层错误不误停本轮;
+      // settled 成功后迟到错误吸收,不覆盖已完成回复。
+      final tsRaw = obj['timestamp'] ?? obj['ts'] ?? obj['createdAt'];
+      final ts = tsRaw is num ? tsRaw.toInt() : int.tryParse('${tsRaw ?? ''}');
+      if (ts != null && ts < sendStartedMs - 2000) return;
+      if (_terminalSuccess) { _noteStructured(obj); return; }
+      _noteStructured(obj);
       final msg = (obj['message']?.toString() ?? 'Cue Agent 返回错误').trim();
       if (msg.isNotEmpty) errorMsg = msg;
       settled = true;
       return;
     }
+    _noteStructured(obj);
     if (topType != 'event') return;
     final ev = obj['event'];
     if (ev is! Map) return;
@@ -132,14 +145,25 @@ class CueStreamAccumulator {
   bool get _awaitingAck => !userMsgAcked;
 
   void _pushSingle(Map<String, dynamic> ev) {
+    if (settled && errorMsg != null) { _noteStructured(ev); return; } // 终态吸收(含 notify 内帧)
     final type = ev['type']?.toString() ?? '';
     final ts = ev['timestamp'] is num ? (ev['timestamp'] as num).toInt() : int.tryParse('${ev['timestamp'] ?? ''}');
     final stale = ts != null && ts < sendStartedMs - 2000;
-    final beforeAck = _ackTs != null && ts != null && ts < _ackTs!;
+    final beforeAck = _ackTs != null && ts != null && ts < _ackTs!; // 重放也过 ack 时刻:真历史帧不复活
     if (stale || beforeAck) return; // 历史/ack前帧错误不误停本轮
     _noteStructured(ev);
-    if (_awaitingAck && type != 'chat' && type != 'agent_error' && !(type == 'statusUpdate' && ev['agentStatus']?.toString() == 'error')) return;
-    if (ev['type'] == 'agent_error') { errorMsg ??= (ev['message']?.toString() ?? 'Cue Agent 返回错误'); settled = true; return; }
+    if (_awaitingAck && !_replaying) {
+      // ack 前帧缓冲重放:assistant delta/全文/状态先存,ack 后按序应用;
+      // 错误帧同过相序也缓冲(ack 永不到时 finish 兜底),不抢先终态。
+      final isAckChat = type == 'chat' && ev['sender']?.toString() == 'user';
+      final isError = type == 'agent_error' ||
+          (type == 'statusUpdate' && ev['agentStatus']?.toString() == 'error');
+      if (!isAckChat && !isError) { _preAck.add(ev); return; }
+    }
+    if (ev['type'] == 'agent_error') {
+      if (_terminalSuccess) return; // settled 吸收迟到错误
+      errorMsg ??= (ev['message']?.toString() ?? 'Cue Agent 返回错误'); settled = true; return;
+    }
     switch (type) {
       case 'chatDelta':
         if (_awaitingAck || stale || beforeAck) return;
@@ -150,15 +174,19 @@ class CueStreamAccumulator {
         if (chunk.isEmpty) return;
         final target = ev['targetEventId']?.toString() ?? '_default';
         seenRunning = true;
-        settled = false;
+        if (!_terminalSuccess) settled = false; // settled 后宽限收 delta 不 unset
         if (!_streams.containsKey(target)) _order.add(target);
         _streams[target] = (_streams[target] ?? '') + chunk;
       case 'chat':
         final sender = ev['sender']?.toString() ?? '';
         if (sender == 'user') {
-          if (ev['id']?.toString() == expectedUserMsgId) {
+          if (ev['id']?.toString() == expectedUserMsgId && !userMsgAcked) {
             userMsgAcked = true;
             _ackTs = ts;
+            final buffered = List.of(_preAck);
+            _preAck.clear();
+            _replaying = true;
+            try { for (final b in buffered) { _pushSingle(b); } } finally { _replaying = false; }
           }
           return;
         }
@@ -168,22 +196,22 @@ class CueStreamAccumulator {
         final content = _extractContent(ev);
         if (content.isNotEmpty) {
           seenRunning = true;
-          settled = false;
+          if (!_terminalSuccess) settled = false; // settled 后宽限收全文不 unset
           // 全文覆盖 delta 流:同文/前缀流删除防双份
           for (final k in _streams.keys.toList()) { if (k != msgId && content.startsWith(_streams[k]!)) { _streams.remove(k); _order.remove(k); } }
           if (!_streams.containsKey(msgId)) _order.add(msgId);
           _streams[msgId] = content;
         }
         final errType = ev['errorType']?.toString().trim() ?? '';
-        if (errType.isNotEmpty) errorMsg ??= 'Cue 响应异常: $errType';
+        if (errType.isNotEmpty && !_terminalSuccess) errorMsg ??= 'Cue 响应异常: $errType';
       case 'statusUpdate':
         if (stale || ev['fromSnapshot'] == true) return;
         final st = ev['agentStatus']?.toString() ?? '';
         if (const {'running', 'thinking', 'working', 'pending'}.contains(st)) {
           seenRunning = true;
-          settled = false;
+          if (!_terminalSuccess) settled = false;
         } else if (st == 'error') {
-          if (beforeAck) return;
+          if (beforeAck || _terminalSuccess) return; // settled 吸收迟到错误状态
           final desc = (ev['description']?.toString() ?? 'Cue 任务运行出错').trim();
           if (desc.isNotEmpty) errorMsg = desc;
           settled = true;
@@ -191,6 +219,29 @@ class CueStreamAccumulator {
           if (beforeAck) return;
           if (seenRunning || userMsgAcked || _streams.isNotEmpty) { settled = true; if (_streams.isNotEmpty && structuredKind == null) errorMsg = null; }
         }
+    }
+  }
+
+  /// 流结束兜底:ack 永不到时只重放缓冲的错误帧定终态
+  /// (delta/全文无 ack 不认,防历史回复冒充本轮)。
+  void finish() {
+    if (userMsgAcked || _preAck.isEmpty) { _preAck.clear(); return; }
+    final buffered = List.of(_preAck);
+    _preAck.clear();
+    _replaying = true;
+    // 临时置 acked 让错误帧过相序,重放后恢复真实 ack 状态。
+    userMsgAcked = true;
+    try {
+      for (final b in buffered) {
+        final t = b['type']?.toString();
+        if (t == 'agent_error' ||
+            (t == 'statusUpdate' && b['agentStatus']?.toString() == 'error')) {
+          _pushSingle(b);
+        }
+      }
+    } finally {
+      _replaying = false;
+      userMsgAcked = false;
     }
   }
 
@@ -238,6 +289,7 @@ abstract final class CueSender {
         for (final frame in (e.details as String).split('\n')) {
           if (frame.isNotEmpty) acc.pushTextFrame(frame, '');
         }
+        acc.finish();
         partial = acc.combinedText;
         if (acc.structuredKind != null) {
           final merged = ChannelFlow.mergeKind(kind, acc.structuredKind!);
@@ -259,6 +311,7 @@ abstract final class CueSender {
     for (final frame in result.frames) {
       acc.pushTextFrame(frame, result.sessionUid);
     }
+    acc.finish();
     final text = acc.combinedText;
     // 部分文本+错误帧(429/风控/封禁):不得当成功掩盖停号,
     // 抛错带部分文本,生产者落盘冷却。
@@ -326,7 +379,7 @@ abstract final class CueSender {
       if (AccountChannelGate.epoch != gateEpoch) {
         throw CueSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
-      try { await store.invalidateManualQuota(account); } catch (_) {}
+      await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
       return result;
     } on CueSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);

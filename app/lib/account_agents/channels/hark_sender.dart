@@ -58,9 +58,12 @@ class _Msg {
   _Msg(this.role, this.content, this.streaming);
   String role;
   String content;
-  bool streaming;
+  // 三态:true=流式中,false=终态,null=服务端未给标记(靠稳定轮数判定)。
+  bool? streaming;
   String pendingDeltas = '';
   bool placeholder = false;
+  // final 吸收:显式终态+非空内容后,迟到 delta/全文/streaming 不再改写。
+  bool isFinal = false;
 }
 
 /// 占位合并:base 与先到 pending 按最大重叠拼接,不重复不丢字。
@@ -122,10 +125,10 @@ abstract final class HarkSender {
     final messages = <String, _Msg>{};
     // 2) 预轮询基线(原版 2 次尝试):基线失败绝不发送——
     // 无基线时旧 assistant 回复会被误认本轮回复(假回复)。
-    final seenFrames = <String>{};
+    final seenFrameCounts = <String, int>{};
     var baselineOk = false;
     for (var i = 0; i < 2 && !baselineOk; i++) { gateStep();
-      baselineOk = await _poll(t, account, cid, managerId, messages, seenFrames: seenFrames, requireSnapshot: true);
+      baselineOk = await _poll(t, account, cid, managerId, messages, seenFrameCounts: seenFrameCounts, requireSnapshot: true);
     }
     if (!baselineOk) {
       throw HarkSendException('Hark 预轮询基线失败,未发送防假回复',
@@ -187,7 +190,7 @@ abstract final class HarkSender {
     while (DateTime.now().isBefore(deadline)) { gateStep();
       var pollOk = false;
       try {
-        pollOk = await _poll(t, account, cid, managerId, messages, submitted: true, seenFrames: seenFrames);
+        pollOk = await _poll(t, account, cid, managerId, messages, submitted: true, seenFrameCounts: seenFrameCounts);
       } on HarkSendException catch (e) {
         // 已提交阶段:auth/429/风控停号如实抛 submitted 落盘冷却,
         // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
@@ -196,11 +199,14 @@ abstract final class HarkSender {
               partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId));
         }
       }
-      final text = _replyText(messages, beforeIds, beforeText, responseId);
+      final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId);
+      // 稳定终态:终态/未知标记稳定 3 轮;streaming=true 标记卡死时
+      // 文本稳定 6 轮也收尾,不等到超时把完整回复降 partial。
+      final needStable = streaming == true ? 6 : 3;
       if (!pollOk) {
         settled = 0; // 畸形/失败轮询不凑 settled
       } else if (text.isNotEmpty && text == lastText) {
-        if (++settled >= 3) return text;
+        if (++settled >= needStable) return text;
       } else {
         settled = 0;
         lastText = text;
@@ -254,7 +260,7 @@ abstract final class HarkSender {
     String managerId,
     Map<String, _Msg> messages, {
     bool submitted = false,
-    Set<String>? seenFrames,
+    Map<String, int>? seenFrameCounts,
     bool requireSnapshot = false,
   }) async {
     final (status, body) = await _get(t, a, '$_api/sync/poll', {
@@ -312,7 +318,12 @@ abstract final class HarkSender {
         if (msgs is List) {
           if (msgs.any((m) => m is! Map || (m['id']?.toString() ?? '').isEmpty || m['role'] is! String)) return false;
         } else if (msgs is Map) {
-          if (msgs.values.any((m) => m is! Map || m['role'] is! String)) return false;
+          // 空 id 复用 map key;非空 id 与 key 不符才算畸形。
+          if (msgs.entries.any((e) => e.value is! Map || (e.value as Map)['role'] is! String ||
+              (((e.value as Map)['id']?.toString().trim() ?? '').isNotEmpty &&
+                  (e.value as Map)['id'].toString().trim() != e.key.toString().trim()))) {
+            return false;
+          }
         } else {
           return false;
         }
@@ -333,7 +344,7 @@ abstract final class HarkSender {
           }
           if (f['isStreaming'] != null && f['isStreaming'] is! bool) return false;
           final val = p['value'] ?? p['message'];
-          if (val is Map && val['id'] != null && val['id'].toString().trim() != pid) return false;
+          if (val is Map && val['id'] != null && val['id'].toString().trim().isNotEmpty && val['id'].toString().trim() != pid) return false; // 空 id 复用 patch id
         }
       } else {
         throw HarkSendException('Hark 未知帧 type', outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.protocolChanged);
@@ -341,17 +352,27 @@ abstract final class HarkSender {
       parsed.add(v);
     }
     if (requireSnapshot && !parsed.any((v) => v['type'] == 'snapshot')) return false;
+    // 整帧重放去重按累计计数:sync/poll 每轮回累计帧表,同帧在
+    // 本轮出现次数超过历史最大次数才应用新增的那几份——合法重复
+    // delta 帧(累计表增长)不误杀,整表重放不双计。
+    final inThisPoll = <String, int>{};
     for (final v in parsed) {
-      // 整帧重放去重(snapshot/patches);帧内合法重复 delta 照常拼接,
-      // 不得按单 patch 内容指纹误杀。
-      if (seenFrames != null && !seenFrames.add(jsonEncode(v))) continue;
+      final key = jsonEncode(v);
+      final occurrence = (inThisPoll[key] = (inThisPoll[key] ?? 0) + 1);
+      if (seenFrameCounts != null && occurrence <= (seenFrameCounts[key] ?? 0)) continue;
       _applyFrame(v, messages);
+    }
+    if (seenFrameCounts != null) {
+      inThisPoll.forEach((k, n) {
+        if (n > (seenFrameCounts[k] ?? 0)) seenFrameCounts[k] = n;
+      });
     }
     return true;
   }
 
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m, {bool baseSeen = false}) {
-    final mid = (m['id']?.toString() ?? id ?? '').trim();
+    final rawId = m['id']?.toString().trim() ?? '';
+    final mid = rawId.isNotEmpty ? rawId : (id ?? '').trim(); // 空 id 复用 key/patch id
     if (mid.isEmpty) return;
     String pickContent() {
       for (final k in ['content', 'text', 'message']) {
@@ -363,6 +384,12 @@ abstract final class HarkSender {
     final incoming = pickContent();
     final prev = messages[mid];
     final roleIn = m['role']?.toString() ?? '';
+    if (prev != null && prev.isFinal) {
+      // final 吸收:snapshot/entry 迟到全文与 streaming 标记一律不改写。
+      if (roleIn.isNotEmpty) prev.role = roleIn;
+      prev.placeholder = false;
+      return;
+    }
     if (prev != null && prev.placeholder && incoming.isEmpty && !baseSeen) {
       if (roleIn.isNotEmpty) prev.role = roleIn;
       return;
@@ -373,31 +400,38 @@ abstract final class HarkSender {
       prev.pendingDeltas = '';
       prev.placeholder = false;
       if (roleIn.isNotEmpty) prev.role = roleIn;
-      if (m['isStreaming'] is bool) prev.streaming = m['isStreaming'] as bool;
+      // final 吸收:占位已终态时 base 的陈旧 streaming=true 不复活;
+      // 未终态才采纳 base 标记,无标记保持三态未知/原值。
+      if (!prev.isFinal && m['isStreaming'] is bool) {
+        prev.streaming = m['isStreaming'] as bool;
+        if (prev.streaming == false && prev.content.trim().isNotEmpty) prev.isFinal = true;
+      }
       return;
     }
     var content = incoming;
     if (prev != null && prev.pendingDeltas.isNotEmpty) {
       content = mergeHarkPlaceholder(incoming, prev.pendingDeltas);
-    } else if (prev != null && !prev.streaming && prev.content.isNotEmpty &&
+    } else if (prev != null && prev.streaming == false && prev.content.isNotEmpty &&
         incoming.isNotEmpty && incoming != prev.content && !incoming.startsWith(prev.content)) {
       content = prev.content; // final 单调不被陈旧 snapshot 回滚
     } else if (prev != null && prev.content.length > incoming.length &&
         (prev.content.startsWith(incoming) || incoming.isEmpty)) {
       content = prev.content;
-    } else if (prev != null && prev.streaming && prev.content.length >= incoming.length &&
+    } else if (prev != null && prev.streaming == true && prev.content.length >= incoming.length &&
         incoming.isNotEmpty && !incoming.startsWith(prev.content)) {
       content = prev.content; // streaming 陈旧 snapshot 不回滚
     }
     final explicitStreaming = m['isStreaming'] is bool ? m['isStreaming'] as bool : null;
     // 完成单调:已 final 且 incoming 未延伸,陈旧 true 不复活。
-    final keepFinal = prev != null && !prev.streaming && prev.content.isNotEmpty &&
+    final keepFinal = prev != null && prev.streaming == false && prev.content.isNotEmpty &&
         !incoming.startsWith(prev.content);
     final msg = _Msg(
       roleIn.isNotEmpty ? roleIn : (prev?.role ?? ''),
       content,
-      keepFinal ? false : (explicitStreaming ?? (prev?.streaming ?? false)),
+      // 三态:无标记且无前值保持 null(未知),不冒充终态。
+      keepFinal ? false : (explicitStreaming ?? prev?.streaming),
     );
+    if (msg.streaming == false && msg.content.trim().isNotEmpty) msg.isFinal = true;
     // pending 已合并进 content;占位在 base 到达后解除。
     messages[mid] = msg;
   }
@@ -435,10 +469,15 @@ abstract final class HarkSender {
                   fields['delta'] is String && (fields['delta'] as String).isNotEmpty ||
                   fields['isStreaming'] is bool;
               if (existing == null && id != null && hasPayload) {
-                existing = _Msg('', '', true)..placeholder = true;
+                existing = _Msg('', '', null)..placeholder = true;
                 messages[id] = existing;
               }
-              if (existing != null) {
+              if (existing != null && existing.isFinal) {
+                // final 吸收:迟到 delta/全文/streaming=true 不改写终态。
+                if (fields['role'] is String && (fields['role'] as String).isNotEmpty) {
+                  existing.role = fields['role'] as String;
+                }
+              } else if (existing != null) {
                 final c = [fields['content'], fields['text'], fields['message']].whereType<String>().where((e) => e.isNotEmpty).firstOrNull;
                 if (c is String && c.isNotEmpty) {
                   if (existing.placeholder) {
@@ -454,7 +493,7 @@ abstract final class HarkSender {
                   final d = fields['delta'] as String;
                   // 终态 delta 重放去重;流式合法重复 delta 照常拼接。
                   final terminalReplay = fields['isStreaming'] == false &&
-                      !existing.streaming && existing.content.isNotEmpty &&
+                      existing.streaming == false && existing.content.isNotEmpty &&
                       existing.content.endsWith(d);
                   if (d.isNotEmpty && !terminalReplay) {
                     if (existing.placeholder) {
@@ -469,10 +508,15 @@ abstract final class HarkSender {
                   existing.role = fields['role'] as String;
                 }
                 if (fields['isStreaming'] is bool) {
-                  // 占位期完成标记也记;已 final 陈旧 true 不复活。
-                  if (!(fields['isStreaming'] == true && !existing.streaming &&
+                  // 占位期完成标记也记;已终态陈旧 true 不复活。
+                  if (!(fields['isStreaming'] == true && existing.streaming == false &&
                       existing.content.isNotEmpty && c == null)) {
                     existing.streaming = fields['isStreaming'] as bool;
+                  }
+                  // delta-only 占位终态:显式 false+非空即 final,
+                  // 不等 entry/role 到达才认(占位标记保留待 base 解除)。
+                  if (existing.streaming == false && existing.content.trim().isNotEmpty) {
+                    existing.isFinal = true;
                   }
                 }
               }
@@ -493,29 +537,36 @@ abstract final class HarkSender {
     return '';
   }
 
-  static String _replyText(
+  /// 回复候选+streaming 三态:文本先回,终态判定由调用方按稳定
+  /// 轮数做(streaming=true 卡死稳定 6 轮、false/未知稳定 3 轮)。
+  static (String, bool?) _replyInfo(
     Map<String, _Msg> messages,
     Set<String> beforeIds,
     Map<String, String> beforeText,
     String responseId,
   ) {
-    // 优先本轮 responseMessageId,其次新 assistant 消息。
     final direct = messages[responseId];
-    if (direct != null && direct.role != 'user') {
-      // direct 存在即独占(role 未知占位也等 entry,不认别端回复)。
-      // 本轮 responseId 已出现只等它,不 fallback 认别的新消息。
-      return (!direct.streaming && direct.content.trim().isNotEmpty && (!direct.placeholder || direct.role == 'assistant')) ? direct.content.trim() : '';
+    if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty &&
+        (!direct.placeholder || direct.isFinal || direct.role == 'assistant')) {
+      return (direct.content.trim(), direct.streaming);
     }
+    // direct 占位未终态不独占:别的新 assistant 终态可先认,
+    // 占位本身留作兜底候选(delta-only 无 entry 靠稳定轮数收尾)。
+    (String, bool?)? streamingCandidate;
     for (final e in messages.entries) {
       final m = e.value;
-      if (m.role != 'assistant' || m.placeholder || m.streaming || m.content.trim().isEmpty) continue;
-      // 只认基线后新 id(基线消息内容变化可能是别端活动,不认);
-      // 内容与旧回复相同不误杀——新 id 本身即本轮证据。
-      if (!beforeIds.contains(e.key)) return m.content.trim();
-      // 基线已有 id(含空/streaming)一律不认:可能是别端续写,
-      // 本轮只认 responseId 或基线后新 id,防旧回复冒充终态。
+      if (beforeIds.contains(e.key) || m.content.trim().isEmpty) continue;
+      // 基线已有 id 一律不认(别端续写防冒充);新 id 本身即本轮证据。
+      final eligible = m.role == 'assistant' || (m.placeholder && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
+      if (!eligible) continue;
+      if (m.streaming != true) return (m.content.trim(), m.streaming);
+      streamingCandidate ??= (m.content.trim(), m.streaming);
     }
-    return '';
+    if (streamingCandidate != null) return streamingCandidate;
+    if (direct != null && direct.role != 'user' && direct.content.trim().isNotEmpty) {
+      return (direct.content.trim(), direct.streaming);
+    }
+    return ('', null);
   }
 
   /// 完整一轮:门/健康/已验证/代理未接线拒绝 -> 抗封选号预留 ->
@@ -563,7 +614,7 @@ abstract final class HarkSender {
       if (AccountChannelGate.epoch != gateEpoch) {
         throw HarkSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
-      try { await store.invalidateManualQuota(account); } catch (_) {}
+      await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
       return result;
     } on HarkSendException catch (e) {
       // 错误生产者:auth/banned->NeedsAuth,429/风控->冷却,协议->停用。

@@ -45,14 +45,23 @@ abstract final class QuotaFetch {
   /// Cue 额度 -> 已用百分比(原 build_cue_quota 口径):
   /// 每日积分 cap>0 按 (cap-rem)/cap;否则周期积分同理;
   /// freeQuota left<=0 已用尽=100,left>0 无百分比(null 不冒充)。
+  /// freeQuota 保守档:left>0 无总盘时按警告档 85% 记(可用但
+  /// 不粘性、不冒充低占用);有总盘按真实比例;left<=0 耗尽。
+  static int? _freeQuotaUsedPercent(Map<String, dynamic> payload) {
+    final fq = _map(payload['freeQuota']);
+    final left = _num(fq, ['leftQuota', 'left_quota']);
+    if (left == null || !left.isFinite) return null;
+    if (left <= 0) return 100;
+    final total = _num(fq, ['totalQuota', 'total_quota', 'maxQuota', 'max_quota']);
+    if (total != null && total > 0 && left <= total) {
+      return (((total - left) / total) * 100).round().clamp(0, 100);
+    }
+    return AntiBanPolicy.quotaWarnPercent;
+  }
+
   static int? parseCueUsedPercent(Map<String, dynamic> payload) {
     final credits = _map(payload['credits']);
-    if (credits.isEmpty) {
-      final fq = _map(payload['freeQuota']);
-      final left = _num(fq, ['leftQuota', 'left_quota']);
-      if (left == null) return null;
-      return left <= 0 ? 100 : null;
-    }
+    if (credits.isEmpty) return _freeQuotaUsedPercent(payload);
     final capDaily = _num(credits, ['maxRefreshCredits', 'max_refresh_credits']) ?? 0;
     if (capDaily > 0) {
       final remRaw = _num(credits, ['refreshCredits', 'refresh_credits']);
@@ -72,7 +81,7 @@ abstract final class QuotaFetch {
       if (total < 0 || total > periodic) return null;
       return (((periodic - total) / periodic) * 100).round().clamp(0, 100);
     }
-    return null;
+    return _freeQuotaUsedPercent(payload);
   }
 
   /// 小豆额度 -> 已用百分比(原 parse_quota_summary 口径):
@@ -146,17 +155,42 @@ abstract final class QuotaFetch {
       return running.then((_) => syncQuota(store, account, transport: transport, nowMs: nowMs),
           onError: (_) => syncQuota(store, account, transport: transport, nowMs: nowMs));
     }
-    if (!AntiBanPolicy.beginQuotaFetch(account.id)) {
-      return Future.error(StateError('额度抓取同账号并发拒绝'));
+    if (!AntiBanPolicy.beginQuotaFetch(account.id, channel: account.channel)) {
+      return Future.error(StateError('额度抓取同账号/同渠道并发拒绝'));
     }
-    final future = _syncQuota(store, account, transport: transport, nowMs: nowMs);
+    final Future<int?> future;
+    try {
+      future = _syncQuota(store, account, transport: transport, nowMs: nowMs);
+    } catch (_) {
+      AntiBanPolicy.endQuotaFetch(account.id); // 同步抛清锁,不留渠道/账号锁
+      rethrow;
+    }
     _inFlight[account.id] = future;
     _inFlightSnap[account.id] = snap;
     return future.whenComplete(() {
-      _inFlight.remove(account.id);
-      _inFlightSnap.remove(account.id);
+      if (identical(_inFlight[account.id], future)) {
+        _inFlight.remove(account.id);
+        _inFlightSnap.remove(account.id);
+      }
       AntiBanPolicy.endQuotaFetch(account.id);
     });
+  }
+
+  /// dispatch 前额度未知自动同步:cue/小豆 quotaUnknown 时先
+  /// syncQuota,调用方随后重读账号重 resolve;非未知/不支持
+  /// 渠道直接返回 false 不抓。同步失败向上抛,由调用方决定
+  /// 是否继续 resolve(未知仍会被选号排除)。
+  static Future<bool> ensureQuotaForDispatch(
+    AccountStore store,
+    AccountRecord account, {
+    QuotaTransport? transport,
+    int? nowMs,
+  }) async {
+    if (!supports(account.channel)) return false;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (AntiBanPolicy.health(account, now) != AccountHealth.quotaUnknown) return false;
+    await syncQuota(store, account, transport: transport, nowMs: nowMs);
+    return true;
   }
 
   static Future<void> _clearQuota(AccountStore store, AccountRecord stored, int now) async {
@@ -176,6 +210,7 @@ abstract final class QuotaFetch {
     QuotaTransport? transport,
     int? nowMs,
   }) async {
+    final epoch0 = AccountChannelGate.epoch;
     if (!supports(account.channel)) return null;
     final stored = (await store.list()).where((a) => a.id == account.id).firstOrNull;
     if (stored == null || stored.channel != account.channel) {
@@ -210,6 +245,10 @@ abstract final class QuotaFetch {
       if (stored.quotaStale(now)) { await _clearQuota(store, stored, now); return null; }
       return stored.quotaUsedPercent;
     }
+    if (AccountChannelGate.epoch != epoch0) {
+      await _clearQuota(store, stored, now);
+      throw StateError('额度抓取前渠道门翻转,已清额度');
+    }
     final expectedStamp = stored.quotaUpdatedMs;
     final t = transport ?? AccountProfileStoreBridge.quotaFetch;
     final String json;
@@ -227,8 +266,9 @@ abstract final class QuotaFetch {
       rethrow;
     }
     _lastFetchMs[stored.id] = now;
-    // 完成复查:门/auth/冷却/隔离中途变化则不落盘旧结果并清旧额度。
-    if (!AccountChannelGate.allows(stored.channel)) {
+    // 完成复查:门 epoch 翻转(关后重开也算)/auth/冷却/隔离中途
+    // 变化则不落盘旧结果并清旧额度。
+    if (!AccountChannelGate.allows(stored.channel) || AccountChannelGate.epoch != epoch0) {
       await _clearQuota(store, stored, now);
       throw StateError('额度抓取期间渠道门关闭,结果丢弃已清额度');
     }

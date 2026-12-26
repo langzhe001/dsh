@@ -19,6 +19,34 @@ import '../vault/account_vault.dart';
 
 enum ProfileExistence { bound, absent, unboundOrMismatch }
 
+/// DOM 选择器单源:dom_sender generic 适配器与原生下发共用同一集,
+/// 原生在同源 iframe 文档内同样套用(跨源 iframe 不可达,如实失败)。
+const domComposerSelectors = [
+  'textarea',
+  '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  'div[contenteditable]',
+  '[role="textbox"]',
+];
+const domSendButtonSelectors = [
+  'button[data-testid*="send" i]',
+  'button[data-testid*="submit" i]',
+  'button[aria-label*="Send" i]',
+  'button[aria-label*="发送"]',
+  'button[type="submit"]',
+];
+const domStopButtonSelectors = [
+  'button[aria-label*="Stop" i]',
+  'button[aria-label*="停止"]',
+  'button[data-testid*="stop" i]',
+  '[aria-busy="true"]',
+];
+const domAssistantSelectors = [
+  '[data-message-author-role="assistant"]',
+  '[data-role="assistant"]',
+  '[data-testid*="assistant" i]',
+];
+
 abstract final class AccountProfileStoreBridge {
   static int get _gateEpoch => Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
   static const _channel = MethodChannel('dsh/account_profiles');
@@ -176,10 +204,17 @@ abstract final class AccountProfileStoreBridge {
     final uri = Uri.tryParse(url);
     final host = uri?.host.toLowerCase() ?? '';
     final inDomain = descriptor.cookieDomains.any((d) => host == d); // 精确主机,子域通配不认
+    // custom origin 带非 443 端口合法:捕获 URL 端口与登录 origin
+    // 一致即放行,不把带端口站点堵死在 capture。
+    final loginUri = Uri.tryParse(descriptor.loginUrl);
+    final portOk = uri == null ||
+        !uri.hasPort ||
+        uri.port == 443 ||
+        (loginUri != null && loginUri.hasPort && uri.port == loginUri.port);
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.userInfo.isNotEmpty ||
-        (uri.hasPort && uri.port != 443) ||
+        !portOk ||
         !inDomain) {
       throw StateError('COOKIE_URL_DOMAIN_MISMATCH');
     }
@@ -343,7 +378,6 @@ abstract final class AccountProfileStoreBridge {
     if (descriptor == null || descriptor.loginUrl.isEmpty || descriptor.authHosts.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
-    // 选择器单源在 dom_sender genericDomAdapter;此处内联同集避免循环 import。
     final r = await _channel.invokeMethod<String>('domSend', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
@@ -351,24 +385,10 @@ abstract final class AccountProfileStoreBridge {
       'loginUrl': descriptor.loginUrl,
       'allowedHosts': descriptor.authHosts,
       'prompt': prompt,
-      'composerSelectors': const ['textarea', '[contenteditable="true"]', '[role="textbox"]'],
-      'sendButtonSelectors': const [
-        'button[data-testid*="send" i]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="发送"]',
-        'button[type="submit"]',
-      ],
-      'stopButtonSelectors': const [
-        'button[aria-label*="Stop" i]',
-        'button[aria-label*="停止"]',
-        'button[data-testid*="stop" i]',
-        '[aria-busy="true"]',
-      ],
-      'assistantSelectors': const [
-        '[data-message-author-role="assistant"]',
-        '[data-role="assistant"]',
-        '[data-testid*="assistant" i]',
-      ],
+      'composerSelectors': domComposerSelectors,
+      'sendButtonSelectors': domSendButtonSelectors,
+      'stopButtonSelectors': domStopButtonSelectors,
+      'assistantSelectors': domAssistantSelectors,
     });
     if (r == null) throw StateError('DOM_NATIVE_NO_RESPONSE');
     return r;

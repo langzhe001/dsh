@@ -190,7 +190,15 @@ class XiaodouSseAccumulator {
 
   void pushEvent(String eventName, String rawData) {
     final ev = eventName.trim();
-    if (finished && ev != 'SSE_REPLY_END') return; // 终态吸收
+    // END 后宽限:全文通知与错误帧仍收(END 常先于 FULL_MSG 到达);
+    // 其余增量帧终态吸收,不再拼接改写。
+    if (finished &&
+        ev != 'SSE_REPLY_END' &&
+        ev != 'FULL_MSG_NOTIFY' &&
+        ev != 'STREAM_ERROR' &&
+        ev != 'gateway-error') {
+      return;
+    }
     final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (ev == 'SSE_REPLY_END') {
       finished = true;
@@ -301,19 +309,44 @@ String? findXiaodouReplyInRecent(
   String? conversationId,
   required int startedSec,
 }) {
+  int userType(Map<String, dynamic> m) =>
+      (m['user_type'] is num ? (m['user_type'] as num).toInt() : int.tryParse('${m['user_type'] ?? ''}')) ?? -1;
+  int createTime(Map<String, dynamic> m) =>
+      (m['create_time'] is num ? (m['create_time'] as num).toInt() : int.tryParse('${m['create_time'] ?? ''}')) ?? 0;
+  final indexed = [for (var i = 0; i < messages.length; i++) (i, messages[i])];
+  // qid 精确匹配优先且独占:命中时只认该轮,cid 不符也不误杀
+  // (会话 id 可能已轮换);无 qid 命中才回退时间窗+cid 过滤。
+  final qidMatched = [
+    for (final e in indexed)
+      if (userType(e.$2) == 2 &&
+          questionId != null &&
+          questionId.isNotEmpty &&
+          (e.$2['reply_id']?.toString() ?? '') == questionId)
+        e,
+  ];
+  final pool = qidMatched.isNotEmpty
+      ? qidMatched
+      : [
+          for (final e in indexed)
+            if (userType(e.$2) == 2 &&
+                createTime(e.$2) >= startedSec - 2 &&
+                (conversationId == null ||
+                    conversationId.isEmpty ||
+                    (e.$2['conversation_id']?.toString().trim() ?? '').isEmpty ||
+                    e.$2['conversation_id'].toString().trim() == conversationId))
+              e,
+        ];
+  // 排序:create_time 升序(同刻保持原序),recent 列表常倒序下发,
+  // 不排序拼接会把回复段落颠倒。
+  pool.sort((a, b) {
+    final d = createTime(a.$2).compareTo(createTime(b.$2));
+    return d != 0 ? d : a.$1.compareTo(b.$1);
+  });
   var merged = '';
-  for (final msg in messages) {
-    if ((msg['user_type'] is num ? (msg['user_type'] as num).toInt() : int.tryParse('${msg['user_type'] ?? ''}')) != 2) continue;
-    final cid = msg['conversation_id']?.toString().trim() ?? '';
-    if (conversationId != null && conversationId.isNotEmpty && cid.isNotEmpty && cid != conversationId) continue;
-    final replyId = msg['reply_id']?.toString() ?? '';
-    final createTime = (msg['create_time'] is num ? (msg['create_time'] as num).toInt() : int.tryParse('${msg['create_time'] ?? ''}')) ?? 0;
-    final matchesQid = questionId != null && questionId.isNotEmpty && replyId == questionId;
-    // qid 优先,无匹配回退 create_time 窗口(reply_id 缺失不全杀)。
-    if (!matchesQid && createTime < startedSec - 2) continue;
-    final txt = XiaodouSseAccumulator.extractMessageText(msg).trim();
-    if (txt.isEmpty || merged.contains(txt)) continue;
-    merged = merged.isEmpty ? txt : (txt.contains(merged) ? txt : '$merged\n\n$txt');
+  for (final e in pool) {
+    final txt = XiaodouSseAccumulator.extractMessageText(e.$2).trim();
+    if (txt.isEmpty || merged == txt) continue;
+    merged = merged.isEmpty ? txt : (txt.startsWith(merged) ? txt : '$merged\n\n$txt');
   }
   return merged.isEmpty ? null : merged;
 }
@@ -359,7 +392,13 @@ abstract final class XiaodouSender {
         }
       }
       if (s.contains('XIAODOU_NEEDS_AUTH')) {
-        throw XiaodouSendException('小豆登录已失效', outcome: partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth, partialText: partial);
+        // auth 只定 kind,三态由阶段前缀/部分文本定:无相序证据
+        // 不得误判未提交(会放行重发),按 unknown 停。
+        throw XiaodouSendException('小豆登录已失效',
+            outcome: s.contains('PRE_') && partial.isEmpty
+                ? TurnOutcome.notSubmitted
+                : (s.contains('POST_') || partial.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.unknown),
+            kind: ChannelErrorKind.auth, partialText: partial);
       }
       if (s.contains('PRE_')) {
         throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind, partialText: partial);
@@ -374,8 +413,9 @@ abstract final class XiaodouSender {
       acc.pushEvent(ev, data);
     }
     if (acc.errorCode == 710012001 || acc.errorCode == 710012002) {
+      // SSE 已开流收到 auth 码=已提交,auth 只定 kind 不降三态。
       throw XiaodouSendException('小豆登录态已失效 (${acc.errorCode})',
-          outcome: acc.combinedText.isNotEmpty ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
+          outcome: TurnOutcome.submitted,
           kind: ChannelErrorKind.auth, partialText: acc.combinedText);
     }
     // 部分文本+429/风控错误码:先抛停号类,不当成功掩盖冷却。
@@ -397,7 +437,10 @@ abstract final class XiaodouSender {
     if (text.isEmpty || !acc.finished) {
       final poll = pollTransport ?? AccountProfileStoreBridge.xiaodouRecent;
       var prevFound = '';
-      for (var i = 0; i < 6 && (text.isEmpty || !acc.finished); i++) {
+      // 末轮确认:第 6 轮首次找到完整文本时多给确认轮(上限 8),
+      // 不因确认轮数耗尽把已找到的全文误判截断。
+      for (var i = 0; i < 8 && !pollCompleted && (text.isEmpty || !acc.finished || prevFound.isNotEmpty); i++) {
+        if (i >= 6 && prevFound.isEmpty) break;
         if (pollDelay > Duration.zero) await Future<void>.delayed(pollDelay);
         try {
           final messages = await poll(account, limit: 12);
@@ -488,7 +531,7 @@ abstract final class XiaodouSender {
       if (AccountChannelGate.epoch != gateEpoch) {
         throw XiaodouSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
-      try { await store.invalidateManualQuota(account); } catch (_) {}
+      await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
       return result;
     } on XiaodouSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);

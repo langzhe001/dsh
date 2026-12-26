@@ -71,28 +71,72 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun bindings() = appContext.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
-    private val gateCtx = ThreadLocal<Pair<String, Long>>()
-    private fun setGateCtx(call: MethodCall, channel: String) {
+
+    // 门上下文显式 val 传递:ThreadLocal 只作同线程网络步的便利,
+    // 跨线程回调(WebView shouldInterceptRequest 在 IO 线程)必须
+    // 闭包捕获 val 传入,否则 ThreadLocal 为空全拦/误判。
+    // custom 另带精确 origin,逐 origin opt-in 原生复查。
+    private data class GateCtx(val channel: String, val epoch: Long, val origin: String? = null)
+
+    private val gateCtx = ThreadLocal<GateCtx>()
+    private fun setGateCtx(call: MethodCall, channel: String, origin: String? = null): GateCtx {
         val epoch = (call.argument<Number>("gateEpoch"))?.toLong() ?: -1L
-        gateCtx.set(channel to epoch)
+        val ctx = GateCtx(channel, epoch, origin)
+        gateCtx.set(ctx)
+        return ctx
     }
-    // 门原生步:每网络步前读 Dart gate prefs 复查 master/channel/epoch。
-    private fun requireGate(submitted: Boolean = false) {
-        val ctx = gateCtx.get() ?: throw IllegalStateException(if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+
+    private fun originOf(url: String?): String? {
+        val uri = try { URI(url ?: "") } catch (e: Exception) { return null }
+        val host = uri.host?.lowercase() ?: return null
+        if (uri.scheme != "https" || uri.userInfo != null) return null
+        return if (uri.port == -1 || uri.port == 443) "https://$host" else "https://$host:${uri.port}"
+    }
+
+    // 门原生步:每网络步前读 Dart gate prefs 复查
+    // master/confirmed/channel/epoch,custom 再查 customOrigins
+    // 精确 origin(渠道开不等于任意站点开)。
+    private fun requireGate(submitted: Boolean = false, ctx: GateCtx? = gateCtx.get()) {
+        val closed = if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"
+        if (ctx == null) throw IllegalStateException(closed)
         try {
             val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            val raw = prefs.getString("flutter.account_agents.gate.v2", null) ?: throw IllegalStateException("gate missing")
+            val raw = prefs.getString("flutter.account_agents.gate.v2", null)
+                ?: throw IllegalStateException(closed)
             val o = org.json.JSONObject(raw)
             val channels = o.optJSONArray("channels")
-            var open = o.opt("master") == true && o.opt("confirmed") == true && o.has("epoch") && o.optLong("epoch", -1) >= 0 && o.optLong("epoch", -1) == ctx.second && ctx.second >= 0
+            var open = o.opt("master") == true && o.opt("confirmed") == true && o.has("epoch") &&
+                o.optLong("epoch", -1) >= 0 && o.optLong("epoch", -1) == ctx.epoch && ctx.epoch >= 0
             if (open) {
                 open = false
-                if (channels != null) for (i in 0 until channels.length()) if (channels.optString(i) == ctx.first) open = true
+                if (channels != null) {
+                    for (i in 0 until channels.length()) if (channels.optString(i) == ctx.channel) open = true
+                }
             }
-            if (!open) throw IllegalStateException(if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
-        } catch (e: IllegalStateException) { throw e } catch (e: Exception) {
-            throw IllegalStateException(if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+            if (open && ctx.channel == "custom") {
+                open = false
+                val origins = o.optJSONArray("customOrigins")
+                if (ctx.origin != null && origins != null) {
+                    for (i in 0 until origins.length()) if (origins.optString(i) == ctx.origin) open = true
+                }
+            }
+            if (!open) throw IllegalStateException(closed)
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException(closed)
         }
+    }
+
+    // 已提交后任何 PRE_ 一律升 POST_(门关/结构停/协议停同理),
+    // 防 Dart 按 PRE_ 判未提交而重发;未提交的 POST_(未知受理)
+    // 不降级。GATE_CLOSED 按 submitted 定阶段。
+    private fun stageCode(msg: String, submitted: Boolean, fallbackPre: String, fallbackPost: String): String = when {
+        msg.contains("GATE_CLOSED") -> if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"
+        submitted && msg.startsWith("PRE_") -> "POST_" + msg.removePrefix("PRE_")
+        msg.startsWith("PRE_") || msg.startsWith("POST_") -> msg
+        submitted -> fallbackPost
+        else -> fallbackPre
     }
     private fun cookieVault() = appContext.getSharedPreferences("account_cookie_vault", Context.MODE_PRIVATE)
 
@@ -324,7 +368,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             val uri = try { URI(url) } catch (e: Exception) { return result.error("BAD_URL", null, null) }
                             val host = uri.host?.lowercase() ?: return result.error("BAD_URL", null, null)
-                            if (uri.scheme != "https" || uri.userInfo != null || isPrivateHost(host) || (uri.port != -1 && uri.port != 443) || bound.domains.none { host == it }) {
+                            // 原生查门(含 custom 精确 origin):门关零捕获,
+                            // 不读 profile cookie、不落盘。custom 允许
+                            // opt-in origin 的非 443 端口,否则死路。
+                            try {
+                                requireGate(false, setGateCtx(call, channel, originOf(url)))
+                            } catch (e: Exception) {
+                                return result.error("PRE_GATE_CLOSED", channel, null)
+                            }
+                            val portOk = if (channel == "custom") {
+                                uri.port == -1 || uri.port in 1..65535
+                            } else {
+                                uri.port == -1 || uri.port == 443
+                            }
+                            if (uri.scheme != "https" || uri.userInfo != null || isPrivateHost(host) || !portOk || bound.domains.none { host == it }) {
                                 return result.error("COOKIE_DOMAIN_MISMATCH", host, null)
                             }
                             val profile = store.getProfile(name)
@@ -368,7 +425,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "hark" -> setOf("better-auth.session_token", "__secure-better-auth.session_token")
             "muse" -> setOf("session", "session_id", "sessionid", "auth_session", "muse_session", "__secure-session", "__host-session")
             "instinct" -> setOf("session", "session_id", "sessionid", "auth_session", "__secure-session", "__host-session")
-            "custom" -> setOf("session", "session_id", "sessionid", "auth_session", "auth_token", "access_token", "__secure-session", "__host-session")
+            // custom 站点会话名未知:认常见框架精确名(仍精确匹配+
+            // 值核实),否则多数自建站捕获恒空成死路。
+            "custom" -> setOf(
+                "session", "session_id", "sessionid", "auth_session", "auth_token", "access_token",
+                "__secure-session", "__host-session", "connect.sid", "PHPSESSID", "JSESSIONID",
+                "ASP.NET_SessionId", "laravel_session", "_session", "session_token", "authjs.session-token",
+                "__Secure-authjs.session-token", "next-auth.session-token", "__Secure-next-auth.session-token",
+                "better-auth.session_token", "__Secure-better-auth.session_token",
+            )
             else -> emptySet()
         }
         return names.any { it in exact }
@@ -419,7 +484,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("HARK_NEEDS_AUTH", null, null)
             return
         }
-        thread { setGateCtx(call, "hark"); try { requireGate(method == "POST");
+        thread { setGateCtx(call, "hark")
+            val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
+            try { requireGate();
                 val qs = query.entries.joinToString("&") { (k, v) ->
                     URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
                 }
@@ -436,6 +503,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (method == "POST") {
                     conn.doOutput = true
                     conn.setRequestProperty("Content-Type", "application/json")
+                }
+                // TOCTOU:显式 connect 后、write/response 前复查门,
+                // 关门零请求字节出网(cookie 头亦未发)。
+                conn.connect()
+                requireGate()
+                if (method == "POST") {
+                    submitted.set(true)
                     conn.outputStream.use { it.write((body ?: "{}").toByteArray(Charsets.UTF_8)) }
                 }
                 val status = conn.responseCode
@@ -447,8 +521,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     result.success(mapOf("status" to status, "body" to text))
                 }
             } catch (e: Exception) {
+                // 门关码透传不吞进 network;阶段按 submitted 定。
+                val msg = e.message ?: e.javaClass.simpleName
+                val code = stageCode(msg, submitted.get(), "HARK_NETWORK", "POST_HARK_NETWORK")
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    result.error("HARK_NETWORK", e.javaClass.simpleName, null)
+                    result.error(code, msg, null)
                 }
             }
         }
@@ -476,6 +553,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("Accept", accept)
         conn.setRequestProperty("User-Agent", XIAODOU_UA)
         conn.setRequestProperty("agw-js-conv", "str")
+        conn.connect()
+        requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
         val stream = if (status in 200..299) conn.inputStream else conn.errorStream
@@ -590,7 +669,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    result.error(if (msg.contains("XIAODOU_NEEDS_AUTH")) "XIAODOU_NEEDS_AUTH" else "PRE_XIAODOU_RECENT_FAILED", msg, null)
+                    result.error(when {
+                        msg.contains("XIAODOU_NEEDS_AUTH") -> "XIAODOU_NEEDS_AUTH"
+                        msg.contains("GATE_CLOSED") -> "PRE_GATE_CLOSED"
+                        else -> "PRE_XIAODOU_RECENT_FAILED"
+                    }, msg, null)
                 }
             }
         }
@@ -628,7 +711,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
         val cookie = bound.second
         thread { setGateCtx(call, "xiaodou");
-            var submitted = false
+            val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
             val events = mutableListOf<List<String>>()
             try {
                 val snap = xiaodouPullRecent(cookie, 10)
@@ -700,13 +783,18 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 conn.setRequestProperty("Accept", "text/event-stream")
                 conn.setRequestProperty("User-Agent", XIAODOU_UA)
                 conn.setRequestProperty("agw-js-conv", "str")
-                submitted = true
+                conn.connect()
+                requireGate() // TOCTOU:connect 后 write 前复查,未提交阶段
+                submitted.set(true)
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val status = conn.responseCode
                 if (status !in 200..299) {
                     val err = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(8192) } ?: ""
                     conn.disconnect()
-                    structuredStop(status, err, "XIAODOU")?.let { throw IllegalStateException(it) }
+                    // 已提交:structuredStop 的 PRE_ 升 POST_,不冒充未提交。
+                    structuredStop(status, err, "XIAODOU")?.let {
+                        throw IllegalStateException(stageCode(it, true, it, it))
+                    }
                     if (status in 300..399) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
                     // 408/409/425 可能已受理=unknown;其余4xx明确拒绝,5xx未知。
                     throw IllegalStateException(if (status in setOf(408,409,425) || status >= 500) "POST_XIAODOU_HTTP_$status" else "PRE_XIAODOU_HTTP_$status")
@@ -743,12 +831,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
-                val code = when {
-                    msg.contains("XIAODOU_NEEDS_AUTH") -> "XIAODOU_NEEDS_AUTH"
-                    msg.startsWith("PRE_") || msg.startsWith("POST_") -> msg
-                    submitted -> "POST_XIAODOU_FAILED"
-                    else -> "PRE_XIAODOU_FAILED"
-                }
+                val code = if (msg.contains("XIAODOU_NEEDS_AUTH")) "XIAODOU_NEEDS_AUTH"
+                    else stageCode(msg, submitted.get(), "PRE_XIAODOU_FAILED", "POST_XIAODOU_FAILED")
                 val partial = events.joinToString("\n") { it.joinToString("\t") }.take(20000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, partial)
@@ -792,6 +876,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("x-client-type", "web")
         conn.setRequestProperty("x-client-locale", "zh-CN")
         conn.setRequestProperty("x-client-id", java.util.UUID.randomUUID().toString())
+        conn.connect()
+        requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
         val stream = if (status in 200..299) conn.inputStream else conn.errorStream
@@ -808,6 +894,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private val random = java.security.SecureRandom()
 
         init {
+            gateCheck() // 构造第一行查门:关门不连、不发 cookie
             socket = AccountProfilePlugin.verifiedTlsSocket("api.manus.im")
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
@@ -821,6 +908,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "Sec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n" +
                 "Cookie: $cookie\r\nOrigin: https://cue.im\r\nUser-Agent: $CUE_UA\r\n" +
                 "x-client-id: ${java.util.UUID.randomUUID()}\r\n\r\n"
+            gateCheck() // 写升级请求(含 cookie)前再查
             output.write(req.toByteArray(Charsets.UTF_8))
             output.flush()
             val head = StringBuilder()
@@ -1006,6 +1094,93 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // Cue RPC 停判:非2xx/auth/风险 payload 一律停,绝不第二 RPC 续撞。
     private fun cueRpcStop(status: Int, body: String, prefix: String): String? = structuredStop(status, body, prefix)
 
+    // Cue 帧结构解析:join 只认明确 ack 结构(回显 join id,或
+    // join/joined 类型+本会话 id),子串含 sessionUid/join 不算;
+    // stopped 只认本轮 ack(user chat id=msgId)/running 之后。
+    private fun cueFramePayload(t: String): Any? {
+        val start = t.indexOf('[')
+        if (start < 0) return null
+        return try { org.json.JSONArray(t.substring(start)) } catch (e: Exception) { null }
+    }
+
+    private fun cueJoinAck(t: String, joinId: String, sessionUid: String): Boolean {
+        val arr = cueFramePayload(t) as? org.json.JSONArray ?: return false
+        if (t.startsWith("42") && (arr.length() < 2 || arr.optString(0) != "message")) return false
+        var found = false
+        fun walk(v: Any?, depth: Int) {
+            if (found || depth > 8) return
+            when (v) {
+                is org.json.JSONObject -> {
+                    val type = v.optString("type").lowercase()
+                    val sid = v.optString("sessionId").ifEmpty { v.optString("sessionUid") }
+                    val sessionOk = sid == sessionUid
+                    if ((v.optString("id") == joinId && (type.contains("join") || sessionOk)) ||
+                        (sessionOk && type in setOf(
+                            "join_session_ack", "session_joined", "joined", "join_ack", "join_session",
+                        )) ||
+                        (sessionOk && v.optBoolean("joined"))
+                    ) {
+                        found = true
+                        return
+                    }
+                    val keys = v.keys()
+                    while (keys.hasNext()) walk(v.opt(keys.next()), depth + 1)
+                }
+                is org.json.JSONArray -> for (i in 0 until v.length()) walk(v.opt(i), depth + 1)
+            }
+        }
+        walk(arr, 0)
+        return found
+    }
+
+    /** 返回 (本轮ack, running, stopped/error)。陈旧/快照/异会话帧不计。 */
+    private fun cueFrameSignals(
+        t: String,
+        msgId: String,
+        sessionUid: String,
+        sentAtMs: Long,
+    ): Triple<Boolean, Boolean, Boolean> {
+        val arr = cueFramePayload(t) as? org.json.JSONArray
+            ?: return Triple(false, false, false)
+        if (arr.length() < 2 || arr.optString(0) != "message") return Triple(false, false, false)
+        var ack = false
+        var running = false
+        var terminal = false
+        fun walk(v: Any?, depth: Int) {
+            if (depth > 8) return
+            when (v) {
+                is org.json.JSONObject -> {
+                    val sid = v.optString("sessionId")
+                    if (sid.isNotEmpty() && sid != sessionUid) return
+                    if (v.optString("id") == msgId && v.optString("sender") == "user") ack = true
+                    val tsRaw = v.opt("timestamp")
+                    val ts = when (tsRaw) {
+                        is Number -> tsRaw.toLong()
+                        is String -> tsRaw.toLongOrNull()
+                        else -> null
+                    }
+                    val stale = ts != null && ts < sentAtMs - 2000
+                    if (!stale && !v.optBoolean("fromSnapshot")) {
+                        when (v.optString("agentStatus").lowercase()) {
+                            "running", "thinking", "working", "pending" -> running = true
+                            "stopped", "error" -> terminal = true
+                        }
+                        if (v.optString("type") == "chatDelta" &&
+                            v.optString("sender").ifEmpty { "assistant" } == "assistant"
+                        ) {
+                            running = true
+                        }
+                    }
+                    val keys = v.keys()
+                    while (keys.hasNext()) walk(v.opt(keys.next()), depth + 1)
+                }
+                is org.json.JSONArray -> for (i in 0 until v.length()) walk(v.opt(i), depth + 1)
+            }
+        }
+        walk(arr.opt(1), 0)
+        return Triple(ack, running, terminal)
+    }
+
     private fun cueSend(call: MethodCall, result: MethodChannel.Result) {
         val profileId = call.argument<String>("profileId")
         val accountId = call.argument<String>("accountId")
@@ -1030,7 +1205,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
         thread { setGateCtx(call, "cue");
-            var submitted = false
+            val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
             val frames = mutableListOf<String>()
             var ws: CueWs? = null
             try {
@@ -1064,31 +1239,38 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 if (sessionUid.isNullOrEmpty()) throw IllegalStateException("PRE_CUE_NO_SESSION")
                 // 2) WS:open -> CONNECT{token} -> join_session。
-                ws = CueWs(cookie, timezone) { requireGate() }
+                ws = CueWs(cookie, timezone) { requireGate(submitted.get()) }
+                ws.setTimeoutMs(5000) // 建后即设,open/ack 截止才生效
                 val openDeadline = System.currentTimeMillis() + 10000
                 while (true) {
                     if (System.currentTimeMillis() > openDeadline) throw IllegalStateException("PRE_CUE_WS_OPEN_TIMEOUT")
-                    val t = ws.readText() ?: throw IllegalStateException("PRE_CUE_WS_CLOSED")
+                    val t = try { ws.readText() } catch (e: java.net.SocketTimeoutException) { continue }
+                        ?: throw IllegalStateException("PRE_CUE_WS_CLOSED")
                     if (t == "2") ws.sendText("3") else if (t.startsWith("0")) break
+                    else if (t.startsWith("42")) frames.add(t)
                 }
                 ws.sendText(if (token.isNullOrEmpty()) "40" else "40" + org.json.JSONObject().put("token", token).toString())
                 val ackDeadline = System.currentTimeMillis() + 10000
                 while (true) {
                     if (System.currentTimeMillis() > ackDeadline) throw IllegalStateException("PRE_CUE_WS_ACK_TIMEOUT")
-                    val t = ws.readText() ?: throw IllegalStateException("PRE_CUE_WS_CLOSED")
+                    val t = try { ws.readText() } catch (e: java.net.SocketTimeoutException) { continue }
+                        ?: throw IllegalStateException("PRE_CUE_WS_CLOSED")
                     if (t == "2") {
                         ws.sendText("3")
                     } else if (t.startsWith("44")) {
                         throw IllegalStateException("CUE_NEEDS_AUTH")
                     } else if (t.startsWith("40")) {
                         break
+                    } else if (t.startsWith("42")) {
+                        frames.add(t)
                     }
                 }
+                val joinId = cueId22()
                 val join = org.json.JSONArray()
                     .put("message")
                     .put(
                         org.json.JSONObject()
-                            .put("id", cueId22())
+                            .put("id", joinId)
                             .put("type", "join_session")
                             .put("sessionId", sessionUid)
                             .put("lastMessageId", "new_session")
@@ -1097,7 +1279,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     )
                 requireGate()
                 ws.sendText("42$join")
-                // join 确认:等含 sessionUid/join 的帧或 43 ack,未确认不提交
+                // join 确认:只认明确 ack 结构;期间帧一律入列不丢,
+                // 未确认不提交(历史帧含 sessionUid 不算 joined)。
                 val joinDeadline = System.currentTimeMillis() + 10000
                 var joined = false
                 ws.setTimeoutMs(5000)
@@ -1105,8 +1288,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val t = try { ws.readText() } catch (e: java.net.SocketTimeoutException) { continue } ?: break
                     if (t == "2") { ws.sendText("3"); continue }
                     if (t.startsWith("44")) throw IllegalStateException("CUE_NEEDS_AUTH")
-                    if (t.startsWith("43") || (t.startsWith("42") && (t.contains(sessionUid!!) || t.contains("join")))) joined = true
-                    else if (t.startsWith("42")) frames.add(t)
+                    if (t.startsWith("42") || t.startsWith("43")) frames.add(t)
+                    if (cueJoinAck(t, joinId, sessionUid!!)) joined = true
                 }
                 if (!joined) throw IllegalStateException("PRE_CUE_JOIN_UNCONFIRMED")
                 // 3) user_message:写出即提交,此后失败一律 POST_。
@@ -1122,14 +1305,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             .put("messageType", "text")
                             .put("content", prompt),
                     )
-                submitted = true
                 requireGate()
+                submitted.set(true)
                 ws.sendText("42$userMsg")
                 // 4) 收帧:settled 标记后 800ms 宽限;90s 无活动或 600s 上限收尾。
                 var totalBytes = 0
                 val totalDeadline = System.currentTimeMillis() + 600000
                 var lastActivity = System.currentTimeMillis()
                 var settleAt: Long? = null
+                var sawAckOrRunning = false
                 ws.setTimeoutMs(5000)
                 while (System.currentTimeMillis() < totalDeadline) {
                     val now = System.currentTimeMillis()
@@ -1150,7 +1334,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         frames.add(t)
                         totalBytes += t.length
                         if (totalBytes > 8 * 1024 * 1024) break
-                        if (settleAt == null && Regex("\\\"agentStatus\\\"\\s*:\\s*\\\"(stopped|error)\\\"").containsMatchIn(t)) {
+                        val (ack, running, terminal) =
+                            cueFrameSignals(t, msgId, sessionUid!!, sentAtMs)
+                        if (ack || running) sawAckOrRunning = true
+                        if (settleAt == null && terminal && sawAckOrRunning) {
                             settleAt = System.currentTimeMillis() + 800
                         }
                     }
@@ -1163,12 +1350,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             } catch (e: Exception) {
                 ws?.close()
                 val msg = e.message ?: e.javaClass.simpleName
-                val code = when {
-                    msg.contains("CUE_NEEDS_AUTH") -> "CUE_NEEDS_AUTH"
-                    msg.startsWith("PRE_") -> msg
-                    submitted -> "POST_CUE_FAILED"
-                    else -> "PRE_CUE_FAILED"
-                }
+                val code = if (msg.contains("CUE_NEEDS_AUTH")) "CUE_NEEDS_AUTH"
+                    else stageCode(msg, submitted.get(), "PRE_CUE_FAILED", "POST_CUE_FAILED")
                 val partial = frames.joinToString("\n").take(20000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, partial)
@@ -1201,6 +1384,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("sec-fetch-mode", "cors")
         conn.setRequestProperty("sec-fetch-dest", "empty")
         if (!userAgent.isNullOrEmpty()) conn.setRequestProperty("User-Agent", userAgent)
+        conn.connect()
+        requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
         val stream = if (status in 200..299) conn.inputStream else conn.errorStream
@@ -1433,12 +1618,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private val random = java.security.SecureRandom()
 
         init {
+            gateCheck() // 构造第一行查门:关门不连、不发 token
             socket = AccountProfilePlugin.verifiedTlsSocket(host)
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
             val key = Base64.encodeToString(ByteArray(16).also { random.nextBytes(it) }, Base64.NO_WRAP)
             val req = "GET $pathQuery HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\n" +
                 "Connection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            gateCheck() // 写升级请求(含 auth_token)前再查
             output.write(req.toByteArray(Charsets.UTF_8))
             output.flush()
             val head = StringBuilder()
@@ -1567,7 +1754,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         thread {
             setGateCtx(call, "muse")
             var ws: MuseWs? = null
-            var submitted = false
+            val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
             val lines = mutableListOf<String>()
             try {
                 // 1) auth/check
@@ -1596,7 +1783,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (rem < 2000) break
                     if (round % 3 == 0) {
                         try {
-                            val (ws, wakeBody) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
+                            val (ws, wakeBody) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent)
                             structuredStop(ws, wakeBody, "MUSE")?.let { throw IllegalStateException(it) }
                             if (ws !in 200..299) throw IllegalStateException(if (ws == 401 || ws == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ws")
                         } catch (e: Exception) { throw e }
@@ -1605,7 +1792,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val stepRem = deadline - System.currentTimeMillis()
                         if (stepRem < 2000) break
                         val (st, body) = try {
-                            musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent))
+                            musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent)
                         } catch (e: Exception) { throw e }
                         structuredStop(st, body, "MUSE")?.let { throw IllegalStateException(it) }
                         if (st !in 200..299) throw IllegalStateException(if (st == 401 || st == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$st")
@@ -1681,8 +1868,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     query.append("&notary_token=").append(URLEncoder.encode(notaryToken, "UTF-8"))
                 }
                 query.append("&app_id=hatch-web&request_id=").append(java.util.UUID.randomUUID())
-                val conn = MuseWs(host, query.toString()) { requireGate() }
+                val conn = MuseWs(host, query.toString()) { requireGate(submitted.get()) }
                 ws = conn
+                conn.setTimeoutMs(5000) // 建后即设,握手读不长阻塞
 
                 // Noise XX 握手:-> e ; <- e, ee, s, es ; -> s, se
                 val random = java.security.SecureRandom()
@@ -1711,7 +1899,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 var recvNonce = 0L
                 val assemblies = mutableMapOf<Long, MutableMap<Int, ByteArray>>()
 
-                fun sendRequest(streamId: Long, service: Long, verb: String, path: String, body: ByteArray) { requireGate(submitted)
+                fun sendRequest(streamId: Long, service: Long, verb: String, path: String, body: ByteArray) { requireGate(submitted.get())
                     var app = MusePbWriter().string(1, verb).string(2, path)
                         .bytes(3, MusePbWriter().string(1, "Accept-Encoding").string(2, "identity").finish())
                     if (verb != "GET" || body.isNotEmpty()) {
@@ -1736,6 +1924,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val lineBuf = StringBuilder()
                 var approvalJson: String? = null
                 var approvalRequested = false
+                var approvalComplete = false
                 var approvalDeadline = 0L
                 var sawDone = false
                 var settleAt = 0L
@@ -1749,23 +1938,44 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         lineBuf.delete(0, idx + 1)
                         val line = raw.removePrefix("data:").trim()
                         if (line.isEmpty()) continue
-                        if (lines.size >= 2000) { lines.add("{\"event\":\"approval.malformed_overflow\"}"); continue }
-                        lines.add(line)
                         val low = line.lowercase()
                         if (low.contains("delta.message_done")) {
                             sawDone = true
                             if (settleAt == 0L) settleAt = System.currentTimeMillis() + 2500
                         }
-                        val evName = try { org.json.JSONObject(line).optString("event").ifEmpty { org.json.JSONObject(line).optString("type") }.lowercase() } catch (e: Exception) { "" }
-                        if (!approvalRequested && submitted &&
-                            (evName.contains("approval") || evName.contains("permission") || evName.contains("review") || evName.contains("requires_action") || evName.contains("needs_review"))
-                        ) {
-                            // 审批 sentinel:核实待审批,只上报不决策
+                        // 审批信号先于 lines 封顶判定:溢出不得吞审批行;
+                        // 溢出标记只加一次。事件名或顶层审批键均算信号。
+                        val lineObj = try { org.json.JSONObject(line) } catch (e: Exception) { null }
+                        val evName = (lineObj?.let { it.optString("event").ifEmpty { it.optString("type") } } ?: "").lowercase()
+                        val approvalSignal = evName.contains("approval") || evName.contains("permission") ||
+                            evName.contains("review") || evName.contains("requires_action") ||
+                            evName.contains("needs_review") ||
+                            (lineObj != null && listOf(
+                                "approval", "approvals", "pending_approval", "pending_approvals", "approval_id", "approvalId",
+                            ).any { lineObj.has(it) })
+                        if (lines.size >= 2000) {
+                            if (lines.lastOrNull() != "{\"event\":\"approval.malformed_overflow\"}") {
+                                lines.add("{\"event\":\"approval.malformed_overflow\"}")
+                            }
+                            if (!approvalSignal) continue
+                        } else {
+                            lines.add(line)
+                        }
+                        if (!approvalRequested && submitted.get() && approvalSignal) {
+                            // 审批 sentinel:只 GET 核实上报,永不决策;
+                            // 请求前清旧 approvalJson,异流/旧帧不冒充。
                             approvalRequested = true
+                            approvalJson = null
+                            approvalComplete = false
                             approvalDeadline = System.currentTimeMillis() + 8000
                             try {
                                 sendRequest(3, 1, "GET", "/approvals", ByteArray(0))
-                            } catch (_: Exception) { }
+                            } catch (e: Exception) {
+                                if ((e.message ?: "").contains("GATE_CLOSED")) throw e
+                                // 核实失败=畸形 sentinel 上报,不假成功。
+                                approvalJson = "{\"approval_fetch_failed\":true}"
+                                approvalComplete = true
+                            }
                         }
                     }
                 }
@@ -1779,14 +1989,17 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     .put("node_id", nodeId)
                     .put("capabilities", org.json.JSONArray().put("delta_stream"))
                     .toString()
-                submitted = true
+                requireGate()
+                submitted.set(true)
                 sendRequest(2, 0, "POST", "/chat/stream", chatBody.toByteArray(Charsets.UTF_8))
 
                 val hardDeadline = System.currentTimeMillis() + 180_000
                 var lastEventAt = System.currentTimeMillis()
                 while (System.currentTimeMillis() < hardDeadline) {
                     if (settleAt > 0 && System.currentTimeMillis() >= settleAt) break
-                    if (approvalRequested && approvalJson != null && try { org.json.JSONObject(approvalJson); true } catch (e: Exception) { try { org.json.JSONArray(approvalJson); true } catch (e2: Exception) { false } }) break
+                    // 只认完整 response 的 approvalJson 收尾;chunk
+                    // 累积中途可解析的半截不得提前收尾漏待审批。
+                    if (approvalRequested && approvalComplete && approvalJson != null && try { org.json.JSONObject(approvalJson); true } catch (e: Exception) { try { org.json.JSONArray(approvalJson); true } catch (e2: Exception) { false } }) break
                     if (approvalRequested && System.currentTimeMillis() > approvalDeadline) break
                     if (System.currentTimeMillis() - lastEventAt > 90_000) break
                     conn.setTimeoutMs(1000)
@@ -1824,7 +2037,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val rf = musePbDecode(respBytes)
                             val body = rf.firstOrNull { it.field == 3 }?.bytes ?: ByteArray(0)
                             if (streamId == 3L) {
-                                approvalJson = String(body, Charsets.UTF_8)
+                                // 未请求审批时 stream3 帧一律丢弃隔离。
+                                if (approvalRequested) {
+                                    approvalJson = String(body, Charsets.UTF_8)
+                                    approvalComplete = true
+                                }
                             } else {
                                 pushBytes(body)
                             }
@@ -1833,7 +2050,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val bf = musePbDecode(chunkBytes)
                             val data = bf.firstOrNull { it.field == 1 }?.bytes ?: ByteArray(0)
                             if (streamId == 3L) {
-                                approvalJson = (approvalJson ?: "") + String(data, Charsets.UTF_8)
+                                if (approvalRequested && !approvalComplete) {
+                                    approvalJson = (approvalJson ?: "") + String(data, Charsets.UTF_8)
+                                }
                             } else {
                                 pushBytes(data)
                             }
@@ -1851,12 +2070,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             } catch (e: Exception) {
                 ws?.close()
                 val msg = e.message ?: e.javaClass.simpleName
-                val code = when {
-                    msg.contains("MUSE_NEEDS_AUTH") -> "MUSE_NEEDS_AUTH"
-                    msg.startsWith("PRE_") -> msg
-                    submitted -> "POST_MUSE_FAILED"
-                    else -> "PRE_MUSE_FAILED"
-                }
+                // PRE_CVM 只在未提交时透传回退;已提交升 POST_。
+                val code = if (msg.contains("MUSE_NEEDS_AUTH")) "MUSE_NEEDS_AUTH"
+                    else stageCode(msg, submitted.get(), "PRE_MUSE_FAILED", "POST_MUSE_FAILED")
                 val partial = lines.joinToString("\n").take(20000)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, partial)
@@ -1904,13 +2120,38 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val (st, body) = cueRpc(cookie, token, "user.v1.UserService/GetAvailableCredits", "{}")
                     cueRpcStop(st, body, "QUOTA")?.let { throw IllegalStateException(it) }
                     val credits = org.json.JSONObject(body)
-                    if (credits.length() > 0) {
+                    // 可算口径与 Dart parseCueUsedPercent 一致:每日
+                    // cap/剩余或周期/总量成对且在界内。credits 非空
+                    // 但无可算字段时补查 freeQuota 合并回,不让额度
+                    // 恒未知;可算则不第二 RPC 撞风控。auth/风险/5xx
+                    // 上面 structuredStop 已停,不会走到补查。
+                    fun quotaNum(o: org.json.JSONObject, keys: List<String>): Double? {
+                        for (k in keys) {
+                            when (val v = o.opt(k)) {
+                                is Number -> return v.toDouble()
+                                is String -> v.trim().replace(",", "").toDoubleOrNull()?.let { return it }
+                            }
+                        }
+                        return null
+                    }
+                    val capDaily = quotaNum(credits, listOf("maxRefreshCredits", "max_refresh_credits")) ?: 0.0
+                    val rem = quotaNum(credits, listOf("refreshCredits", "refresh_credits"))
+                    val periodic = quotaNum(
+                        credits,
+                        listOf("periodicCredits", "periodic_credits", "proMonthlyCredits", "pro_monthly_credits"),
+                    )
+                    val total = quotaNum(credits, listOf("totalCredits", "total_credits"))
+                    val calculable = (capDaily > 0 && rem != null && rem >= 0 && rem <= capDaily) ||
+                        (periodic != null && periodic > 0 && total != null && total >= 0 && total <= periodic)
+                    if (calculable) {
                         org.json.JSONObject().put("credits", credits).toString()
                     } else {
-                        // 仅干净 2xx 空结果才第二 RPC;auth/风险/5xx 上面已停。
                         val (st2, body2) = cueRpc(cookie, token, "user.v1.UserService/GetFreeQuota", "{}")
                         cueRpcStop(st2, body2, "QUOTA")?.let { throw IllegalStateException(it) }
-                        org.json.JSONObject().put("freeQuota", org.json.JSONObject(body2)).toString()
+                        org.json.JSONObject()
+                            .put("credits", credits)
+                            .put("freeQuota", org.json.JSONObject(body2))
+                            .toString()
                     }
                 } else {
                     if (!xiaodouSessionPresent(cookie)) throw IllegalStateException("QUOTA_NEEDS_AUTH")
@@ -1969,8 +2210,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         } else {
             allowedHosts.toSet() == expectedHosts[bound.second.channel]
         }
+        // custom 允许 opt-in origin 的非 443 端口且主机精确绑定域;
+        // instinct/grok 仍 443+认证域集。
+        val portOk = bound != null && if (bound.second.channel == "custom") {
+            uri != null && (uri.port == -1 || uri.port in 1..65535) && host == bound.second.domains.singleOrNull()
+        } else {
+            uri != null && (uri.port == -1 || uri.port == 443)
+        }
         if (bound == null || prompt.isBlank() || prompt.length > 20000 || uri == null ||
-            uri.scheme != "https" || uri.userInfo != null || (uri.port != -1 && uri.port != 443) ||
+            uri.scheme != "https" || uri.userInfo != null || !portOk ||
             host == null || isPrivateHost(host) || !hostsOk ||
             allowedHosts.none { host == it || host.endsWith(".$it") } ||
             composerSel.isEmpty() || assistantSel.isEmpty()
@@ -1978,6 +2226,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("PRE_DOM_REQUEST_REJECTED", null, null); return
         }
         val profileId = bound.first
+        // gate ctx 捕获为 val 闭包传入跨线程回调(shouldIntercept
+        // 在 IO 线程,ThreadLocal 在彼为空会全拦);custom 带 origin。
+        val gate = setGateCtx(call, bound.second.channel, originOf(loginUrl))
+        try {
+            requireGate(false, gate)
+        } catch (e: Exception) {
+            result.error("PRE_GATE_CLOSED", bound.second.channel, null); return
+        }
         // DOM 发送前精确 cookie 复核:profile 内会话 cookie 须精确名。
         try {
             val profile = androidx.webkit.ProfileStore.getInstance().getProfile(profileId)
@@ -1989,14 +2245,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("DOM_NEEDS_AUTH", null, null); return
         }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        handler.post { setGateCtx(call, bound.second.channel)
-            var done = false
-            var submitted = false
+        handler.post {
+            val done = java.util.concurrent.atomic.AtomicBoolean(false)
+            val submitted = java.util.concurrent.atomic.AtomicBoolean(false)
             var domPartial = ""
             val wv = WebView(appContext)
             fun finish(value: String?, error: String?) {
-                if (done) return
-                done = true
+                if (!done.compareAndSet(false, true)) return
                 try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
                 if (error != null) result.error(error, error, domPartial.take(20000)) else result.success(value ?: "")
             }
@@ -2017,6 +2272,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
             wv.setDownloadListener { _, _, _, _, _ -> }
             fun allowed(url: String?): Boolean {
+                // custom 只认 opt-in 精确 origin(含端口),子域/异端口
+                // iframe 与子资源一律拦;其余渠道认证域+子域 443。
+                if (bound.second.channel == "custom") {
+                    return originOf(url) != null && originOf(url) == originOf(loginUrl) &&
+                        !isPrivateHost(URI(url ?: "").host?.lowercase() ?: return false)
+                }
                 val u = try { URI(url ?: "") } catch (e: Exception) { return false }
                 val h = u.host?.lowercase() ?: return false
                 return u.scheme == "https" && u.userInfo == null &&
@@ -2024,11 +2285,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     allowedHosts.any { h == it || h.endsWith(".$it") }
             }
             wv.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    !allowed(request.url.toString())
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    // 主帧/子帧(iframe)导航同受门+白名单。
+                    try { requireGate(submitted.get(), gate) } catch (e: Exception) { return true }
+                    return !allowed(request.url.toString())
+                }
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    try { requireGate(submitted.get(), gate) } catch (e: Exception) {
+                        view.stopLoading()
+                        finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+                        return
+                    }
+                    if (!allowed(url)) view.stopLoading()
+                }
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
                     // 页面自发流量同受门+主机白名单:关门/异主机一律拦截。
-                    try { requireGate(submitted) } catch (e: Exception) {
+                    try { requireGate(submitted.get(), gate) } catch (e: Exception) {
                         return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
                     }
                     if (!allowed(request.url.toString())) {
@@ -2038,7 +2310,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 override fun onReceivedSslError(view: WebView, handler2: SslErrorHandler, error: SslError) {
                     handler2.cancel()
-                    finish(null, if (submitted) "POST_DOM_SSL" else "PRE_DOM_SSL")
+                    finish(null, if (submitted.get()) "POST_DOM_SSL" else "PRE_DOM_SSL")
                 }
             }
             fun jsArray(list: List<String>) =
@@ -2064,20 +2336,21 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var text=${org.json.JSONObject.quote(prompt)};
                   function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&f[i].offsetParent!==null)docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function vis(e){try{var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.offsetParent!==null;}catch(x){return false;}} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e&&vis(e))return e;}}return null;}
                   var el=first(comp); if(!el) return 'no-composer';
+                  var doc=el.ownerDocument||document; var win=doc.defaultView||window;
                   el.focus();
                   if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){
-                    var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+                    var proto=el.tagName==='TEXTAREA'?win.HTMLTextAreaElement.prototype:win.HTMLInputElement.prototype;
                     var setter=Object.getOwnPropertyDescriptor(proto,'value').set;
                     setter.call(el,text);
-                  } else { document.execCommand('selectAll',false,null); document.execCommand('insertText',false,text); }
-                  el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
-                  el.dispatchEvent(new Event('change',{bubbles:true}));
+                  } else { doc.execCommand('selectAll',false,null); doc.execCommand('insertText',false,text); }
+                  el.dispatchEvent(new win.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+                  el.dispatchEvent(new win.Event('change',{bubbles:true}));
                   var val=(el.value!==undefined?el.value:el.innerText)||'';
                   if(val.indexOf(text)<0) return 'fill-failed';
                   var btn=first(send);
                   if(btn && !btn.disabled && btn.offsetParent!==null){ btn.click(); return 'clicked'; }
-                  el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));
-                  el.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}));
+                  el.dispatchEvent(new win.KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));
+                  el.dispatchEvent(new win.KeyboardEvent('keyup',{key:'Enter',code:'Enter',bubbles:true}));
                   return 'enter';
                 })()
             """.trimIndent()
@@ -2089,14 +2362,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             var lastText = ""
             val deadline = System.currentTimeMillis() + 180_000
             fun tick() {
-                if (done) return
+                if (done.get()) return
                 if (System.currentTimeMillis() > deadline) {
-                    finish(null, if (submitted) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT")
+                    finish(null, if (submitted.get()) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT")
                     return
                 }
-                try { requireGate(submitted) } catch (e: Exception) { finish(null, if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"); return }
+                try { requireGate(submitted.get(), gate) } catch (e: Exception) { finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"); return }
                 wv.evaluateJavascript(probeJs) { raw ->
-                    if (done) return@evaluateJavascript
+                    if (done.get()) return@evaluateJavascript
                     val json = try {
                         org.json.JSONObject(org.json.JSONTokener(raw).nextValue().toString())
                     } catch (e: Exception) { null }
@@ -2104,15 +2377,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         handler.postDelayed({ tick() }, 900); return@evaluateJavascript
                     }
                     if (json.optBoolean("captcha")) {
-                        finish(null, if (submitted) "POST_DOM_CAPTCHA" else "PRE_RISK_CAPTCHA")
+                        finish(null, if (submitted.get()) "POST_DOM_CAPTCHA" else "PRE_RISK_CAPTCHA")
                         return@evaluateJavascript
                     }
                     if (json.optBoolean("banned")) {
-                        finish(null, if (submitted) "POST_DOM_BANNED" else "PRE_DOM_BANNED")
+                        finish(null, if (submitted.get()) "POST_DOM_BANNED" else "PRE_DOM_BANNED")
                         return@evaluateJavascript
                     }
                     if (json.optBoolean("rateLimited")) {
-                        finish(null, if (submitted) "POST_DOM_RATE_LIMIT" else "PRE_DOM_RATE_LIMIT")
+                        finish(null, if (submitted.get()) "POST_DOM_RATE_LIMIT" else "PRE_DOM_RATE_LIMIT")
                         return@evaluateJavascript
                     }
                     if (phase == 0) {
@@ -2129,14 +2402,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         // 基线竞态:页面未稳时旧回复未渲染,稳定 2 轮再填
                         if (baseline == lastBaseline) baselineStable++ else { baselineStable = 0; lastBaseline = baseline }
                         if (baselineStable < 1) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
-                        try { requireGate() } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
+                        try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
-                            if (done) return@evaluateJavascript
+                            if (done.get()) return@evaluateJavascript
                             val how = fillRaw?.trim('"') ?: ""
                             if (how == "no-composer" || how == "fill-failed" || how.isEmpty() || how == "null") {
                                 finish(null, "PRE_DOM_NO_COMPOSER")
                             } else {
-                                submitted = true
+                                submitted.set(true)
                                 phase = 1
                                 handler.postDelayed({ tick() }, 1200)
                             }
@@ -2160,8 +2433,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                 }
             }
-            try { requireGate() } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@post }
-            handler.postDelayed({ if (!done) finish(null, if (submitted) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT") }, 185000)
+            try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@post }
+            handler.postDelayed({ if (!done.get()) finish(null, if (submitted.get()) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT") }, 185000)
             wv.loadUrl(loginUrl)
             handler.postDelayed({ tick() }, 1500)
         }
@@ -2249,6 +2522,47 @@ private class AccountLoginView(
     private var webView: WebView? = null
     private val children = mutableListOf<WebView>()
 
+    // 登录面门快照:创建参数无 gateEpoch,故构造时读 gate prefs
+    // 记 epoch,此后每次导航/拦截复查 master/confirmed/channel/
+    // epoch(custom 再查精确 origin),翻转/关门即拦。拦截回调在
+    // IO 线程:只读 SharedPreferences(线程安全)+不可变字段,不碰
+    // ThreadLocal/UI。
+    @Volatile private var gateChannel: String? = null
+    @Volatile private var gateOrigin: String? = null
+    @Volatile private var gateEpochAtStart: Long = -1L
+
+    private fun gateOpenNow(): Boolean {
+        val channel = gateChannel ?: return false
+        if (gateEpochAtStart < 0) return false
+        return try {
+            val raw = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                .getString("flutter.account_agents.gate.v2", null) ?: return false
+            val o = org.json.JSONObject(raw)
+            if (o.opt("master") != true || o.opt("confirmed") != true) return false
+            if (!o.has("epoch") || o.optLong("epoch", -1) != gateEpochAtStart) return false
+            val channels = o.optJSONArray("channels") ?: return false
+            var open = false
+            for (i in 0 until channels.length()) if (channels.optString(i) == channel) open = true
+            if (!open) return false
+            if (channel == "custom") {
+                val origins = o.optJSONArray("customOrigins") ?: return false
+                var originOk = false
+                for (i in 0 until origins.length()) if (origins.optString(i) == gateOrigin) originOk = true
+                if (!originOk) return false
+            }
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun originOfLogin(url: String?): String? {
+        val uri = try { URI(url ?: "") } catch (e: Exception) { return null }
+        val host = uri.host?.lowercase() ?: return null
+        if (uri.scheme != "https" || uri.userInfo != null) return null
+        return if (uri.port == -1 || uri.port == 443) "https://$host" else "https://$host:${uri.port}"
+    }
+
     init {
         val profileId = args?.get("profileId") as? String
         val accountId = args?.get("accountId") as? String
@@ -2283,12 +2597,29 @@ private class AccountLoginView(
         }
         val loginUri = try { URI(loginUrl ?: "") } catch (e: Exception) { null }
         val loginHost = loginUri?.host?.lowercase()
+        // custom:精确绑定主机+opt-in origin 端口(非 443 不再死路);
+        // 其余渠道 443+认证域。
         val urlOk = loginUri != null && loginUri.scheme == "https" && loginUri.userInfo == null &&
-            (loginUri.port == -1 || loginUri.port == 443) && loginHost != null &&
-            allowedHosts.any { loginHost == it || loginHost.endsWith(".$it") }
-        if (!supported || profileId == null || !bindingOk || !authHostsOk || !urlOk || allowedHosts.isEmpty()) {
+            loginHost != null && if (channel == "custom") {
+                (loginUri.port == -1 || loginUri.port in 1..65535) &&
+                    boundDomains.singleOrNull() == loginHost
+            } else {
+                (loginUri.port == -1 || loginUri.port == 443) &&
+                    allowedHosts.any { loginHost == it || loginHost.endsWith(".$it") }
+            }
+        gateChannel = channel
+        gateOrigin = originOfLogin(loginUrl)
+        gateEpochAtStart = try {
+            val raw = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                .getString("flutter.account_agents.gate.v2", null)
+            if (raw == null) -1L else org.json.JSONObject(raw).optLong("epoch", -1)
+        } catch (e: Exception) {
+            -1L
+        }
+        val gateOk = gateOpenNow()
+        if (!supported || profileId == null || !bindingOk || !authHostsOk || !urlOk || allowedHosts.isEmpty() || !gateOk) {
             container.addView(TextView(context).apply {
-                text = "隔离登录不可用:设备不支持多 profile、账号绑定不符或登录域不在白名单。已拒绝加载,不会使用共享 profile。"
+                text = "隔离登录不可用:设备不支持多 profile、账号绑定不符、登录域不在白名单或渠道门未开启。已拒绝加载,不会使用共享 profile。"
                 setPadding(48, 48, 48, 48)
             })
         } else {
@@ -2318,6 +2649,9 @@ private class AccountLoginView(
         wv.setDownloadListener { _, _, _, _, _ -> /* 下载一律拒绝 */ }
         wv.webViewClient = object : WebViewClient() {
             private fun allowed(url: String?): Boolean {
+                if (gateChannel == "custom") {
+                    return originOfLogin(url) != null && originOfLogin(url) == gateOrigin
+                }
                 val uri = try { URI(url ?: "") } catch (e: Exception) { return false }
                 val host = uri.host?.lowercase() ?: return false
                 return uri.scheme == "https" && uri.userInfo == null &&
@@ -2325,9 +2659,25 @@ private class AccountLoginView(
                     allowedHosts.any { host == it || host.endsWith(".$it") }
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                !allowed(request.url.toString())
+                !gateOpenNow() || !allowed(request.url.toString())
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): android.webkit.WebResourceResponse? {
+                // IO 线程:门关全拦;文档类请求(主帧/iframe)另查
+                // 白名单,静态子资源(CDN)门开时放行不破登录页。
+                val empty = android.webkit.WebResourceResponse(
+                    "text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)),
+                )
+                if (!gateOpenNow()) return empty
+                val accept = request.requestHeaders?.entries
+                    ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value ?: ""
+                val documentLike = request.isForMainFrame || accept.contains("text/html")
+                if (documentLike && !allowed(request.url.toString())) return empty
+                return null
+            }
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                if (!allowed(url)) view.stopLoading()
+                if (!gateOpenNow() || !allowed(url)) view.stopLoading()
             }
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
@@ -2337,7 +2687,7 @@ private class AccountLoginView(
             override fun onCreateWindow(
                 view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message,
             ): Boolean {
-                if (!isUserGesture) return false
+                if (!isUserGesture || !gateOpenNow()) return false
                 // 弹窗同 profile:子 WebView 绑同一 profileId,同白名单。
                 val child = makeWebView(profileId, allowedHosts)
                 children.add(child)
@@ -2361,9 +2711,9 @@ private class AccountLoginView(
     override fun getView(): View = container
 
     override fun dispose() {
-        for (c in children) { container.removeView(c); c.destroy() }
+        for (c in children) { c.stopLoading(); container.removeView(c); c.destroy() }
         children.clear()
-        webView?.let { container.removeView(it); it.destroy() }
+        webView?.let { it.stopLoading(); container.removeView(it); it.destroy() }
         webView = null
     }
 }

@@ -147,7 +147,7 @@ void main() {
       XiaodouSender.sendOnce(_xd(), 'hi', transport: failing('XIAODOU_NEEDS_AUTH')),
       throwsA(
         isA<XiaodouSendException>()
-            .having((e) => e.outcome, 'o', TurnOutcome.notSubmitted)
+            .having((e) => e.outcome, 'o', TurnOutcome.unknown)
             .having((e) => e.kind, 'k', ChannelErrorKind.auth),
       ),
     );

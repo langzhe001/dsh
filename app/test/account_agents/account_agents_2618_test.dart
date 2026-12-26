@@ -130,7 +130,7 @@ void main() {
       QuotaFetch.parseCueUsedPercent({
         'freeQuota': {'leftQuota': 50},
       }),
-      isNull,
+      85, // 2.6.34 freeQuota left>0 保守可用档,不再恒未知
     );
   });
 
