@@ -29,7 +29,7 @@ abstract final class AntiBanPolicy {
     if (a.cooldownUntilMs > nowMs) return AccountHealth.cooling;
     if (!a.authenticated) return AccountHealth.unauthenticated;
     if (a.busyUntilMs > nowMs) return AccountHealth.busy;
-    final quota = a.quotaUsedPercent ?? unknownQuotaAssumedPercent;
+    final quota = (a.quotaUsedPercent ?? unknownQuotaAssumedPercent).clamp(0, 100);
     if (quota >= quotaStopPercent) return AccountHealth.exhausted;
     if (quota >= quotaWarnPercent) return AccountHealth.warnQuota;
     return AccountHealth.ok;
@@ -43,16 +43,17 @@ abstract final class AntiBanPolicy {
   /// 额度分档(原 evaluate_account_quota):<85 tier0,85-99 tier1,
   /// 未知 tier3(按 50% 估),>=100 depleted 不可选。
   static int quotaTier(AccountRecord a) {
-    final q = a.quotaUsedPercent;
+    final q = a.quotaUsedPercent?.clamp(0, 100);
     if (q == null) return 3;
     if (q >= quotaStopPercent) return 4;
     return q >= quotaWarnPercent ? 1 : 0;
   }
 
-  static int effectiveUsedPercent(AccountRecord a) => a.quotaUsedPercent ?? unknownQuotaAssumedPercent;
+  static int effectiveUsedPercent(AccountRecord a) => (a.quotaUsedPercent ?? unknownQuotaAssumedPercent).clamp(0, 100);
 
   /// 粘性可用:原 sticky_ok = 已用 <85(未知不粘)。
-  static bool stickyOk(AccountRecord a) => a.quotaUsedPercent != null && a.quotaUsedPercent! < quotaWarnPercent;
+  static bool stickyOk(AccountRecord a) =>
+      a.quotaUsedPercent != null && a.quotaUsedPercent!.clamp(0, 100) < quotaWarnPercent;
 
   /// 选号(原 select_auto_channel_account):渠道门关整轮停选;
   /// 同渠道任一启用账号冷却中整轮停选不轮换续打;粘性账号
@@ -73,13 +74,18 @@ abstract final class AntiBanPolicy {
       for (final a in accounts)
         if (a.channel == channel) a,
     ];
-    if (pool.any((a) => a.enabled && a.cooldownUntilMs > nowMs)) return null;
+    // 封号/认证停轮:同渠道任一账号冷却中或 NeedsAuth(封号禁用后
+    // enabled=false 也算)整轮停选,不得换号续打;人工重新登录后才恢复。
+    if (pool.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
     bool eligible(AccountRecord a) => eligibleIds == null || eligibleIds.contains(a.id);
     if (stickyId != null) {
       for (final a in pool) {
         if (a.id != stickyId) continue;
+        // 粘性耗尽/警告(>=85 含 100)落入排序另选;冷却/忙/未认证/
+        // NeedsAuth/禁用停选不静默换号。
+        if (usable(a, nowMs) && eligible(a) && stickyOk(a)) return a;
+        if (health(a, nowMs) == AccountHealth.exhausted) break;
         if (!usable(a, nowMs) || !eligible(a)) return null;
-        if (stickyOk(a)) return a;
         break;
       }
     }

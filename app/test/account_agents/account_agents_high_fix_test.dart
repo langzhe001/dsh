@@ -53,7 +53,7 @@ AccountRecord rec(
   createdMs: 0,
 );
 
-void openGate() => AccountChannelGate.remember(
+void openGate() => AccountChannelGate.rememberForTest(
   const AccountChannelSwitches(master: true, channels: {AccountChannel.muse, AccountChannel.hark}, loaded: true),
 );
 
@@ -90,7 +90,7 @@ void main() {
     expect(ChannelFlow.startBlock(rec('a', auth: false), now), ChannelStartBlock.unauthenticated);
     expect(ChannelFlow.startBlock(rec('a', busy: now + 1), now), ChannelStartBlock.busy);
     expect(() => ChannelFlow.stepsForAccount(AccountChannel.hark, rec('a'), now), throwsStateError);
-    expect(ChannelFlow.steps(AccountChannel.muse), isNot(contains(ChannelFlowStep.domFallback)));
+    expect(ChannelFlow.steps(AccountChannel.muse), contains(ChannelFlowStep.domFallback)); // 条件步,仅 CVM+未提交执行
     expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.notSubmitted), isTrue);
     expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.submitted), isFalse);
     expect(ChannelFlow.fallbackAllowed(AccountChannel.hark, TurnOutcome.unknown), isFalse);
@@ -134,10 +134,19 @@ void main() {
     openGate();
     final accounts = [rec('a'), rec('b', auth: false)];
     expect(AccountRegistry.fromAccounts(accounts).first.selectable(now), isFalse);
-    final ready = AccountRegistry.fromAccounts(accounts, executorReadyIds: {'a', 'b'}, webViewBound: true);
-    expect(ready[0].selectable(now), isTrue);
-    expect(ready[1].selectable(now), isFalse);
-    final mismatched = RegistryMember(
+    // fromAccounts 不可伪造就绪;selectable 正例走测试缝成员。
+    final ready = AccountRegistry.fromAccounts(accounts, executorReadyIds: {'a', 'b'});
+    expect(ready[0].selectable(now), isFalse);
+    final readyMember = RegistryMember.forTest(
+      id: 'a',
+      kind: MemberKind.accountChannel,
+      label: 'a',
+      channel: AccountChannel.muse,
+      account: rec('a'),
+      executorReady: true,
+    );
+    expect(readyMember.selectable(now), isTrue);
+    final mismatched = RegistryMember.forTest(
       id: 'a',
       kind: MemberKind.accountChannel,
       label: 'a',
@@ -172,7 +181,7 @@ void main() {
     expect(prefs.getString('account_agents.accounts.v1'), isNot(contains('pass')));
     openGate();
     expect(await store.resolveProxyUrl(listed.single), 'http://user:pass@127.0.0.1:9');
-    AccountChannelGate.remember(const AccountChannelSwitches(loaded: true));
+    AccountChannelGate.rememberForTest(const AccountChannelSwitches(loaded: true));
     expect(() => store.resolveProxyUrl(listed.single), throwsA(isA<AccountGateClosedException>()));
     // upsert 带代理:落盘形态无明文
     await store.upsert(rec('n', proxy: 'http://u:p2@127.0.0.1:2'));
@@ -202,7 +211,7 @@ void main() {
       store: store,
       vault: vault,
       profileExists: (_) async => true,
-      profileDeleter: (_) async => true,
+      profileDeleter: (_, _) async => true,
     );
     final r1 = await blocked.delete(account);
     expect(r1.complete, isFalse);
@@ -216,7 +225,7 @@ void main() {
       store: store,
       vault: vault,
       profileExists: (_) async => false,
-      profileDeleter: (_) async => true,
+      profileDeleter: (_, _) async => true,
       mediaDeleter: (_) async => true,
     );
     final r2 = await full.delete((await store.list()).single);

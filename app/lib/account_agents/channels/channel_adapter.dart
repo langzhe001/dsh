@@ -33,12 +33,16 @@ class ChannelDescriptor {
     required this.channel,
     required this.loginUrl,
     required this.cookieDomain,
+    this.cookieDomains = const [],
     required this.riskLevel,
     this.experimental = true,
   });
   final AccountChannel channel;
   final String loginUrl;
   final String cookieDomain;
+
+  /// cookie 域白名单单源:原生绑定时由 Dart 下发,原生不再硬编码第二份。
+  final List<String> cookieDomains;
 
   /// 封号风险等级:启用页明示。
   final String riskLevel;
@@ -51,54 +55,63 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     channel: AccountChannel.muse,
     loginUrl: 'https://muse.ai/',
     cookieDomain: 'muse.ai',
+    cookieDomains: ['muse.ai', 'meta.ai'],
     riskLevel: '高(逆向 Noise 协议)',
   ),
   AccountChannel.hark: ChannelDescriptor(
     channel: AccountChannel.hark,
     loginUrl: 'https://app.hark.com/',
     cookieDomain: 'hark.com',
+    cookieDomains: ['hark.com'],
     riskLevel: '中(OAuth)',
   ),
   AccountChannel.cue: ChannelDescriptor(
     channel: AccountChannel.cue,
     loginUrl: 'https://cue.im/',
     cookieDomain: 'cue.im',
+    cookieDomains: ['cue.im', 'manus.im'],
     riskLevel: '高(token 协议)',
   ),
   AccountChannel.xiaodou: ChannelDescriptor(
     channel: AccountChannel.xiaodou,
     loginUrl: 'https://www.doubao.com/',
     cookieDomain: 'doubao.com',
+    cookieDomains: ['doubao.com'],
     riskLevel: '高(冒充客户端)',
   ),
   AccountChannel.dot: ChannelDescriptor(
     channel: AccountChannel.dot,
     loginUrl: 'https://chatgpt.com/dots',
     cookieDomain: 'chatgpt.com',
+    cookieDomains: ['chatgpt.com'],
     riskLevel: '高(D-3 默认降级 custom)',
   ),
   AccountChannel.instinct: ChannelDescriptor(
     channel: AccountChannel.instinct,
     loginUrl: 'https://app.instinct.com/',
     cookieDomain: 'instinct.com',
+    cookieDomains: ['instinct.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.grok: ChannelDescriptor(
     channel: AccountChannel.grok,
     loginUrl: 'https://x.com/i/chat',
     cookieDomain: 'x.com',
+    cookieDomains: ['x.com', 'grok.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.custom: ChannelDescriptor(
     channel: AccountChannel.custom,
     loginUrl: '',
     cookieDomain: '',
+    cookieDomains: [],
     riskLevel: '中(用户声明站点)',
   ),
   AccountChannel.gemini: ChannelDescriptor(
     channel: AccountChannel.gemini,
     loginUrl: 'https://gemini.google.com/app',
     cookieDomain: 'gemini.google.com',
+    cookieDomains: ['gemini.google.com'],
     riskLevel: '高(仅手动浏览 D-4)',
   ),
 };
@@ -127,19 +140,30 @@ abstract final class ChannelFlow {
   /// gemini/dot 默认不走协议:手动浏览/custom 回退。
   static List<ChannelFlowStep> steps(AccountChannel channel) {
     AccountChannelGate.require(channel);
-    if (channel == AccountChannel.gemini ||
-        channel == AccountChannel.dot ||
-        channel == AccountChannel.instinct ||
-        channel == AccountChannel.grok ||
-        channel == AccountChannel.custom) {
-      return const [ChannelFlowStep.loginInProfile, ChannelFlowStep.manualBrowse, ChannelFlowStep.done];
-    }
-    return const [
-      ChannelFlowStep.loginInProfile,
-      ChannelFlowStep.captureCookie,
-      ChannelFlowStep.protocolSend,
-      ChannelFlowStep.done,
-    ];
+    // 与 fallbackAllowed 一致:含 domFallback 步的渠道才许回退
+    // (muse 为条件步,仅 CVM+未提交时实际执行)。
+    return switch (channel) {
+      AccountChannel.gemini ||
+      AccountChannel.dot => const [ChannelFlowStep.loginInProfile, ChannelFlowStep.manualBrowse, ChannelFlowStep.done],
+      AccountChannel.instinct || AccountChannel.grok || AccountChannel.custom => const [
+        ChannelFlowStep.loginInProfile,
+        ChannelFlowStep.domFallback,
+        ChannelFlowStep.done,
+      ],
+      AccountChannel.hark || AccountChannel.muse => const [
+        ChannelFlowStep.loginInProfile,
+        ChannelFlowStep.captureCookie,
+        ChannelFlowStep.protocolSend,
+        ChannelFlowStep.domFallback,
+        ChannelFlowStep.done,
+      ],
+      AccountChannel.cue || AccountChannel.xiaodou => const [
+        ChannelFlowStep.loginInProfile,
+        ChannelFlowStep.captureCookie,
+        ChannelFlowStep.protocolSend,
+        ChannelFlowStep.done,
+      ],
+    };
   }
 
   /// 带账号参数的流程:渠道不匹配/不可启动直接抛,不降级凑合。
@@ -159,7 +183,8 @@ abstract final class ChannelFlow {
     if (outcome != TurnOutcome.notSubmitted) return false;
     return switch (channel) {
       AccountChannel.hark || AccountChannel.custom || AccountChannel.instinct || AccountChannel.grok => true,
-      AccountChannel.muse => reason.toUpperCase().contains('CVM'),
+      // CVM 精确词界:XCVM/cvm/含糊文案不算,须独立大写 CVM 词元。
+      AccountChannel.muse => RegExp(r'(^|[^A-Za-z0-9])CVM([^A-Za-z0-9]|$)').hasMatch(reason),
       AccountChannel.cue || AccountChannel.xiaodou || AccountChannel.dot || AccountChannel.gemini => false,
     };
   }

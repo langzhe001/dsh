@@ -4,6 +4,7 @@
 // 迁移失败抛错不供数(fail-closed)。
 // 抗封字段对齐原项目 account-session:每账号独立 profile/代理/时区/UA,
 // 额度百分比、冷却截止、粘性选择、风险确认、认证态、忙碌截止。
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
@@ -137,13 +138,15 @@ class AccountRecord {
     authenticated: j['authenticated'] as bool? ?? false,
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
-    quotaUsedPercent: (j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt(),
+    quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
     cooldownUntilMs: j['cooldownUntilMs'] as int? ?? 0,
     lastUsedMs: j['lastUsedMs'] as int? ?? 0,
     riskAcknowledgedMs: j['riskAcknowledgedMs'] as int? ?? 0,
     createdMs: j['createdMs'] as int? ?? 0,
   );
 }
+
+int? _clampQuota(int? q) => q?.clamp(0, 100);
 
 class AccountStore {
   AccountStore({SharedPreferences? prefs, AccountVault? vault})
@@ -154,8 +157,17 @@ class AccountStore {
   static const _key = 'account_agents.accounts.v1';
   static const proxyKind = 'proxyUrl';
   Future<SharedPreferences> get _prefs async => _prefsOverride ?? SharedPreferences.getInstance();
+  // 串行锁:list 迁移/upsert/remove/resolve 排队,防读-改-写竞态。
+  Future<void> _lock = Future<void>.value();
+  Future<T> _serialized<T>(Future<T> Function() op) {
+    final run = _lock.then((_) => op());
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
 
-  Future<List<AccountRecord>> list() async {
+  Future<List<AccountRecord>> list() => _serialized(_list);
+
+  Future<List<AccountRecord>> _list() async {
     final prefs = await _prefs;
     final raw = prefs.getString(_key);
     if (raw == null || raw.isEmpty) return [];
@@ -174,7 +186,13 @@ class AccountStore {
       migrated = true;
     }
     if (migrated) await _saveRaw(prefs, entries);
-    return [for (final e in entries) AccountRecord.fromJson(e)];
+    final records = [for (final e in entries) AccountRecord.fromJson(e)];
+    // id/profile 碰撞=数据损坏,拒绝供数防串账号。
+    if (records.map((a) => a.id).toSet().length != records.length ||
+        records.map((a) => a.profileId).toSet().length != records.length) {
+      throw StateError('ACCOUNT_STORE_DUPLICATE_ID_OR_PROFILE');
+    }
+    return records;
   }
 
   Future<void> _saveRaw(SharedPreferences prefs, List<Map<String, dynamic>> entries) async {
@@ -190,11 +208,21 @@ class AccountStore {
   /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
   /// 保留已有代理。元数据落盘失败时 vault 回滚到写前真值
   /// (旧值恢复/新写删除/已清恢复),不留元数据与 vault 不一致。
-  Future<AccountRecord> upsert(AccountRecord record) async {
-    if (record.id.isEmpty || record.profileId.isEmpty) {
-      throw ArgumentError('ACCOUNT_ID_OR_PROFILE_EMPTY');
+  Future<AccountRecord> upsert(AccountRecord record) => _serialized(() => _upsert(record));
+
+  Future<AccountRecord> _upsert(AccountRecord record) async {
+    if (record.id.isEmpty ||
+        record.profileId.isEmpty ||
+        record.id.length > 128 ||
+        record.profileId.length > 128 ||
+        record.label.length > 512 ||
+        (record.timezone?.length ?? 0) > 64 ||
+        (record.userAgent?.length ?? 0) > 512 ||
+        record.id.contains('\u0000') ||
+        record.profileId.contains('\u0000')) {
+      throw ArgumentError('ACCOUNT_FIELD_INVALID');
     }
-    final all = await list();
+    final all = await _list();
     final i = all.indexWhere((a) => a.id == record.id);
     if (all.any((a) => a.id != record.id && a.profileId == record.profileId)) {
       throw StateError('PROFILE_ALREADY_OWNED');
@@ -232,25 +260,57 @@ class AccountStore {
       }
       rethrow;
     }
+    // 返回记录清掉代理真值,只留 hasProxy 布尔,防调用方持有/落日志。
+    return stored.copyWith(proxyUrl: null);
+  }
+
+  /// 绑定核实:以落盘记录为准,伪造同 id 不同渠道/profile 的
+  /// 记录读不到代理;hasProxy 与 vault 不一致一律抛错不供数。
+  Future<AccountRecord> _bound(AccountRecord record) async {
+    final stored = (await _list()).where((a) => a.id == record.id).firstOrNull;
+    if (stored == null || stored.channel != record.channel || stored.profileId != record.profileId) {
+      throw StateError('ACCOUNT_BINDING_MISMATCH');
+    }
     return stored;
   }
 
   /// 门控读取代理真值:渠道门关时不读 vault。
-  Future<String?> resolveProxyUrl(AccountRecord record) async {
-    AccountChannelGate.require(record.channel);
-    if (!record.proxyConfigured) return null;
-    return _vault.get(record.id, proxyKind);
-  }
+  Future<String?> resolveProxyUrl(AccountRecord record) => _serialized(() async {
+    final stored = await _bound(record);
+    AccountChannelGate.require(stored.channel);
+    final proxy = await _vault.get(stored.id, proxyKind);
+    if (stored.hasProxy && (proxy == null || proxy.isEmpty)) {
+      throw StateError('PROXY_MISSING_IN_VAULT');
+    }
+    if (!stored.hasProxy && proxy != null) {
+      throw StateError('PROXY_BINDING_INCONSISTENT');
+    }
+    return proxy;
+  });
+
+  /// 代理掩码展示:last-4,不回真值;绑定/一致性同 resolve。
+  Future<String?> maskedProxy(AccountRecord record) => _serialized(() async {
+    final stored = await _bound(record);
+    AccountChannelGate.require(stored.channel);
+    final proxy = await _vault.get(stored.id, proxyKind);
+    if (stored.hasProxy && (proxy == null || proxy.isEmpty)) {
+      throw StateError('PROXY_MISSING_IN_VAULT');
+    }
+    if (!stored.hasProxy && proxy != null) {
+      throw StateError('PROXY_BINDING_INCONSISTENT');
+    }
+    return proxy == null ? null : AccountVault.mask(proxy);
+  });
 
   /// 删除元数据记录,返回是否原本存在;落盘失败抛错、记录保留。
   /// 完整删除(vault/profile/媒体)走 AccountDeletionService,勿直接调此。
-  Future<bool> remove(String id) async {
-    final all = await list();
+  Future<bool> remove(String id) => _serialized(() async {
+    final all = await _list();
     if (!all.any((a) => a.id == id)) return false;
     await _save([
       for (final a in all)
         if (a.id != id) a,
     ]);
     return true;
-  }
+  });
 }

@@ -25,19 +25,19 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('gate default closed, epoch invalidates cache', () {
-    AccountChannelGate.remember(const AccountChannelSwitches(loaded: true));
+    AccountChannelGate.rememberForTest(const AccountChannelSwitches(loaded: true));
     expect(AccountChannelGate.allows(AccountChannel.muse), isFalse);
     expect(() => AccountChannelGate.require(AccountChannel.muse), throwsA(isA<AccountGateClosedException>()));
     const open = AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true, epoch: 3);
-    AccountChannelGate.remember(open);
+    AccountChannelGate.rememberForTest(open);
     expect(AccountChannelGate.cacheUsable(AccountChannel.muse, 3), isTrue);
     expect(AccountChannelGate.cacheUsable(AccountChannel.muse, 2), isFalse);
-    AccountChannelGate.remember(open.copyWith(master: false));
+    AccountChannelGate.rememberForTest(open.copyWith(master: false));
     expect(AccountChannelGate.cacheUsable(AccountChannel.muse, 3), isFalse);
   });
 
   test('anti-ban: quota tiers, cooldown, sticky pick, shared egress', () {
-    AccountChannelGate.remember(
+    AccountChannelGate.rememberForTest(
       const AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true),
     );
     const now = 1000000;

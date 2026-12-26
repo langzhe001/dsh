@@ -1,19 +1,31 @@
 package io.github.ccch1mneyyy.dsh_app.account_agents
 
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
-import android.content.Context
 import java.net.URI
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * ProfileStore 桥(期1b 诚实改标):仅原生 ProfileStore 方法通道,
  * 未绑定 WebView、未实现登录面。每账号独占 profile,不支持
  * MULTI_PROFILE 的设备 fail-closed 整功能关闭(D-9),禁止共享
- * 默认 profile 兜底。cookie 只经 per-profile CookieManager 读,
- * Dart 侧 captureCookieToVault 是唯一出口(绑门/渠道/域)。
+ * 默认 profile 兜底。
+ *
+ * 绑定 profile->accountId+channel+域白名单(域由 Dart 描述符单源
+ * 下发,原生不硬编码第二份)。无绑定既有 profile 收养一律拒绝。
+ * cookie 无原始返回:captureCookies 原生 Keystore AES-GCM 加密
+ * 落盘,只回 last-4 掩码。删除须账号绑定核实。
  */
 class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private lateinit var methods: MethodChannel
@@ -28,27 +40,60 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         methods.setMethodCallHandler(null)
     }
 
-    // 原生绑定:profileId -> channel 建时落盘,getCookies 核对绑定+
-    // 渠道域白名单+https,gemini 原生阻断。绕过 Dart 直调也读不到。
-    private val channelDomains = mapOf(
-        "muse" to listOf("muse.ai", "meta.ai"),
-        "hark" to listOf("hark.com"),
-        "cue" to listOf("cue.im", "manus.im"),
-        "xiaodou" to listOf("doubao.com"),
-        "dot" to listOf("chatgpt.com"),
-        "instinct" to listOf("instinct.com"),
-        "grok" to listOf("x.com", "grok.com"),
-        "custom" to emptyList(),
-    )
     private fun bindings() = appContext.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
+    private fun cookieVault() = appContext.getSharedPreferences("account_cookie_vault", Context.MODE_PRIVATE)
+
+    private data class Binding(val accountId: String, val channel: String, val domains: List<String>)
+
+    private fun encodeBinding(b: Binding) =
+        listOf(b.accountId, b.channel, b.domains.joinToString(",")).joinToString("\u0000")
+
+    private fun decodeBinding(raw: String?): Binding? {
+        if (raw == null) return null
+        val parts = raw.split("\u0000")
+        if (parts.size != 3 || parts[0].isEmpty() || parts[1].isEmpty()) return null
+        return Binding(parts[0], parts[1], parts[2].split(",").filter { it.isNotEmpty() })
+    }
+
+    private val domainPattern = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
     private val supported: Boolean
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
+    private fun cookieKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(COOKIE_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                COOKIE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    /** 加密落盘,返回掩码;原始 cookie 不出原生。 */
+    private fun storeCookieEncrypted(profileId: String, cookie: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, cookieKey())
+        val ct = cipher.doFinal(cookie.toByteArray(Charsets.UTF_8))
+        val stored = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(ct, Base64.NO_WRAP)
+        if (!cookieVault().edit().putString(profileId, stored).commit()) {
+            throw IllegalStateException("COOKIE_PERSIST_FAILED")
+        }
+        return if (cookie.length <= 4) "****" else "****" + cookie.takeLast(4)
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "isSupported" -> result.success(supported)
-            "createProfile", "deleteProfile", "listProfiles", "getCookies" -> {
+            "createProfile", "deleteProfile", "listProfiles", "captureCookies" -> {
                 if (!supported) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
                     return
@@ -58,44 +103,78 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     when (call.method) {
                         "createProfile" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
+                            val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
-                            if (channel == "gemini" || !channelDomains.containsKey(channel)) {
+                            @Suppress("UNCHECKED_CAST")
+                            val domains = (call.argument<List<String>>("domains") ?: emptyList())
+                                .map { it.lowercase() }
+                            if (channel == "gemini" || accountId.isEmpty() || domains.isEmpty() ||
+                                domains.any { !domainPattern.matches(it) }
+                            ) {
                                 return result.error("CHANNEL_BLOCKED", channel, null)
                             }
-                            val bound = bindings().getString(name, null)
-                            if (bound != null && bound != channel) {
-                                return result.error("PROFILE_CHANNEL_MISMATCH", bound, null)
+                            val want = Binding(accountId, channel, domains)
+                            val bound = decodeBinding(bindings().getString(name, null))
+                            if (bound != null) {
+                                if (bound != want) return result.error("PROFILE_BINDING_MISMATCH", bound.channel, null)
+                                if (store.getProfile(name) == null) store.getOrCreateProfile(name)
+                                return result.success(true)
                             }
-                            if (store.getProfile(name) == null) store.getOrCreateProfile(name)
-                            if (!bindings().edit().putString(name, channel).commit()) {
+                            // 收养拒绝:profile 已存在但无绑定,可能是他人残留 cookie。
+                            if (store.getProfile(name) != null) {
+                                return result.error("PROFILE_ADOPTION_REJECTED", name, null)
+                            }
+                            store.getOrCreateProfile(name)
+                            if (!bindings().edit().putString(name, encodeBinding(want)).commit()) {
+                                store.deleteProfile(name)
                                 return result.error("BINDING_PERSIST_FAILED", null, null)
                             }
                             result.success(true)
                         }
                         "deleteProfile" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
+                            val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
+                            val bound = decodeBinding(bindings().getString(name, null))
+                            // 删除门控:有绑定须账号一致;无绑定且 profile 存在拒绝盲删。
+                            if (bound == null && store.getProfile(name) != null) {
+                                return result.error("PROFILE_UNBOUND_DELETE_REJECTED", name, null)
+                            }
+                            if (bound != null && bound.accountId != accountId) {
+                                return result.error("PROFILE_BINDING_MISMATCH", bound.channel, null)
+                            }
                             val deleted = store.deleteProfile(name)
-                            if (deleted) bindings().edit().remove(name).commit()
-                            result.success(deleted)
+                            if (deleted || store.getProfile(name) == null) {
+                                bindings().edit().remove(name).commit()
+                                cookieVault().edit().remove(name).commit()
+                                result.success(true)
+                            } else {
+                                result.success(false)
+                            }
                         }
                         "listProfiles" -> result.success(store.allProfileNames.toList())
-                        "getCookies" -> {
+                        "captureCookies" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
                             val url = call.argument<String>("url") ?: return result.error("BAD_ARG", null, null)
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
+                            val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
                             if (channel == "gemini") return result.error("CHANNEL_BLOCKED", channel, null)
-                            if (bindings().getString(name, null) != channel) {
-                                return result.error("PROFILE_CHANNEL_MISMATCH", channel, null)
+                            val bound = decodeBinding(bindings().getString(name, null))
+                            if (bound == null || bound.accountId != accountId || bound.channel != channel) {
+                                return result.error("PROFILE_BINDING_MISMATCH", channel, null)
                             }
                             val uri = try { URI(url) } catch (e: Exception) { return result.error("BAD_URL", null, null) }
                             val host = uri.host?.lowercase() ?: return result.error("BAD_URL", null, null)
-                            val domains = channelDomains[channel] ?: return result.error("CHANNEL_BLOCKED", channel, null)
-                            if (uri.scheme != "https" || domains.none { host == it || host.endsWith(".$it") }) {
+                            if (uri.scheme != "https" || bound.domains.none { host == it || host.endsWith(".$it") }) {
                                 return result.error("COOKIE_DOMAIN_MISMATCH", host, null)
                             }
                             val profile = store.getProfile(name)
                                 ?: return result.error("PROFILE_MISSING", name, null)
-                            result.success(profile.cookieManager.getCookie(url))
+                            val cookie = profile.cookieManager.getCookie(url)
+                            if (cookie.isNullOrEmpty()) {
+                                result.success(null)
+                            } else {
+                                result.success(storeCookieEncrypted(name, cookie))
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -108,5 +187,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     companion object {
         const val CHANNEL = "dsh/account_profiles"
+        private const val COOKIE_KEY_ALIAS = "account_agents_cookie_key_v1"
     }
 }

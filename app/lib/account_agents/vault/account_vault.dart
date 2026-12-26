@@ -2,6 +2,7 @@
 // AES-256-GCM, AAD 绑 accountId+kind 防串记录;密文存 SharedPreferences。
 // 凭据永不进 rootfs/日志/导出 schema;对外只回 last-4 掩码。
 // 持久化任一步失败抛错且不缓存未落盘状态(fail-closed,无假成功)。
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart' show SecretBox, SecretKey;
@@ -21,11 +22,31 @@ class AccountVault {
   static const _masterKeyName = 'account_agents.vault.master.v1';
   static const _recordsKey = 'account_agents.vault.records.v1';
   SecretKey? _key;
+  Future<SecretKey>? _keyFuture;
+  // 串行锁:put/get/delete 的读-改-写排队,防并发互相覆盖/复活。
+  Future<void> _lock = Future<void>.value();
+  Future<T> _serialized<T>(Future<T> Function() op) {
+    final run = _lock.then((_) => op());
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
 
   Future<SharedPreferences> get _prefs async => _prefsOverride ?? SharedPreferences.getInstance();
 
-  Future<SecretKey> _masterKey() async {
-    if (_key != null) return _key!;
+  /// 主密钥记忆化:并发首访共享同一 Future,只生成/读一次,
+  /// 防两把钥匙竞写、密文互解不开。失败清缓存可重试。
+  Future<SecretKey> _masterKey() {
+    if (_key != null) return Future.value(_key);
+    return _keyFuture ??= _loadMasterKey().then(
+      (k) => _key = k,
+      onError: (Object e) {
+        _keyFuture = null;
+        throw e;
+      },
+    );
+  }
+
+  Future<SecretKey> _loadMasterKey() async {
     var encoded = await _storage.read(key: _masterKeyName);
     if (encoded == null) {
       // 有密文无主密钥=密钥丢失,fail-closed 不生成新钥冒充空库。
@@ -41,7 +62,7 @@ class AccountVault {
         throw StateError('VAULT_KEY_PERSIST_FAILED');
       }
     }
-    return _key = SecretKey(base64Decode(encoded));
+    return SecretKey(base64Decode(encoded));
   }
 
   Future<Map<String, String>> _records() async {
@@ -63,8 +84,14 @@ class AccountVault {
   static String _recordId(String accountId, String kind) => '$accountId\u0000$kind';
   static List<int> _aad(String accountId, String kind) => utf8.encode('account-vault-v1\u0000$accountId\u0000$kind');
 
-  Future<void> put(String accountId, String kind, String secret) async {
-    if (accountId.isEmpty || kind.isEmpty || secret.isEmpty) {
+  Future<void> put(String accountId, String kind, String secret) => _serialized(() => _put(accountId, kind, secret));
+
+  Future<void> _put(String accountId, String kind, String secret) async {
+    if (accountId.isEmpty ||
+        kind.isEmpty ||
+        secret.isEmpty ||
+        accountId.contains('\u0000') ||
+        kind.contains('\u0000')) {
       throw ArgumentError('VAULT_PUT_EMPTY');
     }
     final box = await _aes.encrypt(utf8.encode(secret), secretKey: await _masterKey(), aad: _aad(accountId, kind));
@@ -74,7 +101,9 @@ class AccountVault {
     await _saveRecords(records);
   }
 
-  Future<String?> get(String accountId, String kind) async {
+  Future<String?> get(String accountId, String kind) => _serialized(() => _get(accountId, kind));
+
+  Future<String?> _get(String accountId, String kind) async {
     final encoded = (await _records())[_recordId(accountId, kind)];
     if (encoded == null) return null;
     final clear = await _aes.decrypt(
@@ -85,12 +114,16 @@ class AccountVault {
     return utf8.decode(clear);
   }
 
-  Future<bool> has(String accountId, String kind) async => (await _records()).containsKey(_recordId(accountId, kind));
+  Future<bool> has(String accountId, String kind) =>
+      _serialized(() async => (await _records()).containsKey(_recordId(accountId, kind)));
 
-  Future<bool> hasAny(String accountId) async => (await _records()).keys.any((id) => id.startsWith('$accountId\u0000'));
+  Future<bool> hasAny(String accountId) =>
+      _serialized(() async => (await _records()).keys.any((id) => id.startsWith('$accountId\u0000')));
 
   /// 删单条,返回是否原本存在。落盘失败抛错。
-  Future<bool> deleteKind(String accountId, String kind) async {
+  Future<bool> deleteKind(String accountId, String kind) => _serialized(() => _deleteKind(accountId, kind));
+
+  Future<bool> _deleteKind(String accountId, String kind) async {
     final records = await _records();
     if (records.remove(_recordId(accountId, kind)) == null) return false;
     await _saveRecords(records);
@@ -98,7 +131,9 @@ class AccountVault {
   }
 
   /// 删账号全部记录,返回删除条数;删后复读核对,残留即抛错。
-  Future<int> deleteAccount(String accountId) async {
+  Future<int> deleteAccount(String accountId) => _serialized(() => _deleteAccount(accountId));
+
+  Future<int> _deleteAccount(String accountId) async {
     final records = await _records();
     final before = records.length;
     records.removeWhere((id, _) => id.startsWith('$accountId\u0000'));

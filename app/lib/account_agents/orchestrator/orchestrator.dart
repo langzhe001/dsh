@@ -71,22 +71,26 @@ class ApprovalQueue {
   final _pending = <String, ApprovalRequest>{};
   final _decided = <String, ApprovalOutcome>{};
   final _audit = <Map<String, Object?>>[];
-  List<Map<String, Object?>> get audit => List.unmodifiable(_audit);
+
+  /// 审计条目深拷贝回出,调用方改返回 map 不污染内部别名。
+  List<Map<String, Object?>> get audit => List.unmodifiable([for (final e in _audit) Map<String, Object?>.of(e)]);
 
   Future<void> _persistAudit(ApprovalRequest r, ApprovalOutcome outcome, int nowMs) async {
     if (!auditOptIn) return;
-    _audit.add({
+    final entry = {
       'id': r.id,
       'accountId': r.accountId,
       'toolId': r.toolId,
       'argsHash': r.argsHash,
       'outcome': outcome.name,
       'decidedMs': nowMs,
-    });
+    };
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
-    if (!await prefs.setString(_auditKey, jsonEncode(_audit))) {
+    // 先写盘成功才进内存,失败不留假审计/重复条目。
+    if (!await prefs.setString(_auditKey, jsonEncode([..._audit, entry]))) {
       throw StateError('APPROVAL_AUDIT_PERSIST_FAILED');
     }
+    _audit.add(entry);
   }
 
   Future<void> loadAudit() async {
@@ -94,13 +98,21 @@ class ApprovalQueue {
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
     final raw = prefs.getString(_auditKey);
     if (raw == null || raw.isEmpty) return;
+    final entries = [for (final e in jsonDecode(raw) as List) Map<String, Object?>.of((e as Map).cast())];
     _audit
       ..clear()
-      ..addAll([for (final e in jsonDecode(raw) as List) (e as Map).cast<String, Object?>()]);
+      ..addAll(entries);
+    // 已决策集随审计持久恢复:重启后同 id 不得重放再批。
+    for (final e in entries) {
+      final id = e['id'];
+      final outcome = ApprovalOutcome.values.where((o) => o.name == e['outcome']).firstOrNull;
+      if (id is String && outcome != null) _decided[id] = outcome;
+    }
   }
 
   /// 入队不覆盖:同 id 已 pending 或已决策一律拒绝,返回 false。
   bool enqueue(ApprovalRequest r) {
+    if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
     if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
     _pending[r.id] = r;
     return true;
@@ -127,9 +139,11 @@ class ApprovalQueue {
       return ApprovalOutcome.invalid;
     }
     final outcome = approved ? ApprovalOutcome.approved : ApprovalOutcome.rejected;
-    await _persistAudit(r, outcome, nowMs);
+    // 先消费后 await:并发 decide 第二个必见已决策,防双批。
+    // 审计落盘失败抛错且决策已消费(fail-closed,不重放)。
     _decided[id] = outcome;
     _pending.remove(id);
+    await _persistAudit(r, outcome, nowMs);
     return outcome;
   }
 
@@ -141,9 +155,9 @@ class ApprovalQueue {
     if (r.neverAutoApprove || !r.autoApproveAllowed || r.expiryMs <= nowMs) {
       return ApprovalOutcome.invalid;
     }
-    await _persistAudit(r, ApprovalOutcome.approved, nowMs);
     _decided[id] = ApprovalOutcome.approved;
     _pending.remove(id);
+    await _persistAudit(r, ApprovalOutcome.approved, nowMs);
     return ApprovalOutcome.approved;
   }
 
@@ -169,9 +183,16 @@ abstract final class Orchestrator {
     final out = <RegistryMember>[];
     for (final entry in byChannel.entries) {
       final accounts = [for (final m in entry.value) m.account!];
+      // 过 selectable 全查(执行器/门/渠道/抗封),不只看 executorReady。
+      // 粘性耗尽成员 selectable=false,但 pick 排序仍可另选他人。
       final eligible = {
         for (final m in entry.value)
-          if (m.executorReady && m.account!.id == m.id && m.account!.channel == entry.key) m.id,
+          if (m.selectable(nowMs) ||
+              (m.executorReady &&
+                  m.account!.id == m.id &&
+                  m.account!.channel == entry.key &&
+                  AntiBanPolicy.health(m.account!, nowMs) == AccountHealth.exhausted))
+            m.id,
       };
       final picked = AntiBanPolicy.pick(
         accounts,
@@ -194,21 +215,32 @@ abstract final class Orchestrator {
   static bool isParallel(GroupMode mode) => mode == GroupMode.parallel;
 
   /// brain_dispatch 解析:只认本轮 nonce 标记块,引用转发文本不执行。
+  static const maxDispatchTargets = 16;
+  static final _dispatchTargetPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$');
+
+  /// 上限+allowlist:nonce 须足够长,目标须成员 id 形态、去重、
+  /// 至多 16 个,块未闭合整块丢弃,只认第一块。
   static List<String> parseDispatch(String brainReply, String turnNonce) {
+    if (turnNonce.length < 16) return const [];
     final marker = 'brain_dispatch:$turnNonce';
-    final lines = brainReply.split('\n');
     final out = <String>[];
     var inside = false;
-    for (final line in lines) {
-      if (line.trim() == marker) {
+    var closed = false;
+    for (final line in brainReply.split('\n')) {
+      final t = line.trim();
+      if (!inside && !closed && t == marker) {
         inside = true;
-      } else if (inside && line.trim() == 'end_dispatch') {
+      } else if (inside && t == 'end_dispatch') {
         inside = false;
-      } else if (inside && line.trim().isNotEmpty) {
-        out.add(line.trim());
+        closed = true;
+        break;
+      } else if (inside && t.isNotEmpty) {
+        if (!_dispatchTargetPattern.hasMatch(t)) return const [];
+        if (!out.contains(t)) out.add(t);
+        if (out.length > maxDispatchTargets) return const [];
       }
     }
-    return out;
+    return closed ? out : const [];
   }
 
   /// 风控命中:停号冷却,不换号继续撞。

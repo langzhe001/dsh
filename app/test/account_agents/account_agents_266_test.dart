@@ -49,9 +49,9 @@ void main() {
   const now = 1000000;
 
   test('pick: gate closed stops round, sticky >=85 falls to five-tuple sort', () {
-    AccountChannelGate.remember(const AccountChannelSwitches(loaded: true));
+    AccountChannelGate.rememberForTest(const AccountChannelSwitches(loaded: true));
     expect(AntiBanPolicy.pick([rec('a', quota: 1)], now, channel: AccountChannel.muse), isNull);
-    AccountChannelGate.remember(
+    AccountChannelGate.rememberForTest(
       const AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true),
     );
     final picked = AntiBanPolicy.pick(
@@ -69,18 +69,19 @@ void main() {
   });
 
   test('resolveTargets via pick, executor unverified when webView unbound', () {
-    AccountChannelGate.remember(
+    AccountChannelGate.rememberForTest(
       const AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true),
     );
     final unbound = AccountRegistry.fromAccounts([rec('a', quota: 1)], executorReadyIds: {'a'});
     expect(unbound.single.executorReady, isFalse);
     expect(Orchestrator.resolveTargets(unbound, now), isEmpty);
+    // webViewBound 不可传参伪造:fromAccounts 执行器恒未就绪。
     final bound = AccountRegistry.fromAccounts(
       [rec('a', quota: 50), rec('b', quota: 10)],
       executorReadyIds: {'a', 'b'},
-      webViewBound: true,
     );
-    expect(Orchestrator.resolveTargets(bound, now).single.id, 'b');
+    expect(bound.every((m) => !m.executorReady), isTrue);
+    expect(Orchestrator.resolveTargets(bound, now), isEmpty);
   });
 
   test('fallback per channel + banned disables NeedsAuth', () {
@@ -133,11 +134,15 @@ void main() {
     expect(q2.audit.single['outcome'], 'approved');
   });
 
-  test('export D7 default off + 600k iterations', () async {
-    expect(() => EncryptedExport.exportAccounts([rec('a')], 'long-password-123'), throwsStateError);
-    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123', d7OptIn: true);
+  test('export D7 persistent consent + 600k iterations', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    expect(() => EncryptedExport.exportAccounts([rec('a')], 'long-password-123', prefs: prefs), throwsStateError);
+    await EncryptedExport.setExportConsent(true, prefs: prefs);
+    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123', prefs: prefs);
     expect(exported, contains('"iterations":600000'));
-    expect(() => EncryptedExport.previewImport(exported, 'long-password-123'), throwsStateError);
+    await EncryptedExport.setExportConsent(false, prefs: prefs);
+    expect(() => EncryptedExport.previewImport(exported, 'long-password-123', prefs: prefs), throwsStateError);
   });
 
   test('proxy clear removes vault, deletion notApplicable + cancel', () async {
@@ -155,7 +160,7 @@ void main() {
       store: store,
       vault: vault,
       profileExists: (_) async => false,
-      profileDeleter: (_) async => true,
+      profileDeleter: (_, _) async => true,
       mediaApplicable: false,
     );
     final receipt = await svc.delete(cleared);

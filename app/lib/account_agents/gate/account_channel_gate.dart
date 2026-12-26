@@ -5,6 +5,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -38,7 +39,10 @@ class AccountChannelSwitches {
       master: nextMaster,
       channels: nextChannels,
       loaded: loaded ?? this.loaded,
-      epoch: epoch ?? (flipped ? this.epoch + 1 : this.epoch),
+      // 代际单调:显式传小 epoch 也不得回退,防旧缓存复活。
+      epoch: (epoch ?? (flipped ? this.epoch + 1 : this.epoch)) < this.epoch
+          ? this.epoch
+          : (epoch ?? (flipped ? this.epoch + 1 : this.epoch)),
     );
   }
 }
@@ -75,14 +79,18 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   static AccountChannelSwitches? _decode(String? raw) {
     if (raw == null || raw.isEmpty) return null;
     final j = jsonDecode(raw);
-    if (j is! Map) throw const FormatException('GATE_STATE_CORRUPT');
+    if (j is! Map || j['master'] is! bool || j['channels'] is! List || j['epoch'] is! int || (j['epoch'] as int) < 0) {
+      throw const FormatException('GATE_STATE_CORRUPT');
+    }
+    final names = j['channels'] as List;
+    if (names.any((n) => n is! String || !AccountChannel.values.any((c) => c.name == n))) {
+      throw const FormatException('GATE_STATE_CORRUPT');
+    }
     return AccountChannelSwitches(
-      master: j['master'] == true,
-      channels: {
-        for (final n in (j['channels'] as List? ?? const [])) ...AccountChannel.values.where((c) => c.name == n),
-      },
+      master: j['master'] as bool,
+      channels: {for (final n in names) AccountChannel.values.byName(n as String)},
       loaded: true,
-      epoch: (j['epoch'] as num?)?.toInt() ?? 0,
+      epoch: j['epoch'] as int,
     );
   }
 
@@ -106,11 +114,20 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         }
         loaded = legacy;
       }
-      AccountChannelGate.remember(loaded);
+      // 旧多键一律删除:留着会在 v2 键丢失时复活旧开态。
+      await prefs.remove(_masterKey);
+      await prefs.remove(_epochKey);
+      for (final c in AccountChannel.values) {
+        await prefs.remove(_key(c));
+      }
+      if (prefs.containsKey(_masterKey) || prefs.containsKey(_epochKey)) {
+        throw StateError('GATE_LEGACY_KEY_RESIDUAL');
+      }
+      AccountChannelGate._remember(loaded);
       if (ref.mounted) state = loaded;
     } catch (_) {
       final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch);
-      AccountChannelGate.remember(closed);
+      AccountChannelGate._remember(closed);
       if (ref.mounted) state = closed;
     }
   }
@@ -119,7 +136,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   /// 「旧态 ∩ 新态」并抛错,落盘仍是旧值,重启与内存一致偏关。
   Future<void> _save(AccountChannelSwitches Function(AccountChannelSwitches) next) => _serialized(() async {
     await ready;
-    if (!ref.mounted) return;
+    if (!ref.mounted) throw StateError('GATE_UNMOUNTED');
     final prev = state;
     final target = next(prev);
     try {
@@ -128,18 +145,24 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         throw StateError('GATE_PERSIST_FAILED');
       }
     } catch (e) {
+      // 回滚态=旧∩新(偏关)+目标代际,并尝试把回滚态落盘,
+      // 使磁盘与内存一致;落盘再失败内存仍偏关且代际不回退。
       final rolledBack = AccountChannelSwitches(
         master: prev.master && target.master,
         channels: prev.channels.intersection(target.channels),
         loaded: true,
-        epoch: target.epoch,
+        epoch: target.epoch < prev.epoch ? prev.epoch : target.epoch,
       );
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_stateKey, _encode(rolledBack));
+      } catch (_) {}
       if (ref.mounted) state = rolledBack;
-      AccountChannelGate.remember(rolledBack);
+      AccountChannelGate._remember(rolledBack);
       throw StateError('GATE_PERSIST_FAILED: $e');
     }
     if (ref.mounted) state = target;
-    AccountChannelGate.remember(target);
+    AccountChannelGate._remember(target);
   });
 
   Future<void> setMaster(bool v) => _save((s) => s.copyWith(master: v));
@@ -154,7 +177,17 @@ final accountChannelGateProvider = NotifierProvider<AccountChannelGateController
 /// 无 Riverpod 上下文处的门控判定;未加载/无记录一律关(fail-closed)。
 abstract final class AccountChannelGate {
   static AccountChannelSwitches? _memory;
-  static void remember(AccountChannelSwitches s) => _memory = s;
+
+  /// 仅控制器可写内存态;代际单调合并,旧态不得覆盖新代际。
+  static void _remember(AccountChannelSwitches s) {
+    final cur = _memory;
+    _memory = (cur != null && s.epoch < cur.epoch)
+        ? AccountChannelSwitches(master: s.master, channels: s.channels, loaded: s.loaded, epoch: cur.epoch)
+        : s;
+  }
+
+  @visibleForTesting
+  static void rememberForTest(AccountChannelSwitches s) => _memory = s;
   static int get epoch => _memory?.epoch ?? 0;
   static bool allows(AccountChannel channel) => _memory?.allows(channel) ?? false;
 

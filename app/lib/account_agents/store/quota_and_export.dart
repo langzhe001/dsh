@@ -14,6 +14,8 @@ import 'dart:math';
 import 'package:cryptography/cryptography.dart' show Hmac, Pbkdf2, SecretBox, SecretKey;
 import 'package:cryptography/dart.dart' show DartAesGcm;
 
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../gate/account_channel_gate.dart';
 import 'account_store.dart';
 
@@ -25,13 +27,15 @@ class QuotaWindow {
 }
 
 abstract final class QuotaBoard {
-  /// 门关时显已关闭,不供缓存数(调用方传 gateOpen)。
-  static List<QuotaWindow?> board(List<AccountRecord> accounts, {required bool gateOpen}) {
-    if (!gateOpen) return [for (final _ in accounts) null];
-    return [
-      for (final a in accounts) a.quotaUsedPercent == null ? null : QuotaWindow(usedPercent: a.quotaUsedPercent!),
-    ];
-  }
+  /// 内部门判定:逐账号查其渠道门,调用方无从伪造 gateOpen;
+  /// 门关显已关闭不供缓存数,百分比钳制 0..100。
+  static List<QuotaWindow?> board(List<AccountRecord> accounts) => [
+    for (final a in accounts)
+      if (!AccountChannelGate.allows(a.channel) || a.quotaUsedPercent == null)
+        null
+      else
+        QuotaWindow(usedPercent: a.quotaUsedPercent!.clamp(0, 100)),
+  ];
 }
 
 class ImportPreview {
@@ -69,11 +73,43 @@ abstract final class EncryptedExport {
   };
 
   /// 导出账号元数据(allowlist),salt 内部生成,调用方无从复用/弱化。
-  static Future<String> exportAccounts(List<AccountRecord> accounts, String password, {bool d7OptIn = false}) async {
-    // D-7 默认不做:未显式 opt-in 一律拒绝,不静默提供导出面。
-    if (!d7OptIn) throw StateError('EXPORT_D7_NOT_ENABLED');
-    if (password.length < 12) throw ArgumentError('口令至少 12 位');
+  static const _consentKey = 'account_agents.export.d7_opt_in';
+
+  /// D-7 同意须持久化(设置页动作落盘),调用方布尔不作数。
+  static Future<void> setExportConsent(bool enabled, {SharedPreferences? prefs}) async {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    if (!await p.setBool(_consentKey, enabled) || p.getBool(_consentKey) != enabled) {
+      throw StateError('EXPORT_CONSENT_PERSIST_FAILED');
+    }
+  }
+
+  static Future<void> _requireConsent(SharedPreferences? prefs) async {
+    final p = prefs ?? await SharedPreferences.getInstance();
+    if (p.getBool(_consentKey) != true) throw StateError('EXPORT_D7_NOT_ENABLED');
+  }
+
+  static void _checkField(String? v, int max, String name) {
+    if (v != null && v.length > max) throw ArgumentError('EXPORT_FIELD_TOO_LONG:$name');
+  }
+
+  static Future<String> exportAccounts(
+    List<AccountRecord> accounts,
+    String password, {
+    SharedPreferences? prefs,
+  }) async {
+    await _requireConsent(prefs);
+    if (password.length < 12 || password.length > 256) throw ArgumentError('口令须 12..256 位');
     if (accounts.length > _maxAccounts) throw ArgumentError('EXPORT_TOO_MANY_ACCOUNTS');
+    if (accounts.map((a) => a.id).toSet().length != accounts.length) {
+      throw ArgumentError('EXPORT_DUPLICATE_ID');
+    }
+    for (final a in accounts) {
+      _checkField(a.id, 128, 'id');
+      _checkField(a.label, _maxFieldChars, 'label');
+      _checkField(a.timezone, 64, 'timezone');
+      _checkField(a.userAgent, _maxFieldChars, 'userAgent');
+      if (a.id.isEmpty || a.label.isEmpty) throw ArgumentError('EXPORT_FIELD_EMPTY');
+    }
     final random = Random.secure();
     final salt = List<int>.generate(32, (_) => random.nextInt(256));
     final saltB64 = base64Encode(salt);
@@ -99,8 +135,14 @@ abstract final class EncryptedExport {
 
   /// 导入预览:只解密校验不落盘。schema 外字段(含一切密钥字段)
   /// 出现即整包拒绝;预览记录不可直接启用。
-  static Future<ImportPreview> previewImport(String exported, String password, {bool d7OptIn = false}) async {
-    if (!d7OptIn) throw StateError('EXPORT_D7_NOT_ENABLED');
+  static Future<ImportPreview> previewImport(
+    String exported,
+    String password, {
+    SharedPreferences? prefs,
+    Set<String> existingIds = const {},
+  }) async {
+    await _requireConsent(prefs);
+    if (password.length < 12 || password.length > 256) throw ArgumentError('口令须 12..256 位');
     if (utf8.encode(exported).length > maxExportBytes) {
       throw const FormatException('EXPORT_TOO_LARGE');
     }
@@ -118,7 +160,7 @@ abstract final class EncryptedExport {
       throw const FormatException('EXPORT_FORMAT_UNSUPPORTED');
     }
     final salt = base64Decode(saltB64);
-    if (salt.length < 16 || salt.length > 64) {
+    if (salt.length != 32) {
       throw const FormatException('EXPORT_SALT_INVALID');
     }
     final clear = await _aes.decrypt(
@@ -147,18 +189,22 @@ abstract final class EncryptedExport {
       final channelName = e['channel'];
       if (id is! String ||
           id.isEmpty ||
-          id.length > _maxFieldChars ||
+          id.length > 128 ||
           label is! String ||
           label.isEmpty ||
           label.length > _maxFieldChars ||
           channelName is! String) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
-      if (!seen.add(id)) throw const FormatException('EXPORT_DUPLICATE_ID');
+      if (!seen.add(id) || existingIds.contains(id)) {
+        throw const FormatException('EXPORT_ID_COLLISION');
+      }
       final channel = AccountChannel.values.where((c) => c.name == channelName).firstOrNull;
       if (channel == null) throw const FormatException('EXPORT_CHANNEL_UNKNOWN');
-      if ((e['timezone'] != null && e['timezone'] is! String) ||
-          (e['userAgent'] != null && e['userAgent'] is! String)) {
+      if ((e['timezone'] != null && (e['timezone'] is! String || (e['timezone'] as String).length > 64)) ||
+          (e['userAgent'] != null &&
+              (e['userAgent'] is! String || (e['userAgent'] as String).length > _maxFieldChars)) ||
+          channelName.length > 32) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
       records.add(

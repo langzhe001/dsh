@@ -4,6 +4,7 @@ import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
 import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/quota_and_export.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   test('approval binding anti-replay, never auto approve', () async {
@@ -34,14 +35,16 @@ void main() {
   });
 
   test('dispatch only with turn nonce', () {
-    expect(Orchestrator.parseDispatch('brain_dispatch:n1\nsend x\nend_dispatch', 'n1'), ['send x']);
-    expect(Orchestrator.parseDispatch('brain_dispatch:old\nsend x\nend_dispatch', 'n1'), isEmpty);
+    const nonce = 'nonce-0123456789abcdef';
+    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\nmember-a\nend_dispatch', nonce), ['member-a']);
+    expect(Orchestrator.parseDispatch('brain_dispatch:old\nmember-a\nend_dispatch', nonce), isEmpty);
+    expect(Orchestrator.parseDispatch('brain_dispatch:n1\nmember-a\nend_dispatch', 'n1'), isEmpty);
   });
 
   test('channel flow gated + error classify cooldown', () {
-    AccountChannelGate.remember(const AccountChannelSwitches(loaded: true));
+    AccountChannelGate.rememberForTest(const AccountChannelSwitches(loaded: true));
     expect(() => ChannelFlow.steps(AccountChannel.muse), throwsA(isA<AccountGateClosedException>()));
-    AccountChannelGate.remember(
+    AccountChannelGate.rememberForTest(
       const AccountChannelSwitches(master: true, channels: {AccountChannel.muse}, loaded: true),
     );
     expect(ChannelFlow.steps(AccountChannel.muse).first, ChannelFlowStep.loginInProfile);
@@ -61,8 +64,11 @@ void main() {
       riskAcknowledgedMs: 1,
       createdMs: 0,
     );
-    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123', d7OptIn: true);
-    final preview = await EncryptedExport.previewImport(exported, 'long-password-123', d7OptIn: true);
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await EncryptedExport.setExportConsent(true, prefs: prefs);
+    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123', prefs: prefs);
+    final preview = await EncryptedExport.previewImport(exported, 'long-password-123', prefs: prefs);
     expect(preview.records.single.id, 'a');
     expect(preview.records.single.enabled, isFalse);
     expect(preview.records.single.proxyUrl, isNull);
