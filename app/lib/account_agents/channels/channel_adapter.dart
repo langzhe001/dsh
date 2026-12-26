@@ -255,16 +255,21 @@ abstract final class ChannelFlow {
     if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated')) {
       return ChannelErrorKind.banned;
     }
+    if (statusCode == 429) return ChannelErrorKind.rateLimited;
+    if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
+    if (statusCode != null && statusCode >= 300 && statusCode < 400) return ChannelErrorKind.auth;
+    if (hint.contains('captcha') || hint.contains('verify you are human') || hint.contains('验证码')) {
+      return ChannelErrorKind.captcha;
+    }
+    if (hint.contains('risk') || hint.contains('suspended') || hint.contains('风控')) {
+      return ChannelErrorKind.riskControl;
+    }
     if (hint.contains('protocol') ||
         hint.contains('unsupported version') ||
         hint.contains('upgrade required') ||
         statusCode == 426) {
       return ChannelErrorKind.protocolChanged;
     }
-    if (hint.contains('captcha') || hint.contains('verify you are human')) return ChannelErrorKind.captcha;
-    if (hint.contains('risk') || hint.contains('suspended')) return ChannelErrorKind.riskControl;
-    if (statusCode == 429) return ChannelErrorKind.rateLimited;
-    if (statusCode == 401 || statusCode == 403) return ChannelErrorKind.auth;
     if (statusCode != null && statusCode >= 500) return ChannelErrorKind.network;
     return ChannelErrorKind.unknown;
   }
@@ -308,17 +313,24 @@ abstract final class ChannelFlow {
     if (s.contains('BANNED') || s.contains('ACCOUNT_DISABLED') || s.contains('DEACTIVATED')) {
       return ChannelErrorKind.banned;
     }
-    if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN')) return ChannelErrorKind.captcha;
-    if (s.contains('429') || s.contains('RATE_LIMIT') || s.contains('RATE LIMIT') ||
-        s.contains('TOO MANY REQUESTS')) {
+    if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN') || raw.contains('验证码')) {
+      return ChannelErrorKind.captcha;
+    }
+    if (RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(s) ||
+        s.contains('RATE_LIMIT') ||
+        s.contains('RATE LIMIT') ||
+        s.contains('TOO MANY REQUESTS') ||
+        raw.contains('限流') ||
+        raw.contains('请求过于频繁') ||
+        raw.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
     if (s.contains('RISK') || s.contains('SUSPENDED') || s.contains('WAF') ||
-        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT')) {
+        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT') || raw.contains('风控') || raw.contains('封禁')) {
       return ChannelErrorKind.riskControl;
     }
     if (s.contains('NEEDS_AUTH') || s.contains('HTTP_401') || s.contains('HTTP_403') ||
-        s.contains('HANDSHAKE_401') || s.contains('HANDSHAKE_403')) {
+        s.contains('HANDSHAKE_401') || s.contains('HANDSHAKE_403') || raw.contains('登录失效') || raw.contains('登录已过期')) {
       return ChannelErrorKind.auth;
     }
     if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP_426')) {

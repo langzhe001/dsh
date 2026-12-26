@@ -65,6 +65,8 @@ class RegistryMember {
             account != null &&
             account!.id == id &&
             account!.channel == channel &&
+            account!.authSource == AuthSource.verified &&
+            account!.authCookieExact &&
             // Muse 额度未知/>=85 不可选(无抓取源,未知按50%估
             // 放行派发后才拒是假安全);须人工确认额度后才可选。
             (channel != AccountChannel.muse ||

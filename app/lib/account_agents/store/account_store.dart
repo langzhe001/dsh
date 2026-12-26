@@ -54,7 +54,9 @@ class AccountRecord {
     required this.createdMs,
   }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100),
        authenticated = needsAuth ? false : authenticated,
-       authSource = (needsAuth || !authenticated) ? AuthSource.none : authSource,
+       authSource = (needsAuth || !authenticated)
+           ? AuthSource.none
+           : (authSource == AuthSource.verified && !authCookieExact ? AuthSource.userAttested : authSource),
        // verified 必须有精确会话 cookie 名核实标记;无标记的
        // verified(旧版任意 cookie 捕获)构造即降自证,迁移不冒充。
        authCookieExact = authSource == AuthSource.verified && authCookieExact && authenticated && !needsAuth;
@@ -641,7 +643,7 @@ final class AccountStore {
   Future<AccountRecord> markUsed(
     AccountRecord record,
     int nowMs, {
-    int busyMs = 300000,
+    int busyMs = 660000,
     required String reservationToken,
   }) => _serialized(() async {
     _requireNotDeleting(record.id);
@@ -649,6 +651,14 @@ final class AccountStore {
     // 忙所有权:须持本账号预留 token,任意调用方不得占忙。
     if (!AntiBanPolicy.ownsReservation(stored.id, reservationToken, nowMs)) {
       throw StateError('RESERVATION_TOKEN_MISMATCH');
+    }
+    // 锁内复查停轮/隔离/exact:排队期间停号落地不得照常发送。
+    final all = await _list();
+    if (AntiBanPolicy.isQuarantined(stored.channel) ||
+        all.any((a) => a.channel == stored.channel && (a.cooldownUntilMs > nowMs || a.needsAuth)) ||
+        stored.authSource != AuthSource.verified ||
+        !stored.authCookieExact) {
+      throw StateError('MARK_USED_STOP_ROUND');
     }
     if (nowMs < stored.lastUsedMs) throw StateError('CLOCK_ROLLBACK');
     return _upsert(

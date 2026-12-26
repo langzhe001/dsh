@@ -96,7 +96,7 @@ abstract final class AntiBanPolicy {
   }
 
   /// 并发预留:同步原子占号,同账号第二路 pick 必落空/另选。
-  static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 300000}) {
+  static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 660000}) {
     _pruneReservations(nowMs);
     if (_reservations.containsKey(a.id) || !usable(a, nowMs)) return null;
     final r0 = Random.secure();
@@ -111,7 +111,9 @@ abstract final class AntiBanPolicy {
     return _reservations[accountId]?.token == token;
   }
 
+  static final _claimedTokens = <String>{};
   static bool releaseReservation(String token) {
+    _claimedTokens.remove(token);
     final id = _reservations.entries.where((e) => e.value.token == token).firstOrNull?.key;
     if (id == null) return false;
     _reservations.remove(id);
@@ -289,6 +291,7 @@ abstract final class AntiBanPolicy {
     if (reservation.accountId != accountId || !ownsReservation(accountId, reservation.token, nowMs)) {
       return null;
     }
+    if (!_claimedTokens.add(reservation.token)) return null; // 二次收养拒绝,防双发
     // 预留后复查停轮:同渠道任一冷却/NeedsAuth/隔离即拒绝,
     // 本号健康非 ok/warnQuota(busy 为本轮占号豁免)拒绝。
     // 收养回退全查:门/custom origin/停轮/冲突/verified 精确 cookie/

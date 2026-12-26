@@ -1,7 +1,6 @@
 // 2.6.22:小G 活阻断12项负例——429重抛/部分分类/hark needs-auth/
 // 停轮语义/基线帧去重/隔离令牌/手动额度守卫/TTL未来戳/syncQuota CAS/
 // 收养全查/捕获重读/verified凭据。
-import 'dart:convert';
 import 'package:dsh_app/account_agents/channels/channel_adapter.dart';
 import 'package:dsh_app/account_agents/channels/cue_sender.dart';
 import 'package:dsh_app/account_agents/channels/hark_sender.dart';

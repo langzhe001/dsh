@@ -102,7 +102,9 @@ void main() {
       String? body,
     }) async {
       if (path.endsWith('/conversations/main')) return (200, '{"conversationId":"c"}');
-      if (path.endsWith('/sync/poll')) return (200, '{"frames":[]}');
+      if (path.endsWith('/sync/poll')) {
+        return (200, jsonEncode({'frames': [jsonEncode({'type':'snapshot','data':{'messages':[]}})]}));
+      }
       return (429, 'rate limited');
     }
 

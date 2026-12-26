@@ -235,6 +235,9 @@ abstract final class CueSender {
       // 部分分类:有错误帧即终态抛错带部分文本,network 类也不当成功。
       throw CueSendException(acc.errorMsg!, outcome: TurnOutcome.submitted, kind: errKind, partialText: text);
     }
+    if (!acc.settled && text.isNotEmpty) {
+      throw CueSendException('Cue 流未终态(截断)', outcome: TurnOutcome.submitted, partialText: text);
+    }
     if (text.isEmpty) {
       // 已提交但无有效回复:cue 永不 DOM 回退,只如实抛。
       throw CueSendException(

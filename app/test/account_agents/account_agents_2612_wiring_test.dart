@@ -16,6 +16,8 @@ AccountRecord _account({bool enabled = true, bool authenticated = true}) => Acco
   profileId: 'profile-1',
   enabled: enabled,
   authenticated: authenticated,
+  authSource: AuthSource.verified,
+  authCookieExact: true,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: 30,
   quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,

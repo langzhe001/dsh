@@ -101,6 +101,7 @@ class MuseStreamAccumulator {
   bool approvalSignal = false;
   String? approvalId;
   String? sessionId;
+  String? errorMsg;
 
   String get text => _text.trim();
 
@@ -139,6 +140,9 @@ class MuseStreamAccumulator {
     if (isMuseApprovalEvent(low) || hint.isNotEmpty) {
       approvalSignal = true;
       if (hint.isNotEmpty) approvalId = hint;
+    }
+    if (low.contains('error') || low.contains('rate_limit') || low.contains('429')) {
+      errorMsg ??= _str(payload['message']).isNotEmpty ? _str(payload['message']) : name;
     }
     switch (name) {
       case 'message.user':
@@ -257,8 +261,17 @@ abstract final class MuseSender {
         partialText: acc.text,
       );
     }
+    if (acc.errorMsg != null) {
+      throw MuseSendException(acc.errorMsg!,
+          outcome: TurnOutcome.submitted,
+          kind: ChannelFlow.classifyNativeError(acc.errorMsg!),
+          partialText: acc.text);
+    }
     if (acc.text.isEmpty) {
       throw MuseSendException('Muse 未返回有效回复(已提交,不重发)', outcome: TurnOutcome.submitted);
+    }
+    if (!acc.finished) {
+      throw MuseSendException('Muse 流未终态(截断)', outcome: TurnOutcome.submitted, partialText: acc.text);
     }
     return acc.text;
   }

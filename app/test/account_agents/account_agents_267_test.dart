@@ -46,6 +46,8 @@ AccountRecord rec(
   hasProxy: hasProxy || proxy != null,
   enabled: enabled,
   authenticated: !needsAuth,
+  authSource: AuthSource.verified,
+  authCookieExact: true,
   needsAuth: needsAuth,
   quotaUsedPercent: quota,
   quotaUpdatedMs: 1000000,
@@ -179,6 +181,8 @@ void main() {
         customSiteOrigin: ch == AccountChannel.custom ? 'https://example.com' : null,
         enabled: true,
         authenticated: true,
+  authSource: AuthSource.verified,
+  authCookieExact: true,
         riskAcknowledgedMs: 1,
         createdMs: 0,
       );

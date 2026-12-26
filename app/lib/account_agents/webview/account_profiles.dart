@@ -143,7 +143,7 @@ abstract final class AccountProfileStoreBridge {
     // 禁用+needsAuth(重新登录)必须可捕获;启用中正常/额度警告
     // 可刷新捕获。忙碌一律拒绝;启用态冷却/耗尽拒绝(停号不撞)。
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final loginCapture = !account.enabled && (!account.authenticated || account.needsAuth);
+    final loginCapture = !account.enabled; // 停用态可重登/刷新捕获,启用态另查
     final refreshCapture =
         account.enabled &&
         account.authenticated &&

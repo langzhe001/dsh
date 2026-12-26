@@ -86,7 +86,8 @@ abstract final class HarkSender {
     final mainJson = _json(mainBody);
     final cid = (mainJson['conversationId'] ?? mainJson['id'])?.toString().trim() ?? '';
     if (cid.isEmpty) {
-      throw HarkSendException('Hark 主会话缺少 conversationId', outcome: TurnOutcome.notSubmitted);
+      throw HarkSendException('Hark 主会话缺少 conversationId',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.protocolChanged);
     }
     final managerId = _uuid();
     final messages = <String, _Msg>{};
@@ -95,7 +96,7 @@ abstract final class HarkSender {
     final seenFrames = <String>{};
     var baselineOk = false;
     for (var i = 0; i < 2 && !baselineOk; i++) {
-      baselineOk = await _poll(t, account, cid, managerId, messages, seenFrames: seenFrames);
+      baselineOk = await _poll(t, account, cid, managerId, messages, seenFrames: seenFrames, requireSnapshot: true);
     }
     if (!baselineOk) {
       throw HarkSendException('Hark 预轮询基线失败,未发送防假回复',
@@ -205,6 +206,7 @@ abstract final class HarkSender {
     Map<String, _Msg> messages, {
     bool submitted = false,
     Set<String>? seenFrames,
+    bool requireSnapshot = false,
   }) async {
     final (status, body) = await _get(t, a, '$_api/sync/poll', {
       'conversationId': cid,
@@ -219,12 +221,14 @@ abstract final class HarkSender {
           outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
           kind: ChannelErrorKind.auth);
     }
-    if (status == 429) {
-      throw HarkSendException('Hark 限流 429',
-          outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
-          kind: ChannelErrorKind.rateLimited);
+    if (status < 200 || status >= 300) {
+      final kind = ChannelFlow.classify(status, body);
+      if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
+        throw HarkSendException('Hark 轮询 HTTP $status',
+            outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: kind);
+      }
+      return false;
     }
-    if (status < 200 || status >= 300) return false;
     // 基线严格:2xx 但 body 非 JSON 对象/frames 非列表=畸形,
     // 不算基线成功(假基线会把旧回复认成本轮)。空 frames 合法。
     final decoded = _jsonOrNull(body);
@@ -240,14 +244,23 @@ abstract final class HarkSender {
       final type = v['type'];
       if (type == 'snapshot') {
         final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
-        if (data['messages'] is! List && data['messages'] is! Map) return false;
+        final msgs = data['messages'];
+        if (msgs is List) {
+          if (msgs.any((m) => m is! Map || (m['id']?.toString() ?? '').isEmpty || m['role'] is! String)) return false;
+        } else if (msgs is Map) {
+          if (msgs.values.any((m) => m is! Map || m['role'] is! String)) return false;
+        } else {
+          return false;
+        }
       } else if (type == 'patches') {
-        if (v['data'] is! List && v['patches'] is! List) return false;
+        final patches = v['data'] is List ? v['data'] as List : v['patches'];
+        if (patches is! List || patches.any((p) => p is! Map)) return false;
       } else {
         return false;
       }
       parsed.add(v);
     }
+    if (requireSnapshot && !parsed.any((v) => v['type'] == 'snapshot')) return false;
     for (final v in parsed) {
       // 基线去重按帧指纹:重放帧整帧跳过;合法重复 delta 文本
       // 在不同帧中照常拼接,不按内容误杀。
@@ -260,12 +273,13 @@ abstract final class HarkSender {
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m) {
     final mid = (m['id']?.toString() ?? id ?? '').trim();
     if (mid.isEmpty) return;
-    final msg = _Msg(
-      m['role']?.toString() ?? '',
-      (m['content'] ?? m['text'] ?? m['message'] ?? '').toString(),
-      m['isStreaming'] == true,
-    );
-    messages[mid] = msg;
+    final incoming = (m['content'] ?? m['text'] ?? m['message'] ?? '').toString();
+    final prev = messages[mid];
+    // 单调合并:陈旧 snapshot/entry_add 不回滚已累加内容。
+    final content = (prev != null && prev.content.startsWith(incoming) && prev.content.length > incoming.length)
+        ? prev.content
+        : incoming;
+    messages[mid] = _Msg(m['role']?.toString() ?? prev?.role ?? '', content, m['isStreaming'] == true);
   }
 
   static void _applyFrame(Map<String, dynamic> frame, Map<String, _Msg> messages) {
@@ -322,7 +336,7 @@ abstract final class HarkSender {
   ) {
     // 优先本轮 responseMessageId,其次新 assistant 消息。
     final direct = messages[responseId];
-    if (direct != null) {
+    if (direct != null && direct.role == 'assistant') {
       // 本轮 responseId 已出现只等它,不 fallback 认别的新消息。
       return (!direct.streaming && direct.content.trim().isNotEmpty) ? direct.content.trim() : '';
     }

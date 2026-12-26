@@ -38,6 +38,8 @@ AccountRecord rec(
   customSiteOrigin: origin,
   enabled: true,
   authenticated: !needsAuth,
+  authSource: AuthSource.verified,
+  authCookieExact: true,
   needsAuth: needsAuth,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: 10,

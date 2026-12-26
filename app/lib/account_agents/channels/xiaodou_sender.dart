@@ -354,10 +354,11 @@ abstract final class XiaodouSender {
       );
     }
     var text = acc.combinedText;
+    var pollCompleted = false;
     // 空/未完:recent_conv 轮询回退(原版 6 次×1.5s),不重发。
     if (text.isEmpty || !acc.finished) {
       final poll = pollTransport ?? AccountProfileStoreBridge.xiaodouRecent;
-      for (var i = 0; i < 6 && text.isEmpty; i++) {
+      for (var i = 0; i < 6 && (text.isEmpty || !acc.finished); i++) {
         if (pollDelay > Duration.zero) await Future<void>.delayed(pollDelay);
         try {
           final messages = await poll(account, limit: 12);
@@ -367,7 +368,7 @@ abstract final class XiaodouSender {
             conversationId: acc.conversationId ?? result.conversationId,
             startedSec: startedMs ~/ 1000,
           );
-          if (found != null && found.length > text.length) text = found;
+          if (found != null && found.length > text.length) { text = found; pollCompleted = true; }
         } catch (e) {
           // 轮询 429/auth/风控不得吞:重抛停号带部分文本。
           final kind = ChannelFlow.classifyNativeError('$e');
@@ -378,6 +379,10 @@ abstract final class XiaodouSender {
           break; // 网络抖动不掩盖已提交事实
         }
       }
+    }
+    if (!acc.finished && !pollCompleted && text.isNotEmpty) {
+      // 轮询补全后仍未终态:部分文本抛错不冒充完整回复。
+      throw XiaodouSendException('小豆流未终态(截断)', outcome: TurnOutcome.submitted, partialText: text);
     }
     if (text.isEmpty) {
       // 已提交但无有效回复:小豆永不 DOM 回退,只如实抛。

@@ -23,6 +23,8 @@ AccountRecord rec(
   profileId: profile ?? 'p-$id',
   enabled: !needsAuth,
   authenticated: !needsAuth,
+  authSource: AuthSource.verified,
+  authCookieExact: true,
   needsAuth: needsAuth,
   quotaUsedPercent: quota,
   quotaUpdatedMs: 1000000,

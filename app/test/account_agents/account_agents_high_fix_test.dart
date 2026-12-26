@@ -47,6 +47,8 @@ AccountRecord rec(
   hasProxy: proxy != null,
   enabled: true,
   authenticated: auth,
+  authSource: AuthSource.verified,
+  authCookieExact: true,
   busyUntilMs: busy,
   cooldownUntilMs: cooldown,
   riskAcknowledgedMs: 1,
