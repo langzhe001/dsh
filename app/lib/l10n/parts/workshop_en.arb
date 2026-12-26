@@ -175,7 +175,7 @@
   "workshopDisclosureWorker": "Workshop that receives the credential",
   "workshopDisclosureAccount": "Account service that confirms who you are",
   "workshopDisclosureUse": "Sent only when submitting, managing uploads, or reporting. Used solely to verify your identity with GitHub — never stored.",
-  "workshopDisclosureKept": "Credentials stay on this phone along with your approval of both addresses. You’ll be asked again if either changes.",
+  "workshopDisclosureKept": "Credentials stay on this phone. Your approval is valid for this session only; you’ll be asked again next launch, and if either address changes.",
   "workshopDisclosureStale": "The addresses just changed. Please confirm the ones shown now.",
   "workshopDisclosureAccept": "Agree and continue",
   "workshopDisclosureDecline": "Not now",

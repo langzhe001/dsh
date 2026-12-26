@@ -350,4 +350,26 @@ class SafPathResolverTest {
         assertFalse(resolver.isProtected(id("rootfs:/root-link")))
         assertEquals(SafNodeKind.SYMLINK, resolver.requireMutableEntry(id("rootfs:/root-link")).stat!!.kind)
     }
+
+    @Test fun credentialFilesAndDirectoriesAreHiddenAtAnyDepth() {
+        val hidden = listOf(
+            "root/.env", "root/workspace/project/.env.local",
+            "root/.dsh/profiles/default/cordis.patch.yml",
+            "root/.gemini/oauth_creds.json", "root/.qwen/oauth_creds.json",
+            "root/.local/share/opencode/auth.json",
+            "root/.dsh/dsh-go/ask.json",
+            "root/.ssh/id_ed25519", "root/.aws/credentials",
+            "root/.npmrc", "root/workspace/.netrc", "root/.git-credentials",
+            "root/.config/gcloud/application_default_credentials.json",
+            "root/.config/gh/hosts.yml",
+        )
+        for (path in hidden) {
+            file(path, "secret")
+            denied("rootfs:/$path")
+            assertTrue(path, resolver.isHidden(id("rootfs:/$path")))
+        }
+        // Ordinary files next to them stay visible.
+        val visible = file("root/workspace/project/readme.md")
+        assertEquals(visible, resolve("workspace:/project/readme.md").file)
+    }
 }

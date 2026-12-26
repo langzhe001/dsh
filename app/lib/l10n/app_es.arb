@@ -11712,7 +11712,7 @@
   "workshopDisclosureWorker": "Taller que recibe la credencial",
   "workshopDisclosureAccount": "Servicio de cuentas que confirma quién eres",
   "workshopDisclosureUse": "Solo se envía al subir, gestionar envíos o reportar. Se usa únicamente para verificar tu identidad con GitHub y nunca se guarda.",
-  "workshopDisclosureKept": "Las credenciales se guardan solo en este teléfono junto con tu consentimiento para ambas direcciones; se te volverá a preguntar si alguna cambia.",
+  "workshopDisclosureKept": "Las credenciales se guardan solo en este teléfono. Tu consentimiento vale solo para esta sesión; se te volverá a preguntar en el próximo inicio y si alguna dirección cambia.",
   "workshopDisclosureStale": "Las direcciones acaban de cambiar. Confirma las que se muestran ahora.",
   "workshopDisclosureAccept": "Aceptar y continuar",
   "workshopDisclosureDecline": "Ahora no",

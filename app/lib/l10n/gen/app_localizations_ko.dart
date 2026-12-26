@@ -38888,7 +38888,7 @@ class L10nKo extends L10n {
   String get workshopDisclosureUse => '작품 제출, 업로드 관리 및 신고 시에만 함께 전송되며, GitHub 신원 확인 용도로만 사용하고 저장하지 않아요.';
 
   @override
-  String get workshopDisclosureKept => '자격 증명은 이 기기에만 저장되며 위 두 주소에 대한 동의 내역도 함께 기록돼요. 주소가 바뀌면 다시 확인을 요청해요.';
+  String get workshopDisclosureKept => '자격 증명은 이 기기에만 저장돼요. 동의는 이번 실행에서만 유효하며, 다음 실행 때나 주소가 바뀌면 다시 확인을 요청해요.';
 
   @override
   String get workshopDisclosureStale => '주소가 방금 변경됐어요. 현재 표시된 주소를 다시 확인해 주세요.';

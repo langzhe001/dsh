@@ -40585,7 +40585,7 @@ class L10nEn extends L10n {
 
   @override
   String get workshopDisclosureKept =>
-      'Credentials stay on this phone along with your approval of both addresses. You’ll be asked again if either changes.';
+      'Credentials stay on this phone. Your approval is valid for this session only; you’ll be asked again next launch, and if either address changes.';
 
   @override
   String get workshopDisclosureStale => 'The addresses just changed. Please confirm the ones shown now.';

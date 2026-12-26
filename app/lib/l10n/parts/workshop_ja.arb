@@ -109,7 +109,7 @@
   "workshopDisclosureWorker": "認証情報を受け取るワークショップ",
   "workshopDisclosureAccount": "本人確認を行うアカウントサービス",
   "workshopDisclosureUse": "投稿・投稿の管理・通報のときにのみ送信され、GitHubでの本人確認だけに使われます。サーバーには保存されません。",
-  "workshopDisclosureKept": "認証情報と上記2つのURLへの同意は端末内にのみ保存されます。いずれかのURLが変わった場合は再度確認します。",
+  "workshopDisclosureKept": "認証情報は端末内にのみ保存されます。同意は今回の起動中のみ有効で、次回起動時やURLが変わった場合は再度確認します。",
   "workshopDisclosureStale": "URLが先ほど変更されました。現在表示されている内容で改めて確認してください。",
   "workshopDisclosureAccept": "同意して続行",
   "workshopDisclosureDecline": "今はしない",

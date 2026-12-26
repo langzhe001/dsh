@@ -38829,7 +38829,7 @@ class L10nJa extends L10n {
   String get workshopDisclosureUse => '投稿・投稿の管理・通報のときにのみ送信され、GitHubでの本人確認だけに使われます。サーバーには保存されません。';
 
   @override
-  String get workshopDisclosureKept => '認証情報と上記2つのURLへの同意は端末内にのみ保存されます。いずれかのURLが変わった場合は再度確認します。';
+  String get workshopDisclosureKept => '認証情報は端末内にのみ保存されます。同意は今回の起動中のみ有効で、次回起動時やURLが変わった場合は再度確認します。';
 
   @override
   String get workshopDisclosureStale => 'URLが先ほど変更されました。現在表示されている内容で改めて確認してください。';

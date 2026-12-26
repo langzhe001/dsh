@@ -70408,7 +70408,7 @@ abstract class L10n {
   /// No description provided for @workshopDisclosureKept.
   ///
   /// In zh, this message translates to:
-  /// **'凭据仅存于本机，同时记录你已同意上述两个地址；若任一地址变动会重新确认。'**
+  /// **'凭据仅存于本机。同意只在本次运行内有效，下次打开会重新确认；任一地址变动也会重新确认。'**
   String get workshopDisclosureKept;
 
   /// No description provided for @workshopDisclosureStale.

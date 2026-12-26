@@ -29,6 +29,25 @@ internal object SafCredentialPaths {
         val rest = parts.drop(1)
         fun named(index: Int, vararg names: String): Boolean =
             rest.getOrNull(index)?.let { segment -> names.any { segment == it || segment.startsWith("$it.") } } == true
+        // Credential files and directories anywhere under the guest home,
+        // workspace projects included: a file manager granted the workspace
+        // must not become a way to read project secrets either.
+        if (rest.any { it in CREDENTIAL_DIRS }) return true
+        if (rest.zipWithNext().any { (dir, sub) -> dir == ".config" && sub in setOf("gcloud", "gh") }) return true
+        if (rest.any { segment ->
+                segment in CREDENTIAL_FILES ||
+                    segment == ".env" || segment.startsWith(".env.") ||
+                    segment.startsWith("id_rsa") || segment.startsWith("id_ed25519") ||
+                    segment.startsWith("id_ecdsa") || segment.startsWith("id_dsa")
+            }) return true
+        // OAuth stores of the external agent CLIs (see oauth-detect.js).
+        if (rest[0] in setOf(".gemini", ".qwen") && named(1, "oauth_creds.json")) return true
+        if (rest.size > 3 && rest.subList(0, 3) == listOf(".local", "share", "opencode") &&
+            named(3, "auth.json")) return true
+        // The ask endpoint file carries its token next to the endpoint.
+        if (rest.zipWithNext().any { (dir, file) ->
+                dir == "dsh-go" && (file == "ask.json" || file.startsWith("ask.json."))
+            }) return true
         // The engine's own credential store.
         if (rest[0] == ".dsh" && named(1, ".credentials.yaml")) return true
         // CLI sign-in / key files the agents keep under the guest home.
@@ -43,12 +62,24 @@ internal object SafCredentialPaths {
             if (tail[0] in setOf("channel-homes", "gateway", "remote", "peers")) return true
             fun tailNamed(index: Int, vararg names: String): Boolean =
                 tail.getOrNull(index)?.let { segment -> names.any { segment == it || segment.startsWith("$it.") } } == true
-            if (tailNamed(0, ".mode-hmac-key", "session-modes.json", "model-channels.json", "host.json")) return true
+            if (tailNamed(0, ".mode-hmac-key", "session-modes.json", "model-channels.json", "host.json",
+                    "oauth-backup.json")) return true
             if (tail[0] == "hive" && tailNamed(1, "defaults.json")) return true
         }
         return false
     }
 
+    /** Whole directories that exist only to hold credentials. */
+    private val CREDENTIAL_DIRS = setOf(
+        ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".docker",
+    )
+
+    /** Well-known credential / secret-bearing file names, at any depth. */
+    private val CREDENTIAL_FILES = setOf(
+        ".envrc", ".npmrc", ".netrc", ".git-credentials", ".pypirc",
+        ".dockercfg", ".claude.json", "cordis.patch.yml",
+        ".credentials.json", ".credentials.yaml", "oauth_creds.json",
+    )
 }
 
 /** Interprets links in the guest namespace. Callers must pin directories before host I/O. */

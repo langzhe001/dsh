@@ -41258,7 +41258,7 @@ class L10nEs extends L10n {
 
   @override
   String get workshopDisclosureKept =>
-      'Las credenciales se guardan solo en este teléfono junto con tu consentimiento para ambas direcciones; se te volverá a preguntar si alguna cambia.';
+      'Las credenciales se guardan solo en este teléfono. Tu consentimiento vale solo para esta sesión; se te volverá a preguntar en el próximo inicio y si alguna dirección cambia.';
 
   @override
   String get workshopDisclosureStale => 'Las direcciones acaban de cambiar. Confirma las que se muestran ahora.';
