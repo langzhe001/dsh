@@ -232,20 +232,15 @@ abstract final class MuseSender {
         throw MuseSendException('Muse CVM 机密实例需网页端证明,未提交',
             outcome: TurnOutcome.notSubmitted, cvmFallback: true);
       }
-      if (s.contains('PRE_BANNED')) {
-        throw MuseSendException('Muse 账号被封/禁用', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.banned);
-      }
-      if (s.contains('PRE_RISK')) {
-        throw MuseSendException('Muse 风控拦截(未提交): $s',
-            outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.riskControl);
-      }
+      // 429/风控/封禁一律分类停号冷却,不得落 network 绕过落盘。
+      final kind = ChannelFlow.classifyNativeError(s);
       if (s.contains('PRE_')) {
-        throw MuseSendException('Muse 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+        throw MuseSendException('Muse 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind);
       }
       if (s.contains('POST_')) {
-        throw MuseSendException('Muse 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+        throw MuseSendException('Muse 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind);
       }
-      throw MuseSendException('Muse 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+      throw MuseSendException('Muse 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind);
     }
     final acc = MuseStreamAccumulator();
     for (final line in result.lines) {
@@ -276,17 +271,21 @@ abstract final class MuseSender {
     String prompt, {
     MuseTransport? transport,
     int? nowMs,
+    AccountReservation? existingReservation,
   }) async {
     AccountChannelGate.require(AccountChannel.muse);
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
-    final picked = AntiBanPolicy.pickAndReserve(
-      accounts,
-      now,
-      channel: AccountChannel.muse,
-      stickyId: accountId,
-      eligibleIds: {accountId},
-    );
+    final picked = existingReservation != null
+        ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
+            channel: AccountChannel.muse, accountId: accountId)
+        : AntiBanPolicy.pickAndReserve(
+            accounts,
+            now,
+            channel: AccountChannel.muse,
+            stickyId: accountId,
+            eligibleIds: {accountId},
+          );
     if (picked == null) {
       throw MuseSendException('Muse 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
@@ -300,7 +299,13 @@ abstract final class MuseSender {
       }
       // 抗风控加严(自创,严于原版):额度 >=85 直接拒发不等 100;
       // 多个启用 Muse 号同出口无独立代理一律拒发,防关联判定。
-      if ((account.quotaUsedPercent ?? 0) >= AntiBanPolicy.quotaWarnPercent) {
+      // 额度未知拒发:无额度抓取渠道,未知按 0 放行是假安全;
+      // 须人工/抓取确认已用 <85 才可发(抗风控加严)。
+      if (account.quotaUsedPercent == null) {
+        throw MuseSendException('Muse 额度未知,加严拒发保号(先确认额度已用 <85%)',
+            outcome: TurnOutcome.notSubmitted);
+      }
+      if (account.quotaUsedPercent! >= AntiBanPolicy.quotaWarnPercent) {
         throw MuseSendException('Muse 额度已用 >=85%,加严拒发保号', outcome: TurnOutcome.notSubmitted);
       }
       final sharedEgress = accounts
@@ -328,7 +333,7 @@ abstract final class MuseSender {
       }).catchError((_) => account);
       rethrow;
     } finally {
-      AntiBanPolicy.releaseReservation(reservation.token);
+      if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }
 }
@@ -343,7 +348,7 @@ void registerMuseExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
-        send: (prompt) => MuseSender.sendWithAntiBan(store, a.id, prompt),
+        send: (prompt, {reservation}) => MuseSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
       ),
     );
   }

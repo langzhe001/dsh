@@ -307,7 +307,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val profile = store.getProfile(name)
                                 ?: return result.error("PROFILE_MISSING", name, null)
                             val cookie = profile.cookieManager.getCookie(url)
-                            if (cookie.isNullOrEmpty()) {
+                            // verified 会话 cookie 名核实:任意 cookie
+                            // (统计/访客/cf)不算登录。已知渠道认会话名,
+                            // 其余认 session/auth/token 名形态且值非空。
+                            if (cookie.isNullOrEmpty() || !hasSessionCookie(channel, cookie)) {
                                 result.success(null)
                             } else {
                                 result.success(storeCookieEncrypted(name, cookie))
@@ -319,6 +322,26 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
             }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun hasSessionCookie(channel: String, cookie: String): Boolean {
+        val names = cookie.split(";").mapNotNull { part ->
+            val kv = part.trim().split("=", limit = 2)
+            if (kv.size == 2 && kv[1].trim().trim('"').isNotEmpty()) kv[0].trim().lowercase() else null
+        }.toSet()
+        val exact = when (channel) {
+            "xiaodou" -> setOf("sessionid", "sid_tt", "sessionid_ss")
+            "cue" -> setOf("cue_session_id", "session_id")
+            "grok" -> setOf("auth_token")
+            "hark" -> setOf("better-auth.session_token", "__secure-better-auth.session_token")
+            else -> emptySet()
+        }
+        if (exact.isNotEmpty()) return names.any { it in exact }
+        // muse/instinct/custom:会话名形态,排除统计/访客/cf 类。
+        val deny = setOf("_ga", "_gid", "cf_clearance", "__cf_bm", "guest_id", "visitor_id", "device_id")
+        return names.any { n ->
+            n !in deny && (n.contains("session") || n.contains("auth") || n.contains("token"))
         }
     }
 
@@ -763,11 +786,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private val random = java.security.SecureRandom()
 
         init {
-            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
-            socket = factory.createSocket() as javax.net.ssl.SSLSocket
-            socket.connect(java.net.InetSocketAddress("api.manus.im", 443), 15000)
-            socket.soTimeout = 30000
-            socket.startHandshake()
+            socket = AccountProfilePlugin.verifiedTlsSocket("api.manus.im")
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
             val keyBytes = ByteArray(16).also { random.nextBytes(it) }
@@ -1324,11 +1343,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         private val random = java.security.SecureRandom()
 
         init {
-            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
-            socket = factory.createSocket() as javax.net.ssl.SSLSocket
-            socket.connect(java.net.InetSocketAddress(host, 443), 15000)
-            socket.soTimeout = 30000
-            socket.startHandshake()
+            socket = AccountProfilePlugin.verifiedTlsSocket(host)
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
             val key = Base64.encodeToString(ByteArray(16).also { random.nextBytes(it) }, Base64.NO_WRAP)
@@ -1909,6 +1924,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var body=(document.body?document.body.innerText:'')||'';
                   return JSON.stringify({composer:!!first(comp),texts:texts.slice(-5),
                     stopping:!!first(stop),captcha:/captcha|verify you are human|人机验证|验证码/i.test(body.slice(0,4000)),
+                    rateLimited:/rate limit|too many requests|请求过于频繁|稍后再试/i.test(body.slice(0,4000)),
+                    banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,4000)),
                     loginWall:/log in|sign in|登录|登入/i.test(body.slice(0,2000)) && !first(comp)});
                 })()
             """.trimIndent()
@@ -1954,6 +1971,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                     if (json.optBoolean("captcha")) {
                         finish(null, if (submitted) "POST_DOM_CAPTCHA" else "PRE_RISK_CAPTCHA")
+                        return@evaluateJavascript
+                    }
+                    if (json.optBoolean("banned")) {
+                        finish(null, if (submitted) "POST_DOM_BANNED" else "PRE_DOM_BANNED")
+                        return@evaluateJavascript
+                    }
+                    if (json.optBoolean("rateLimited")) {
+                        finish(null, if (submitted) "POST_DOM_RATE_LIMIT" else "PRE_DOM_RATE_LIMIT")
                         return@evaluateJavascript
                     }
                     if (phase == 0) {
@@ -2002,6 +2027,27 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     companion object {
+    /** SSLSocket 主机名核验:手写 WS 无 HttpsURLConnection 自动核验,
+     *  必须显式 SNI+HTTPS endpoint identification,否则任意有效
+     *  证书(MITM)可冒充网关收 cookie/token。握手前设置。 */
+    private fun verifiedTlsSocket(host: String): javax.net.ssl.SSLSocket {
+        val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+        val socket = factory.createSocket() as javax.net.ssl.SSLSocket
+        val params = socket.sslParameters
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
+        socket.sslParameters = params
+        socket.connect(java.net.InetSocketAddress(host, 443), 15000)
+        socket.soTimeout = 30000
+        socket.startHandshake()
+        // 双保险:会话主机与目标主机一致才继续。
+        if (!socket.session.isValid) {
+            socket.close()
+            throw IllegalStateException("PRE_TLS_SESSION_INVALID")
+        }
+        return socket
+    }
+
         const val CHANNEL = "dsh/account_profiles"
         const val LOGIN_VIEW_TYPE = "dsh/account_login_webview"
         private const val COOKIE_KEY_ALIAS = "account_agents_cookie_key_v1"

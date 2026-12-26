@@ -56,6 +56,7 @@ class _Msg {
   String role;
   String content;
   bool streaming;
+  String lastDelta = '';
 }
 
 abstract final class HarkSender {
@@ -88,9 +89,15 @@ abstract final class HarkSender {
     }
     final managerId = _uuid();
     final messages = <String, _Msg>{};
-    // 2) 预轮询基线(原版 2 次尝试)
-    for (var i = 0; i < 2; i++) {
-      if (await _poll(t, account, cid, managerId, messages)) break;
+    // 2) 预轮询基线(原版 2 次尝试):基线失败绝不发送——
+    // 无基线时旧 assistant 回复会被误认本轮回复(假回复)。
+    var baselineOk = false;
+    for (var i = 0; i < 2 && !baselineOk; i++) {
+      baselineOk = await _poll(t, account, cid, managerId, messages);
+    }
+    if (!baselineOk) {
+      throw HarkSendException('Hark 预轮询基线失败,未发送防假回复',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
     }
     final beforeIds = messages.keys.toSet();
     final beforeText = {for (final e in messages.entries) e.key: e.value.content};
@@ -132,7 +139,12 @@ abstract final class HarkSender {
     var settled = 0;
     var lastText = '';
     while (DateTime.now().isBefore(deadline)) {
-      await _poll(t, account, cid, managerId, messages);
+      try {
+        await _poll(t, account, cid, managerId, messages, submitted: true);
+      } on HarkSendException catch (e) {
+        // 已提交阶段:auth 停号如实抛 submitted;网络抖动继续轮询到截止。
+        if (e.kind == ChannelErrorKind.auth) rethrow;
+      }
       final text = _replyText(messages, beforeIds, beforeText, responseId);
       if (text.isNotEmpty && text == lastText) {
         if (++settled >= 3) return text;
@@ -174,8 +186,9 @@ abstract final class HarkSender {
     AccountRecord a,
     String cid,
     String managerId,
-    Map<String, _Msg> messages,
-  ) async {
+    Map<String, _Msg> messages, {
+    bool submitted = false,
+  }) async {
     final (status, body) = await _get(t, a, '$_api/sync/poll', {
       'conversationId': cid,
       'manager': managerId,
@@ -184,7 +197,16 @@ abstract final class HarkSender {
       'dial': 'initial',
       'first': '1',
     });
-    _throwIfAuth(status);
+    if (status == 401 || status == 403) {
+      throw HarkSendException('Hark 登录已过期',
+          outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
+          kind: ChannelErrorKind.auth);
+    }
+    if (status == 429) {
+      throw HarkSendException('Hark 限流 429',
+          outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
+          kind: ChannelErrorKind.rateLimited);
+    }
     if (status < 200 || status >= 300) return false;
     final frames = _json(body)['frames'];
     if (frames is List) {
@@ -236,7 +258,14 @@ abstract final class HarkSender {
               if (existing != null) {
                 final c = fields['content'] ?? fields['text'] ?? fields['message'];
                 if (c is String) existing.content = c;
-                if (fields['delta'] is String) existing.content += fields['delta'] as String;
+                if (fields['delta'] is String) {
+                  final d = fields['delta'] as String;
+                  // frames 重放同一 delta 不得重复拼接成假长回复。
+                  if (d.isNotEmpty && d != existing.lastDelta) {
+                    existing.content += d;
+                    existing.lastDelta = d;
+                  }
+                }
                 if (fields['isStreaming'] is bool) existing.streaming = fields['isStreaming'] as bool;
               }
           }
@@ -255,10 +284,15 @@ abstract final class HarkSender {
     if (direct != null && direct.content.trim().isNotEmpty && !direct.streaming) {
       return direct.content.trim();
     }
+    final beforeContents = beforeText.values.map((c) => c.trim()).toSet();
     for (final e in messages.entries) {
       final m = e.value;
       if (m.role != 'assistant' || m.streaming || m.content.trim().isEmpty) continue;
-      if (!beforeIds.contains(e.key) || beforeText[e.key] != m.content) return m.content.trim();
+      // 只认基线后新 id 且内容非基线旧回复;基线消息内容变化
+      // 可能是别端活动/旧回复续流,认了就是重复假回复。
+      if (!beforeIds.contains(e.key) && !beforeContents.contains(m.content.trim())) {
+        return m.content.trim();
+      }
     }
     return '';
   }
@@ -271,17 +305,21 @@ abstract final class HarkSender {
     String prompt, {
     HarkTransport? transport,
     int? nowMs,
+    AccountReservation? existingReservation,
   }) async {
     AccountChannelGate.require(AccountChannel.hark);
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
-    final picked = AntiBanPolicy.pickAndReserve(
-      accounts,
-      now,
-      channel: AccountChannel.hark,
-      stickyId: accountId,
-      eligibleIds: {accountId},
-    );
+    final picked = existingReservation != null
+        ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
+            channel: AccountChannel.hark, accountId: accountId)
+        : AntiBanPolicy.pickAndReserve(
+            accounts,
+            now,
+            channel: AccountChannel.hark,
+            stickyId: accountId,
+            eligibleIds: {accountId},
+          );
     if (picked == null) {
       throw HarkSendException('Hark 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
@@ -312,7 +350,7 @@ abstract final class HarkSender {
       }).catchError((_) => account);
       rethrow;
     } finally {
-      AntiBanPolicy.releaseReservation(reservation.token);
+      if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }
 }
@@ -326,7 +364,7 @@ void registerHarkExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
-        send: (prompt) => HarkSender.sendWithAntiBan(store, a.id, prompt),
+        send: (prompt, {reservation}) => HarkSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
       ),
     );
   }

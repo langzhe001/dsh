@@ -33,7 +33,7 @@ void main() {
     expect(Orchestrator.resolveTargets(members, now), isEmpty);
 
     MemberExecutorRegistry.register(
-      MemberExecutor(id: 'api-1', kind: MemberKind.externalApi, send: (p) async => 'echo:$p'),
+      MemberExecutor(id: 'api-1', kind: MemberKind.externalApi, send: (p, {reservation}) async => 'echo:$p'),
     );
     addTearDown(() => MemberExecutorRegistry.unregister('api-1', MemberKind.externalApi));
     members = AccountRegistry.fromExternalMembers([
@@ -63,7 +63,7 @@ void main() {
     expect(member.selectable(now), isFalse);
 
     MemberExecutorRegistry.register(
-      MemberExecutor(id: 'acct-1', kind: MemberKind.accountChannel, send: (p) async => p),
+      MemberExecutor(id: 'acct-1', kind: MemberKind.accountChannel, send: (p, {reservation}) async => p),
     );
     addTearDown(() => MemberExecutorRegistry.unregister('acct-1', MemberKind.accountChannel));
     member = AccountRegistry.fromAccounts([_account()]).single;

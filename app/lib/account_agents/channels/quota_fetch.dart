@@ -11,6 +11,7 @@
 import 'dart:convert';
 
 import '../gate/account_channel_gate.dart';
+import 'channel_adapter.dart' show ChannelErrorKind, ChannelFlow;
 import '../store/account_store.dart';
 import '../webview/account_profiles.dart';
 
@@ -51,8 +52,11 @@ abstract final class QuotaFetch {
     }
     final capDaily = _num(credits, ['maxRefreshCredits', 'max_refresh_credits']) ?? 0;
     if (capDaily > 0) {
-      final rem = (_num(credits, ['refreshCredits', 'refresh_credits']) ?? 0).clamp(0, double.infinity);
-      return (((capDaily - rem).clamp(0, double.infinity) / capDaily) * 100).round().clamp(0, 100);
+      final remRaw = _num(credits, ['refreshCredits', 'refresh_credits']);
+      // 换算守卫:剩余缺失/为负/超过上限=口径不明,返回未知
+      // 不冒充已用 0%(假额度会放行撞风控)。
+      if (remRaw == null || remRaw < 0 || remRaw > capDaily) return null;
+      return (((capDaily - remRaw) / capDaily) * 100).round().clamp(0, 100);
     }
     final periodic = _num(credits, [
       'periodicCredits',
@@ -62,8 +66,8 @@ abstract final class QuotaFetch {
     ]);
     final total = _num(credits, ['totalCredits', 'total_credits']);
     if (periodic != null && periodic > 0 && total != null) {
-      final rem = total.clamp(0, double.infinity);
-      return (((periodic - rem).clamp(0, double.infinity) / periodic) * 100).round().clamp(0, 100);
+      if (total < 0 || total > periodic) return null;
+      return (((periodic - total) / periodic) * 100).round().clamp(0, 100);
     }
     return null;
   }
@@ -85,15 +89,21 @@ abstract final class QuotaFetch {
       int? primaryPct;
       for (final item in usage) {
         final m = _map(item);
-        totalSum += _num(m, ['total_amount']) ?? 0;
-        usedSum += _num(m, ['used_amount']) ?? 0;
+        final t = _num(m, ['total_amount']) ?? 0;
+        final u = _num(m, ['used_amount']) ?? 0;
+        if (t < 0 || u < 0) return null;
+        totalSum += t;
+        usedSum += u;
         final title = (m['title'] as String?)?.trim() ?? '';
         final cat = (m['category'] as num?)?.toInt() ?? 0;
         if (primaryPct == null && (title == '套餐' || cat == 1)) {
           primaryPct = (m['used_percent'] as num?)?.toInt().clamp(0, 100);
         }
       }
-      if (totalSum > 0) return (usedSum * 100 / totalSum).floor().clamp(0, 100);
+      if (totalSum > 0) {
+        if (usedSum > totalSum) return null;
+        return (usedSum * 100 / totalSum).floor().clamp(0, 100);
+      }
       if (primaryPct != null) return primaryPct;
     }
     return null;
@@ -120,21 +130,46 @@ abstract final class QuotaFetch {
   }) async {
     if (!supports(account.channel)) return null;
     AccountChannelGate.require(account.channel);
-    if (account.authSource != AuthSource.verified) {
-      throw StateError('额度抓取只认 cookie 核实账号(用户自证拒绝)');
+    // 以落盘记录为准,不信调用方过期快照(渠道/认证/代理/冷却)。
+    final stored = (await store.list()).where((a) => a.id == account.id).firstOrNull;
+    if (stored == null || stored.channel != account.channel) {
+      throw StateError('额度抓取账号不存在或渠道不符');
     }
-    if (account.hasProxy) {
+    if (stored.authSource != account.authSource || stored.hasProxy != account.hasProxy) {
+      throw StateError('额度抓取账号快照与落盘不一致,拒绝');
+    }
+    if (stored.authSource != AuthSource.verified || !stored.authenticated || stored.needsAuth) {
+      throw StateError('额度抓取只认 cookie 核实且登录有效账号');
+    }
+    if (stored.hasProxy) {
       throw StateError('代理尚未接线:拒绝直连抓取防出口泄漏');
     }
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    final last = _lastFetchMs[account.id] ?? 0;
-    if (now - last < minFetchIntervalMs) return account.quotaUsedPercent;
-    _lastFetchMs[account.id] = now;
+    if (stored.cooldownUntilMs > now || stored.busyUntilMs > now) {
+      throw StateError('账号冷却/忙碌中,额度抓取停抓不撞风控');
+    }
+    final last = _lastFetchMs[stored.id] ?? 0;
+    if (now - last < minFetchIntervalMs) return stored.quotaUsedPercent;
+    _lastFetchMs[stored.id] = now;
     final t = transport ?? AccountProfileStoreBridge.quotaFetch;
-    final json = await t(account);
-    final used = parseUsedPercent(account.channel, json);
+    final String json;
+    try {
+      json = await t(stored);
+    } catch (e) {
+      // auth/429/风控/封禁落盘停号冷却,不只抛给 UI 了事。
+      final kind = ChannelFlow.classifyNativeError('$e');
+      await (switch (kind) {
+        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(stored, now),
+        ChannelErrorKind.rateLimited ||
+        ChannelErrorKind.captcha ||
+        ChannelErrorKind.riskControl => store.recordRiskHit(stored, now),
+        _ => Future.value(stored),
+      }).catchError((_) => stored);
+      rethrow;
+    }
+    final used = parseUsedPercent(stored.channel, json);
     if (used == null) return null;
-    await store.recordQuota(account, used);
+    await store.recordQuota(stored, used);
     return used;
   }
 }

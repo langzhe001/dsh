@@ -326,13 +326,14 @@ abstract final class XiaodouSender {
       if (s.contains('XIAODOU_NEEDS_AUTH')) {
         throw XiaodouSendException('小豆登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
       }
+      final kind = ChannelFlow.classifyNativeError(s);
       if (s.contains('PRE_')) {
-        throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+        throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind);
       }
       if (s.contains('POST_')) {
-        throw XiaodouSendException('小豆已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+        throw XiaodouSendException('小豆已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind);
       }
-      throw XiaodouSendException('小豆发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+      throw XiaodouSendException('小豆发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind);
     }
     final acc = XiaodouSseAccumulator();
     for (final (ev, data) in result.events) {
@@ -367,7 +368,7 @@ abstract final class XiaodouSender {
       throw XiaodouSendException(
         acc.errorMsg ?? '小豆未返回有效回复(已提交,不重发)',
         outcome: TurnOutcome.submitted,
-        kind: ChannelFlow.classify(null, acc.errorMsg ?? ''),
+        kind: acc.errorCode == 429 ? ChannelErrorKind.rateLimited : ChannelFlow.classifyNativeError(acc.errorMsg ?? ''),
       );
     }
     return text;
@@ -382,17 +383,21 @@ abstract final class XiaodouSender {
     XiaodouTransport? transport,
     XiaodouPollTransport? pollTransport,
     int? nowMs,
+    AccountReservation? existingReservation,
   }) async {
     AccountChannelGate.require(AccountChannel.xiaodou);
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
-    final picked = AntiBanPolicy.pickAndReserve(
-      accounts,
-      now,
-      channel: AccountChannel.xiaodou,
-      stickyId: accountId,
-      eligibleIds: {accountId},
-    );
+    final picked = existingReservation != null
+        ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
+            channel: AccountChannel.xiaodou, accountId: accountId)
+        : AntiBanPolicy.pickAndReserve(
+            accounts,
+            now,
+            channel: AccountChannel.xiaodou,
+            stickyId: accountId,
+            eligibleIds: {accountId},
+          );
     if (picked == null) {
       throw XiaodouSendException('小豆账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
@@ -422,7 +427,7 @@ abstract final class XiaodouSender {
       }).catchError((_) => account);
       rethrow;
     } finally {
-      AntiBanPolicy.releaseReservation(reservation.token);
+      if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }
 }
@@ -436,7 +441,7 @@ void registerXiaodouExecutors(AccountStore store, List<AccountRecord> accounts) 
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
-        send: (prompt) => XiaodouSender.sendWithAntiBan(store, a.id, prompt),
+        send: (prompt, {reservation}) => XiaodouSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
       ),
     );
   }

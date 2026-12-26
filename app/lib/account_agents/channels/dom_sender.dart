@@ -88,22 +88,22 @@ class DomSendException implements Exception {
 /// 原生错误码 -> 三态/分类:PRE_=未提交,POST_=已提交,
 /// DOM_NEEDS_AUTH=登录失效,PRE_RISK=验证码/风控停号。
 DomSendException mapDomNativeError(String code, String message) {
-  if (code.contains('NEEDS_AUTH')) {
-    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+  // 三态由阶段前缀定,停号分类由码/文案定:POST 验证码/限流
+  // 已提交但仍须落盘冷却停号,不得映射 network 绕过持久停。
+  // PlatformException 串形如 "PlatformException(POST_DOM_CAPTCHA, ...)":
+  // 先提取阶段码再判定,不靠整串前缀。
+  final extracted = RegExp(r'(PRE|POST|DOM)_[A-Z0-9_]+').firstMatch(code)?.group(0) ?? code;
+  final outcome = extracted.startsWith('PRE_') || extracted.contains('NEEDS_AUTH')
+      ? TurnOutcome.notSubmitted
+      : extracted.startsWith('POST_')
+      ? TurnOutcome.submitted
+      : TurnOutcome.unknown;
+  var kind = ChannelFlow.classifyNativeError('$code $message');
+  if (extracted.contains('NO_COMPOSER') || extracted.contains('COMPOSER_TIMEOUT') || extracted.contains('PROFILE_BIND')) {
+    // 站点改版/选择器失效:协议变更停号待人工,不反复撞。
+    kind = ChannelErrorKind.protocolChanged;
   }
-  if (code.startsWith('PRE_RISK') || code.contains('CAPTCHA')) {
-    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.captcha);
-  }
-  if (code.startsWith('PRE_BANNED')) {
-    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.banned);
-  }
-  if (code.startsWith('PRE_')) {
-    return DomSendException(message, outcome: TurnOutcome.notSubmitted, kind: ChannelFlow.classify(null, message));
-  }
-  if (code.startsWith('POST_')) {
-    return DomSendException(message, outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
-  }
-  return DomSendException(message, outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+  return DomSendException(message, outcome: outcome, kind: kind);
 }
 
 abstract final class DomSender {
@@ -120,7 +120,16 @@ abstract final class DomSender {
       throw DomSendException('prompt 为空', outcome: TurnOutcome.notSubmitted);
     }
     final t = transport ?? AccountProfileStoreBridge.domSend;
-    final text = await t(account, prompt: prompt);
+    final String text;
+    try {
+      text = await t(account, prompt: prompt);
+    } on DomSendException {
+      rethrow;
+    } catch (e) {
+      // 原生 PlatformException 码在串内:映射三态/停号分类后抛,
+      // sendWithAntiBan 据此落盘冷却/NeedsAuth(持久停)。
+      throw mapDomNativeError('$e', '$e');
+    }
     if (text.trim().isEmpty) {
       throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);
     }
@@ -135,6 +144,7 @@ abstract final class DomSender {
     String prompt, {
     DomTransport? transport,
     int? nowMs,
+    AccountReservation? existingReservation,
   }) async {
     final accounts = await store.list();
     final target = accounts.where((a) => a.id == accountId).firstOrNull;
@@ -146,13 +156,16 @@ abstract final class DomSender {
       AccountChannelGate.requireCustomOrigin(target.customSiteOrigin);
     }
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    final picked = AntiBanPolicy.pickAndReserve(
-      accounts,
-      now,
-      channel: target.channel,
-      stickyId: accountId,
-      eligibleIds: {accountId},
-    );
+    final picked = existingReservation != null
+        ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
+            channel: target.channel, accountId: accountId)
+        : AntiBanPolicy.pickAndReserve(
+            accounts,
+            now,
+            channel: target.channel,
+            stickyId: accountId,
+            eligibleIds: {accountId},
+          );
     if (picked == null) {
       throw DomSendException('账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
@@ -182,7 +195,7 @@ abstract final class DomSender {
       }).catchError((_) => account);
       rethrow;
     } finally {
-      AntiBanPolicy.releaseReservation(reservation.token);
+      if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }
 }
@@ -197,7 +210,8 @@ void registerDomExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
-        send: (prompt) => DomSender.sendWithAntiBan(store, a.id, prompt),
+        send: (prompt, {reservation}) =>
+            DomSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
       ),
     );
   }

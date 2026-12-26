@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../channels/channel_adapter.dart';
+import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart';
 import '../store/account_store.dart';
@@ -551,6 +552,39 @@ abstract final class Orchestrator {
           seenExternal.add(m.id)) {
         out.add(ResolvedTarget(m, null));
       }
+    }
+    return out;
+  }
+
+  /// 生产派发路径:resolveTargets 已预留的目标在此派发,
+  /// 预留透传渠道层复用(不二次 pickAndReserve 双重占号),
+  /// 派发结束统一释放。parallel 并行,其余顺序;单目标失败
+  /// 不静默改道其他账号(抗封停轮),结果逐目标如实回。
+  static Future<List<({String id, String? text, Object? error})>> dispatchTargets(
+    List<ResolvedTarget> targets,
+    String prompt, {
+    GroupMode mode = GroupMode.parallel,
+  }) async {
+    Future<({String id, String? text, Object? error})> one(ResolvedTarget t) async {
+      try {
+        final text = await MemberExecutorRegistry.dispatch(
+          t.id,
+          t.member.kind,
+          prompt,
+          reservation: t.reservation,
+        );
+        return (id: t.id, text: text, error: null);
+      } catch (e) {
+        return (id: t.id, text: null, error: e);
+      } finally {
+        t.release();
+      }
+    }
+
+    if (isParallel(mode)) return Future.wait([for (final t in targets) one(t)]);
+    final out = <({String id, String? text, Object? error})>[];
+    for (final t in targets) {
+      out.add(await one(t));
     }
     return out;
   }

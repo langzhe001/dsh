@@ -5,9 +5,12 @@
 // 不得注册账号渠道执行器冒充接通(D-10/D-16)。
 import '../gate/account_channel_gate.dart' show isValidAccountId;
 import '../registry/account_registry.dart' show MemberKind;
+import '../store/anti_ban_policy.dart' show AccountReservation;
 
 /// 一轮成员发送结果:文本或抛错;提交三态由渠道层判定。
-typedef MemberSend = Future<String> Function(String prompt);
+/// reservation 为编排器已预留的抗封占号:传入时渠道层不得
+/// 二次 pickAndReserve(双重预留必自撞忙碌),释放归派发方。
+typedef MemberSend = Future<String> Function(String prompt, {AccountReservation? reservation});
 
 class MemberExecutor {
   const MemberExecutor({required this.id, required this.kind, required this.send});
@@ -38,9 +41,18 @@ abstract final class MemberExecutorRegistry {
   };
 
   /// 派发一轮发送;未注册直接抛,不静默降级到其他成员。
-  static Future<String> dispatch(String id, MemberKind kind, String prompt) {
+  /// reservation 透传渠道层复用同一预留,不二次占号。
+  static Future<String> dispatch(
+    String id,
+    MemberKind kind,
+    String prompt, {
+    AccountReservation? reservation,
+  }) {
     final executor = _executors[_key(id, kind)];
     if (executor == null) throw StateError('EXECUTOR_NOT_REGISTERED:$id');
-    return executor.send(prompt);
+    if (reservation != null && reservation.accountId != id) {
+      throw StateError('RESERVATION_ACCOUNT_MISMATCH');
+    }
+    return executor.send(prompt, reservation: reservation);
   }
 }

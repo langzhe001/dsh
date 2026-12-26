@@ -206,6 +206,24 @@ abstract final class AntiBanPolicy {
     return reservation == null ? null : (picked, reservation);
   }
 
+  /// 复用编排器已预留占号:核实 token 归属/账号/渠道后直接用,
+  /// 渠道层不得再 pickAndReserve 二次占号自撞忙碌。释放归派发方。
+  static (AccountRecord, AccountReservation)? adoptReservation(
+    List<AccountRecord> accounts,
+    AccountReservation reservation,
+    int nowMs, {
+    required AccountChannel channel,
+    required String accountId,
+  }) {
+    if (reservation.accountId != accountId || !ownsReservation(accountId, reservation.token, nowMs)) {
+      return null;
+    }
+    for (final a in accounts) {
+      if (a.id == accountId && a.channel == channel) return (a, reservation);
+    }
+    return null;
+  }
+
   /// 风控命中后的冷却截止;命中即停号,不自动重试。
   static int cooldownAfterRiskHit(int nowMs) => nowMs + riskCooldownMs;
 

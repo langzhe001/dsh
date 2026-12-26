@@ -213,13 +213,14 @@ abstract final class CueSender {
       if (s.contains('CUE_NEEDS_AUTH')) {
         throw CueSendException('Cue 登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
       }
+      final kind = ChannelFlow.classifyNativeError(s);
       if (s.contains('PRE_')) {
-        throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+        throw CueSendException('Cue 提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: kind);
       }
       if (s.contains('POST_')) {
-        throw CueSendException('Cue 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+        throw CueSendException('Cue 已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: kind);
       }
-      throw CueSendException('Cue 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+      throw CueSendException('Cue 发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: kind);
     }
     final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
     for (final frame in result.frames) {
@@ -231,7 +232,7 @@ abstract final class CueSender {
       throw CueSendException(
         acc.errorMsg ?? 'Cue 未返回有效回复(已提交,不重发)',
         outcome: TurnOutcome.submitted,
-        kind: ChannelFlow.classify(null, acc.errorMsg ?? ''),
+        kind: ChannelFlow.classifyNativeError(acc.errorMsg ?? ''),
       );
     }
     return text;
@@ -245,17 +246,21 @@ abstract final class CueSender {
     String prompt, {
     CueTransport? transport,
     int? nowMs,
+    AccountReservation? existingReservation,
   }) async {
     AccountChannelGate.require(AccountChannel.cue);
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
-    final picked = AntiBanPolicy.pickAndReserve(
-      accounts,
-      now,
-      channel: AccountChannel.cue,
-      stickyId: accountId,
-      eligibleIds: {accountId},
-    );
+    final picked = existingReservation != null
+        ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
+            channel: AccountChannel.cue, accountId: accountId)
+        : AntiBanPolicy.pickAndReserve(
+            accounts,
+            now,
+            channel: AccountChannel.cue,
+            stickyId: accountId,
+            eligibleIds: {accountId},
+          );
     if (picked == null) {
       throw CueSendException('Cue 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
@@ -285,7 +290,7 @@ abstract final class CueSender {
       }).catchError((_) => account);
       rethrow;
     } finally {
-      AntiBanPolicy.releaseReservation(reservation.token);
+      if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
     }
   }
 }
@@ -299,7 +304,7 @@ void registerCueExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
-        send: (prompt) => CueSender.sendWithAntiBan(store, a.id, prompt),
+        send: (prompt, {reservation}) => CueSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
       ),
     );
   }

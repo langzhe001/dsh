@@ -16,6 +16,8 @@ import '../../account_agents/channels/hark_sender.dart';
 import '../../account_agents/channels/muse_sender.dart';
 import '../../account_agents/channels/xiaodou_sender.dart';
 import '../../account_agents/gate/account_channel_gate.dart';
+import '../../account_agents/orchestrator/orchestrator.dart';
+import '../../account_agents/registry/account_registry.dart';
 import '../../account_agents/store/account_store.dart';
 import '../../account_agents/store/anti_ban_policy.dart';
 import '../../account_agents/store/quota_and_export.dart';
@@ -196,6 +198,53 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
     await _reload();
   }
 
+  /// 生产派发路径:注册表 -> resolveTargets 抗封预留 ->
+  /// Orchestrator.dispatchTargets 透传同一预留派发(不二次占号)。
+  /// 主聊天/群编排尚未通电,仅此页实验测试发送,文案明示。
+  Future<void> _testSend(AccountRecord account) async {
+    final controller = TextEditingController();
+    final prompt = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('实验测试发送 · ${account.label}'),
+        content: TextField(
+          controller: controller,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: '测试消息(未真机联调,可能失败/停号冷却)',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, controller.text), child: const Text('发送')),
+        ],
+      ),
+    );
+    if (prompt == null || prompt.trim().isEmpty || !mounted) return;
+    await _guard(() async {
+      final accounts = await _store.list();
+      registerHarkExecutors(_store, accounts);
+      registerCueExecutors(_store, accounts);
+      registerXiaodouExecutors(_store, accounts);
+      registerMuseExecutors(_store, accounts);
+      registerDomExecutors(_store, accounts);
+      final members = AccountRegistry.fromAccounts(accounts);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final report = Orchestrator.resolveTargetsReport(
+        members.where((m) => m.id == account.id).toList(),
+        now,
+        stickyByChannel: {account.channel: account.id},
+      );
+      if (report.targets.isEmpty) {
+        _snack('不可发送:门关/未启用/未核实登录/冷却/忙/间隔/额度/执行器未就绪');
+        return;
+      }
+      final results = await Orchestrator.dispatchTargets(report.targets, prompt.trim());
+      final r = results.first;
+      _snack(r.error != null ? '发送失败:${r.error}' : '回复:${r.text}');
+    });
+  }
+
   Future<void> _delete(AccountRecord account) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -292,8 +341,8 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('Muse/Hark/Cue/小豆 协议发送、自定义/Instinct/Grok DOM 发送已接线(未真机联调,实验性,仅 cookie 核实账号);Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
-          children: [ListTile(title: Text('协议/DOM 发送实验性未联调;Dot/Gemini 仅手动'))],
+          footer: Text('发送尚未通电到主聊天/群编排:仅本页「测试发送」走实验派发路径(未真机联调,仅 cookie 会话核实账号,Muse 额度未知拒发)。Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          children: [ListTile(title: Text('主聊天发送未通电;仅本页实验测试发送'))],
         ),
         if (AntiBanPolicy.sharedEgressRisk(_accounts))
           const SettingsSection(
@@ -373,6 +422,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                       const Text('仅手动浏览')
                     else ...[
                       TextButton(onPressed: () => unawaited(_login(_accounts[i])), child: const Text('登录')),
+                      if (_accounts[i].channel != AccountChannel.dot)
+                        TextButton(
+                          onPressed: () => unawaited(_testSend(_accounts[i])),
+                          child: const Text('测试发送'),
+                        ),
                       Switch(value: _accounts[i].enabled, onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v))),
                     ],
                     IconButton(icon: const Icon(AppIcons.delete), onPressed: () => unawaited(_delete(_accounts[i]))),

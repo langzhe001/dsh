@@ -295,6 +295,32 @@ abstract final class ChannelFlow {
     };
   }
 
+  /// 原生错误串分类:HTTP_429/WS_HANDSHAKE_429/封禁/验证码/风控
+  /// 关键词一律映射停号类,不得落 network 绕过冷却落盘。
+  static ChannelErrorKind classifyNativeError(String raw) {
+    final s = raw.toUpperCase();
+    if (s.contains('NEEDS_AUTH') || s.contains('HTTP_401') || s.contains('HTTP_403') ||
+        s.contains('HANDSHAKE_401') || s.contains('HANDSHAKE_403')) {
+      return ChannelErrorKind.auth;
+    }
+    if (s.contains('BANNED') || s.contains('ACCOUNT_DISABLED') || s.contains('DEACTIVATED')) {
+      return ChannelErrorKind.banned;
+    }
+    if (s.contains('CAPTCHA') || s.contains('VERIFY YOU ARE HUMAN')) return ChannelErrorKind.captcha;
+    if (s.contains('429') || s.contains('RATE_LIMIT') || s.contains('RATE LIMIT') ||
+        s.contains('TOO MANY REQUESTS')) {
+      return ChannelErrorKind.rateLimited;
+    }
+    if (s.contains('RISK') || s.contains('SUSPENDED') || s.contains('WAF') ||
+        s.contains('CLOUDFLARE') || s.contains('JUST A MOMENT')) {
+      return ChannelErrorKind.riskControl;
+    }
+    if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP_426')) {
+      return ChannelErrorKind.protocolChanged;
+    }
+    return ChannelErrorKind.network;
+  }
+
   static bool shouldCooldown(ChannelErrorKind kind) =>
       kind == ChannelErrorKind.rateLimited ||
       kind == ChannelErrorKind.captcha ||
