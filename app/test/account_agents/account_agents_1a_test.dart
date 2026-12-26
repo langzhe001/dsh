@@ -12,7 +12,9 @@ AccountRecord rec(String id, {int? quota, int cooldown = 0, bool enabled = true,
       label: id,
       profileId: 'p-$id',
       proxyUrl: proxy,
+      hasProxy: proxy != null,
       enabled: enabled,
+      authenticated: true,
       quotaPercent: quota,
       cooldownUntilMs: cooldown,
       riskAcknowledgedMs: ack,
@@ -54,13 +56,7 @@ void main() {
     await store.upsert(rec('a'));
     expect(
       () => store.upsert(
-        const AccountRecord(
-          id: 'b',
-          channel: AccountChannel.hark,
-          label: 'b',
-          profileId: 'p-a',
-          createdMs: 0,
-        ),
+        const AccountRecord(id: 'b', channel: AccountChannel.hark, label: 'b', profileId: 'p-a', createdMs: 0),
       ),
       throwsStateError,
     );

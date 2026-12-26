@@ -1,25 +1,37 @@
 import 'package:dsh_app/account_agents/channels/channel_adapter.dart';
 import 'package:dsh_app/account_agents/gate/account_channel_gate.dart';
 import 'package:dsh_app/account_agents/orchestrator/orchestrator.dart';
+import 'package:dsh_app/account_agents/store/account_store.dart';
 import 'package:dsh_app/account_agents/store/quota_and_export.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test('approval binding anti-replay, never auto approve', () {
     final q = ApprovalQueue();
-    const r = ApprovalRequest(
+    final r = ApprovalRequest(
       id: '1',
       accountId: 'a',
       toolId: 'payment',
       argsHash: 'h',
+      args: const {'amount': 1},
       summary: 'pay',
       expiryMs: 9999999999999,
     );
-    q.enqueue(r);
+    expect(q.enqueue(r), isTrue);
     expect(r.neverAutoApprove, isTrue);
-    expect(q.decide('1', accountId: 'b', argsHash: 'h', nowMs: 0), isFalse);
-    expect(q.decide('1', accountId: 'a', argsHash: 'h', nowMs: 0), isTrue);
-    expect(q.decide('1', accountId: 'a', argsHash: 'h', nowMs: 0), isFalse);
+    expect(q.tryAutoApprove('1', nowMs: 0), ApprovalOutcome.invalid);
+    expect(
+      q.decide('1', accountId: 'b', toolId: 'payment', argsHash: 'h', nowMs: 0, approved: true),
+      ApprovalOutcome.invalid,
+    );
+    expect(
+      q.decide('1', accountId: 'a', toolId: 'payment', argsHash: 'h', nowMs: 0, approved: true),
+      ApprovalOutcome.approved,
+    );
+    expect(
+      q.decide('1', accountId: 'a', toolId: 'payment', argsHash: 'h', nowMs: 0, approved: true),
+      ApprovalOutcome.invalid,
+    );
   });
 
   test('dispatch only with turn nonce', () {
@@ -38,8 +50,23 @@ void main() {
     expect(ChannelFlow.classify(401, ''), ChannelErrorKind.auth);
   });
 
-  test('encrypted export roundtrip', () async {
-    final exported = await EncryptedExport.exportJson('{"a":1}', 'long-password-123', List.filled(16, 7));
-    expect(await EncryptedExport.importJson(exported, 'long-password-123'), '{"a":1}');
+  test('encrypted export allowlist + import preview', () async {
+    const account = AccountRecord(
+      id: 'a',
+      channel: AccountChannel.muse,
+      label: 'a',
+      profileId: 'p-a',
+      proxyUrl: 'http://user:pass@127.0.0.1:1',
+      enabled: true,
+      authenticated: true,
+      riskAcknowledgedMs: 1,
+      createdMs: 0,
+    );
+    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123');
+    final preview = await EncryptedExport.previewImport(exported, 'long-password-123');
+    expect(preview.records.single.id, 'a');
+    expect(preview.records.single.enabled, isFalse);
+    expect(preview.records.single.proxyUrl, isNull);
+    expect(exported.contains('pass'), isFalse);
   });
 }

@@ -1,6 +1,7 @@
 // 账号凭据 vault(规格 §11.5):单主密钥存平台安全存储,逐记录
 // AES-256-GCM, AAD 绑 accountId+kind 防串记录;密文存 SharedPreferences。
 // 凭据永不进 rootfs/日志/导出 schema;对外只回 last-4 掩码。
+// 持久化任一步失败抛错且不缓存未落盘状态(fail-closed,无假成功)。
 import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart' show SecretBox, SecretKey;
@@ -35,6 +36,10 @@ class AccountVault {
       final key = await _aes.newSecretKey();
       encoded = base64Encode(await key.extractBytes());
       await _storage.write(key: _masterKeyName, value: encoded);
+      // 写后读回核对:落盘失败/被吞时不缓存这把钥匙,避免密文写出后解不开。
+      if (await _storage.read(key: _masterKeyName) != encoded) {
+        throw StateError('VAULT_KEY_PERSIST_FAILED');
+      }
     }
     return _key = SecretKey(base64Decode(encoded));
   }
@@ -42,19 +47,30 @@ class AccountVault {
   Future<Map<String, String>> _records() async {
     final raw = (await _prefs).getString(_recordsKey);
     if (raw == null || raw.isEmpty) return {};
-    return (jsonDecode(raw) as Map).cast<String, String>();
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map || decoded.values.any((v) => v is! String)) {
+      throw const FormatException('VAULT_RECORDS_CORRUPT');
+    }
+    return decoded.cast<String, String>();
   }
 
-  Future<void> _saveRecords(Map<String, String> records) async =>
-      (await _prefs).setString(_recordsKey, jsonEncode(records));
+  Future<void> _saveRecords(Map<String, String> records) async {
+    if (!await (await _prefs).setString(_recordsKey, jsonEncode(records))) {
+      throw StateError('VAULT_PERSIST_FAILED');
+    }
+  }
 
   static String _recordId(String accountId, String kind) => '$accountId\u0000$kind';
   static List<int> _aad(String accountId, String kind) => utf8.encode('account-vault-v1\u0000$accountId\u0000$kind');
 
   Future<void> put(String accountId, String kind, String secret) async {
+    if (accountId.isEmpty || kind.isEmpty || secret.isEmpty) {
+      throw ArgumentError('VAULT_PUT_EMPTY');
+    }
     final box = await _aes.encrypt(utf8.encode(secret), secretKey: await _masterKey(), aad: _aad(accountId, kind));
     final records = await _records();
     records[_recordId(accountId, kind)] = base64Encode(box.concatenation());
+    // 落盘失败抛错,旧记录在 prefs 里原样保留(无半写状态)。
     await _saveRecords(records);
   }
 
@@ -69,10 +85,27 @@ class AccountVault {
     return utf8.decode(clear);
   }
 
-  Future<void> deleteAccount(String accountId) async {
+  Future<bool> has(String accountId, String kind) async => (await _records()).containsKey(_recordId(accountId, kind));
+
+  /// 删单条,返回是否原本存在。落盘失败抛错。
+  Future<bool> deleteKind(String accountId, String kind) async {
     final records = await _records();
+    if (records.remove(_recordId(accountId, kind)) == null) return false;
+    await _saveRecords(records);
+    return true;
+  }
+
+  /// 删账号全部记录,返回删除条数;删后复读核对,残留即抛错。
+  Future<int> deleteAccount(String accountId) async {
+    final records = await _records();
+    final before = records.length;
     records.removeWhere((id, _) => id.startsWith('$accountId\u0000'));
     await _saveRecords(records);
+    final after = await _records();
+    if (after.keys.any((id) => id.startsWith('$accountId\u0000'))) {
+      throw StateError('VAULT_DELETE_INCOMPLETE');
+    }
+    return before - records.length;
   }
 
   /// 对外掩码只露 last-4。

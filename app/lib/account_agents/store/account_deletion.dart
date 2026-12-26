@@ -1,0 +1,156 @@
+// 账号完整删除:停用落盘 -> 清 vault -> 删 profile -> 清媒体 ->
+// 删元数据,每步带回执。任一步失败保留元数据记录(已停用),
+// 可重试续删;绝不出现记录没了、凭据/profile 还留着的假删除。
+// 删除不查渠道门:关门状态下也必须能清理。
+import '../vault/account_vault.dart';
+import '../webview/account_profiles.dart';
+import 'account_store.dart';
+
+enum MediaCleanupStatus { deleted, notConfigured, failed }
+
+class AccountDeletionReceipt {
+  const AccountDeletionReceipt({
+    required this.accountId,
+    required this.disabled,
+    required this.vaultCleared,
+    required this.vaultRecordsRemoved,
+    required this.profileDeleted,
+    required this.mediaStatus,
+    required this.recordRemoved,
+    required this.errors,
+  });
+  final String accountId;
+  final bool disabled;
+  final bool vaultCleared;
+  final int vaultRecordsRemoved;
+  final bool profileDeleted;
+  final MediaCleanupStatus mediaStatus;
+  final bool recordRemoved;
+  final List<String> errors;
+
+  bool get complete =>
+      disabled &&
+      vaultCleared &&
+      profileDeleted &&
+      mediaStatus == MediaCleanupStatus.deleted &&
+      recordRemoved &&
+      errors.isEmpty;
+}
+
+class AccountDeletionService {
+  AccountDeletionService({
+    required this._store,
+    required this._vault,
+    Future<bool> Function(String profileId)? profileDeleter,
+    Future<bool> Function(String profileId)? profileExists,
+    this._mediaDeleter,
+  }) : _profileDeleter = profileDeleter ?? AccountProfileStoreBridge.delete,
+       _profileExists = profileExists ?? AccountProfileStoreBridge.exists;
+
+  final AccountStore _store;
+  final AccountVault _vault;
+  final Future<bool> Function(String profileId) _profileDeleter;
+  final Future<bool> Function(String profileId) _profileExists;
+
+  /// 媒体清理器未接线时为 null:回执明示 notConfigured 且不删元数据,
+  /// 不假装媒体已清。
+  final Future<bool> Function(String accountId)? _mediaDeleter;
+
+  Future<AccountDeletionReceipt> delete(AccountRecord account) async {
+    final errors = <String>[];
+    var disabled = false;
+    var vaultCleared = false;
+    var vaultRemoved = 0;
+    var profileDeleted = false;
+    var mediaStatus = MediaCleanupStatus.notConfigured;
+    var recordRemoved = false;
+
+    // 1) 先停用并落盘,防删除途中被派活;失败即中止。
+    try {
+      await _store.upsert(account.copyWith(enabled: false, busyUntilMs: 0, proxyUrl: null));
+      disabled = true;
+    } catch (e) {
+      errors.add('disable:$e');
+      return _receipt(
+        account.id,
+        disabled,
+        vaultCleared,
+        vaultRemoved,
+        profileDeleted,
+        mediaStatus,
+        recordRemoved,
+        errors,
+      );
+    }
+
+    // 2) 清 vault 全部记录(含 cookie/proxyUrl)。
+    try {
+      vaultRemoved = await _vault.deleteAccount(account.id);
+      vaultCleared = true;
+    } catch (e) {
+      errors.add('vault:$e');
+    }
+
+    // 3) 删隔离 profile;原本不存在视为已清(可重试)。
+    try {
+      profileDeleted = !await _profileExists(account.profileId) || await _profileDeleter(account.profileId);
+      if (!profileDeleted) errors.add('profile:delete_returned_false');
+    } catch (e) {
+      errors.add('profile:$e');
+    }
+
+    // 4) 清媒体;未接线明示,不冒充。
+    if (_mediaDeleter == null) {
+      errors.add('media:cleaner_not_configured');
+    } else {
+      try {
+        mediaStatus = await _mediaDeleter(account.id) ? MediaCleanupStatus.deleted : MediaCleanupStatus.failed;
+        if (mediaStatus == MediaCleanupStatus.failed) errors.add('media:delete_returned_false');
+      } catch (e) {
+        mediaStatus = MediaCleanupStatus.failed;
+        errors.add('media:$e');
+      }
+    }
+
+    // 5) 前面全清才删元数据;否则保留停用记录供重试。
+    if (vaultCleared && profileDeleted && mediaStatus == MediaCleanupStatus.deleted) {
+      try {
+        recordRemoved = await _store.remove(account.id);
+        if (!recordRemoved) errors.add('record:not_found');
+      } catch (e) {
+        errors.add('record:$e');
+      }
+    }
+
+    return _receipt(
+      account.id,
+      disabled,
+      vaultCleared,
+      vaultRemoved,
+      profileDeleted,
+      mediaStatus,
+      recordRemoved,
+      errors,
+    );
+  }
+
+  AccountDeletionReceipt _receipt(
+    String id,
+    bool disabled,
+    bool vaultCleared,
+    int vaultRemoved,
+    bool profileDeleted,
+    MediaCleanupStatus mediaStatus,
+    bool recordRemoved,
+    List<String> errors,
+  ) => AccountDeletionReceipt(
+    accountId: id,
+    disabled: disabled,
+    vaultCleared: vaultCleared,
+    vaultRecordsRemoved: vaultRemoved,
+    profileDeleted: profileDeleted,
+    mediaStatus: mediaStatus,
+    recordRemoved: recordRemoved,
+    errors: List.unmodifiable(errors),
+  );
+}

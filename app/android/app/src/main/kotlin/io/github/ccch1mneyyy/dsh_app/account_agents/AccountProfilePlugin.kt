@@ -7,9 +7,11 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 /**
- * 账号通道隔离 WebView profile 底座(期1b):每账号独占 profile,
- * 不支持 MULTI_PROFILE 的设备 fail-closed 整功能关闭(D-9),
- * 禁止共享默认 profile 兜底。cookie 只经 per-profile CookieManager 读。
+ * ProfileStore 桥(期1b 诚实改标):仅原生 ProfileStore 方法通道,
+ * 未绑定 WebView、未实现登录面。每账号独占 profile,不支持
+ * MULTI_PROFILE 的设备 fail-closed 整功能关闭(D-9),禁止共享
+ * 默认 profile 兜底。cookie 只经 per-profile CookieManager 读,
+ * Dart 侧 captureCookieToVault 是唯一出口(绑门/渠道/域)。
  */
 class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private lateinit var methods: MethodChannel

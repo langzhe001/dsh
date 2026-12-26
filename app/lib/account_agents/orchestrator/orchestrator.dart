@@ -7,55 +7,97 @@ import '../store/anti_ban_policy.dart';
 
 enum GroupMode { parallel, review, a2aRelay, commander }
 
+enum ApprovalOutcome { approved, rejected, invalid }
+
 class ApprovalRequest {
-  const ApprovalRequest({
+  ApprovalRequest({
     required this.id,
     required this.accountId,
     required this.toolId,
     required this.argsHash,
+    required Map<String, Object?> args,
     required this.summary,
     required this.expiryMs,
-  });
+    this.autoApproveAllowed = false,
+  }) : args = Map.unmodifiable(args);
   final String id;
   final String accountId;
   final String toolId;
   final String argsHash;
+
+  /// 原始参数不可变副本:审批界面展示与执行都以此为准,
+  /// 入队后任何人改不了,防批 A 执行 B。
+  final Map<String, Object?> args;
   final String summary;
   final int expiryMs;
 
+  /// 是否允许自动批准通道;默认 false,且 neverAutoApprove 永远压过它。
+  final bool autoApproveAllowed;
+
   /// 永不自动批:金额/收件人/删除/命令/凭据填写。
-  bool get neverAutoApprove => const {
-    'payment',
-    'send_to_recipient',
-    'file_delete',
-    'command_exec',
-    'credential_fill',
-  }.contains(toolId);
+  bool get neverAutoApprove =>
+      const {'payment', 'send_to_recipient', 'file_delete', 'command_exec', 'credential_fill'}.contains(toolId);
 }
 
 class ApprovalQueue {
   final _pending = <String, ApprovalRequest>{};
-  final _decided = <String>{};
+  final _decided = <String, ApprovalOutcome>{};
 
-  void enqueue(ApprovalRequest r) => _pending[r.id] = r;
-
-  /// 决策绑定 accountId+toolId+argsHash+expiry,防重放/串批。
-  bool decide(String id, {required String accountId, required String argsHash, required int nowMs}) {
-    final r = _pending[id];
-    if (r == null || _decided.contains(id)) return false;
-    if (r.accountId != accountId || r.argsHash != argsHash || r.expiryMs < nowMs) return false;
-    _decided.add(id);
-    _pending.remove(id);
+  /// 入队不覆盖:同 id 已 pending 或已决策一律拒绝,返回 false。
+  bool enqueue(ApprovalRequest r) {
+    if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
+    _pending[r.id] = r;
     return true;
   }
 
+  /// 人工决策,可批准可拒绝。绑定 accountId+toolId+argsHash+expiry,
+  /// 任一不符返回 invalid 且不消费 pending(防串批/重放)。
+  /// 过期请求移除并返回 invalid。
+  ApprovalOutcome decide(
+    String id, {
+    required String accountId,
+    required String toolId,
+    required String argsHash,
+    required int nowMs,
+    required bool approved,
+  }) {
+    final r = _pending[id];
+    if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
+    if (r.expiryMs <= nowMs) {
+      _pending.remove(id);
+      return ApprovalOutcome.invalid;
+    }
+    if (r.accountId != accountId || r.toolId != toolId || r.argsHash != argsHash) {
+      return ApprovalOutcome.invalid;
+    }
+    final outcome = approved ? ApprovalOutcome.approved : ApprovalOutcome.rejected;
+    _decided[id] = outcome;
+    _pending.remove(id);
+    return outcome;
+  }
+
+  /// 自动批准:neverAutoApprove/未声明可自动/过期一律 invalid,
+  /// 且不消费 pending,留给人工决策。
+  ApprovalOutcome tryAutoApprove(String id, {required int nowMs}) {
+    final r = _pending[id];
+    if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
+    if (r.neverAutoApprove || !r.autoApproveAllowed || r.expiryMs <= nowMs) {
+      return ApprovalOutcome.invalid;
+    }
+    _decided[id] = ApprovalOutcome.approved;
+    _pending.remove(id);
+    return ApprovalOutcome.approved;
+  }
+
+  ApprovalOutcome? outcomeOf(String id) => _decided[id];
   List<ApprovalRequest> get pending => List.unmodifiable(_pending.values);
 }
 
 abstract final class Orchestrator {
   /// 轮次目标解析:门关的目标直接剔除,不得自动改道未授权目标。
   static List<RegistryMember> resolveTargets(List<RegistryMember> members, int nowMs) => [
-    for (final m in members) if (m.selectable(nowMs)) m,
+    for (final m in members)
+      if (m.selectable(nowMs)) m,
   ];
 
   /// 按模式排执行顺序:parallel 全并行,review/a2aRelay/commander 顺序。
