@@ -1,7 +1,7 @@
 // 注册表(期1c):六套现有 provider 面只读聚合展示/选号,聚合≠可发送;
 // 账号通道成员来自 AccountStore。发送靠编排器成员执行器(期2),
 // 执行器未就绪的成员 selectable 恒 false,不冒充接通。
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 
 import '../gate/account_channel_gate.dart';
 import '../store/account_store.dart';
@@ -44,7 +44,7 @@ class RegistryMember {
     label: label,
     channel: channel,
     account: account,
-    executorReady: executorReady,
+    executorReady: kDebugMode && executorReady,
   );
 
   /// 当前是否可被编排器选用,账号侧全查:执行器就绪+门开+
@@ -62,6 +62,7 @@ class RegistryMember {
       account != null &&
       account!.id == id &&
       account!.channel == channel &&
+      (channel != AccountChannel.custom || AccountStore.validCustomOrigin(account!.customSiteOrigin)) &&
       AccountChannelGate.allows(channel!) &&
       AntiBanPolicy.usable(account!, nowMs);
 }

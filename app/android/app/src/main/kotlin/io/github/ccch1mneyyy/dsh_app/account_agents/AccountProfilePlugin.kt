@@ -84,7 +84,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val ct = cipher.doFinal(cookie.toByteArray(Charsets.UTF_8))
         val stored = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(ct, Base64.NO_WRAP)
-        if (!cookieVault().edit().putString(profileId, stored).commit()) {
+        if (!cookieVault().edit().putString(profileId, stored).commit() ||
+            cookieVault().getString(profileId, null) != stored
+        ) {
             throw IllegalStateException("COOKIE_PERSIST_FAILED")
         }
         return if (cookie.length <= 4) "****" else "****" + cookie.takeLast(4)
@@ -93,7 +95,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "isSupported" -> result.success(supported)
-            "createProfile", "deleteProfile", "listProfiles", "captureCookies" -> {
+            "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
                     return
@@ -107,8 +109,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
                             @Suppress("UNCHECKED_CAST")
                             val domains = (call.argument<List<String>>("domains") ?: emptyList())
-                                .map { it.lowercase() }
-                            if (channel == "gemini" || accountId.isEmpty() || domains.isEmpty() ||
+                                .map { it.lowercase().trim() }.distinct().sorted()
+                            val idPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+                            val channels = setOf("muse", "hark", "cue", "xiaodou", "dot", "custom", "instinct", "grok")
+                            if (channel !in channels || !idPattern.matches(name) || !idPattern.matches(accountId) ||
+                                domains.isEmpty() || domains.size > 8 ||
                                 domains.any { !domainPattern.matches(it) }
                             ) {
                                 return result.error("CHANNEL_BLOCKED", channel, null)
@@ -125,8 +130,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 return result.error("PROFILE_ADOPTION_REJECTED", name, null)
                             }
                             store.getOrCreateProfile(name)
-                            if (!bindings().edit().putString(name, encodeBinding(want)).commit()) {
+                            if (!bindings().edit().putString(name, encodeBinding(want)).commit() ||
+                                decodeBinding(bindings().getString(name, null)) != want ||
+                                store.getProfile(name) == null
+                            ) {
                                 store.deleteProfile(name)
+                                bindings().edit().remove(name).commit()
                                 return result.error("BINDING_PERSIST_FAILED", null, null)
                             }
                             result.success(true)
@@ -144,14 +153,31 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             val deleted = store.deleteProfile(name)
                             if (deleted || store.getProfile(name) == null) {
-                                bindings().edit().remove(name).commit()
-                                cookieVault().edit().remove(name).commit()
+                                val bindingCleared = bindings().edit().remove(name).commit() &&
+                                    bindings().getString(name, null) == null
+                                val cookieCleared = cookieVault().edit().remove(name).commit() &&
+                                    cookieVault().getString(name, null) == null
+                                if (!bindingCleared || !cookieCleared) {
+                                    return result.error("DELETE_COMMIT_VERIFY_FAILED", name, null)
+                                }
                                 result.success(true)
                             } else {
                                 result.success(false)
                             }
                         }
-                        "listProfiles" -> result.success(store.allProfileNames.toList())
+                        "listProfiles", "existsProfile" -> {
+                            val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
+                            val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
+                            val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
+                            val bound = decodeBinding(bindings().getString(name, null))
+                            val ok = bound != null && bound.accountId == accountId && bound.channel == channel &&
+                                store.getProfile(name) != null
+                            if (call.method == "listProfiles") {
+                                result.success(if (ok) listOf(name) else emptyList<String>())
+                            } else {
+                                result.success(ok)
+                            }
+                        }
                         "captureCookies" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
                             val url = call.argument<String>("url") ?: return result.error("BAD_ARG", null, null)
@@ -164,7 +190,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             val uri = try { URI(url) } catch (e: Exception) { return result.error("BAD_URL", null, null) }
                             val host = uri.host?.lowercase() ?: return result.error("BAD_URL", null, null)
-                            if (uri.scheme != "https" || bound.domains.none { host == it || host.endsWith(".$it") }) {
+                            if (uri.scheme != "https" || uri.userInfo != null || (uri.port != -1 && uri.port != 443) || bound.domains.none { host == it || host.endsWith(".$it") }) {
                                 return result.error("COOKIE_DOMAIN_MISMATCH", host, null)
                             }
                             val profile = store.getProfile(name)

@@ -122,24 +122,20 @@ void main() {
   test('export consent persistent, id collision, field caps', () async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
-    await EncryptedExport.setExportConsent(true, prefs: prefs);
+    await EncryptedExport.setExportConsent(true);
+    expect(() => EncryptedExport.exportAccounts([rec('a'), rec('a')], 'long-password-123'), throwsArgumentError);
     expect(
-      () => EncryptedExport.exportAccounts([rec('a'), rec('a')], 'long-password-123', prefs: prefs),
+      () => EncryptedExport.exportAccounts([
+        AccountRecord(id: 'a', channel: AccountChannel.muse, label: 'x' * 600, profileId: 'p-a', createdMs: 0),
+      ], 'long-password-123'),
       throwsArgumentError,
     );
-    expect(
-      () => EncryptedExport.exportAccounts(
-        [AccountRecord(id: 'a', channel: AccountChannel.muse, label: 'x' * 600, profileId: 'p-a', createdMs: 0)],
-        'long-password-123',
-        prefs: prefs,
-      ),
-      throwsArgumentError,
-    );
-    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123', prefs: prefs);
-    expect(
-      () => EncryptedExport.previewImport(exported, 'long-password-123', prefs: prefs, existingIds: {'a'}),
-      throwsFormatException,
-    );
+    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123');
+    await AccountStore(
+      prefs: prefs,
+      vault: AccountVault(storage: _FakeSecureStorage(), prefs: prefs),
+    ).upsert(rec('a'));
+    expect(() => EncryptedExport.previewImport(exported, 'long-password-123'), throwsFormatException);
   });
 
   test('deletion binding mismatch + cancel reset next round', () async {
@@ -159,7 +155,7 @@ void main() {
     final bad = await svc.delete(forged);
     expect(bad.complete, isFalse);
     expect((await store.list()).length, 1);
-    svc.cancel();
+    svc.cancel('stale-token');
     final good = await svc.delete(rec('a'));
     expect(good.complete, isTrue);
   });
@@ -222,11 +218,24 @@ void main() {
 
   test('brain dispatch caps allowlist unterminated', () {
     const nonce = 'nonce-0123456789abcdef';
-    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\nsend x\nend_dispatch', nonce), isEmpty);
-    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\nmember-a', nonce), isEmpty);
+    expect(
+      Orchestrator.parseDispatch('brain_dispatch:$nonce\nsend x\nend_dispatch', nonce, allowedTargets: {'member-a'}),
+      isEmpty,
+    );
+    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\nmember-a', nonce, allowedTargets: {'member-a'}), isEmpty);
     final many = [for (var i = 0; i < 20; i++) 'm$i'].join('\n');
-    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\n$many\nend_dispatch', nonce), isEmpty);
-    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\nmember-a\nmember-a\nend_dispatch', nonce), ['member-a']);
+    expect(
+      Orchestrator.parseDispatch('brain_dispatch:$nonce\n$many\nend_dispatch', nonce, allowedTargets: {'member-a'}),
+      isEmpty,
+    );
+    expect(
+      Orchestrator.parseDispatch(
+        'brain_dispatch:$nonce\nmember-a\nmember-a\nend_dispatch',
+        nonce,
+        allowedTargets: {'member-a'},
+      ),
+      ['member-a'],
+    );
   });
 
   test('descriptors single source domains', () {

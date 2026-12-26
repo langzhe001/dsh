@@ -136,13 +136,13 @@ void main() {
 
   test('export D7 persistent consent + 600k iterations', () async {
     SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
-    expect(() => EncryptedExport.exportAccounts([rec('a')], 'long-password-123', prefs: prefs), throwsStateError);
-    await EncryptedExport.setExportConsent(true, prefs: prefs);
-    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123', prefs: prefs);
+    await SharedPreferences.getInstance();
+    expect(() => EncryptedExport.exportAccounts([rec('a')], 'long-password-123'), throwsStateError);
+    await EncryptedExport.setExportConsent(true);
+    final exported = await EncryptedExport.exportAccounts([rec('a')], 'long-password-123');
     expect(exported, contains('"iterations":600000'));
-    await EncryptedExport.setExportConsent(false, prefs: prefs);
-    expect(() => EncryptedExport.previewImport(exported, 'long-password-123', prefs: prefs), throwsStateError);
+    await EncryptedExport.setExportConsent(false);
+    expect(() => EncryptedExport.previewImport(exported, 'long-password-123'), throwsStateError);
   });
 
   test('proxy clear removes vault, deletion notApplicable + cancel', () async {

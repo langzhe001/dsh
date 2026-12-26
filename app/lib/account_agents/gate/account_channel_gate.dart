@@ -5,7 +5,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -40,9 +40,9 @@ class AccountChannelSwitches {
       channels: nextChannels,
       loaded: loaded ?? this.loaded,
       // 代际单调:显式传小 epoch 也不得回退,防旧缓存复活。
-      epoch: (epoch ?? (flipped ? this.epoch + 1 : this.epoch)) < this.epoch
-          ? this.epoch
-          : (epoch ?? (flipped ? this.epoch + 1 : this.epoch)),
+      epoch: flipped
+          ? (epoch == null || epoch <= this.epoch ? this.epoch + 1 : epoch)
+          : (epoch == null || epoch < this.epoch ? this.epoch : epoch),
     );
   }
 }
@@ -57,7 +57,8 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   static const _epochKey = 'account_agents_epoch';
   static String _key(AccountChannel c) => 'account_agents_${c.name}';
   // 串行锁:并发 setMaster/setChannel 排队,防读-改-写互相覆盖。
-  Future<void> _lock = Future<void>.value();
+  // 跨控制器实例单例锁:多实例读-改-写也串行。
+  static Future<void> _lock = Future<void>.value();
   Future<T> _serialized<T>(Future<T> Function() op) {
     final run = _lock.then((_) => op());
     _lock = run.then((_) {}, onError: (_) {});
@@ -115,12 +116,11 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         loaded = legacy;
       }
       // 旧多键一律删除:留着会在 v2 键丢失时复活旧开态。
-      await prefs.remove(_masterKey);
-      await prefs.remove(_epochKey);
-      for (final c in AccountChannel.values) {
-        await prefs.remove(_key(c));
+      final legacyKeys = [_masterKey, _epochKey, for (final c in AccountChannel.values) _key(c)];
+      for (final k in legacyKeys) {
+        if (!await prefs.remove(k)) throw StateError('GATE_LEGACY_KEY_REMOVE_FAILED');
       }
-      if (prefs.containsKey(_masterKey) || prefs.containsKey(_epochKey)) {
+      if (legacyKeys.any(prefs.containsKey)) {
         throw StateError('GATE_LEGACY_KEY_RESIDUAL');
       }
       AccountChannelGate._remember(loaded);
@@ -141,7 +141,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     final target = next(prev);
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (!await prefs.setString(_stateKey, _encode(target))) {
+      if (!await prefs.setString(_stateKey, _encode(target)) || prefs.getString(_stateKey) != _encode(target)) {
         throw StateError('GATE_PERSIST_FAILED');
       }
     } catch (e) {
@@ -153,12 +153,16 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         loaded: true,
         epoch: target.epoch < prev.epoch ? prev.epoch : target.epoch,
       );
+      var rollbackPersisted = false;
       try {
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_stateKey, _encode(rolledBack));
+        rollbackPersisted =
+            await prefs.setString(_stateKey, _encode(rolledBack)) && prefs.getString(_stateKey) == _encode(rolledBack);
       } catch (_) {}
-      if (ref.mounted) state = rolledBack;
-      AccountChannelGate._remember(rolledBack);
+      // 回滚落盘未核实:内存全关,不供任何开态。
+      final effective = rollbackPersisted ? rolledBack : AccountChannelSwitches(loaded: true, epoch: rolledBack.epoch);
+      if (ref.mounted) state = effective;
+      AccountChannelGate._remember(effective);
       throw StateError('GATE_PERSIST_FAILED: $e');
     }
     if (ref.mounted) state = target;
@@ -182,12 +186,21 @@ abstract final class AccountChannelGate {
   static void _remember(AccountChannelSwitches s) {
     final cur = _memory;
     _memory = (cur != null && s.epoch < cur.epoch)
-        ? AccountChannelSwitches(master: s.master, channels: s.channels, loaded: s.loaded, epoch: cur.epoch)
+        ? AccountChannelSwitches(
+            master: cur.master && s.master,
+            channels: cur.channels.intersection(s.channels),
+            loaded: cur.loaded && s.loaded,
+            epoch: cur.epoch,
+          )
         : s;
   }
 
   @visibleForTesting
-  static void rememberForTest(AccountChannelSwitches s) => _memory = s;
+  static void rememberForTest(AccountChannelSwitches s) {
+    if (!kDebugMode) return; // 测试工厂封死:release 不可注入开态。
+    _memory = s;
+  }
+
   static int get epoch => _memory?.epoch ?? 0;
   static bool allows(AccountChannel channel) => _memory?.allows(channel) ?? false;
 

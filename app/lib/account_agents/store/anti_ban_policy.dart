@@ -13,6 +13,13 @@ import 'account_store.dart';
 
 enum AccountHealth { ok, warnQuota, exhausted, cooling, busy, unauthenticated, needsAuth, unacknowledged, disabled }
 
+class AccountReservation {
+  const AccountReservation(this.accountId, this.token, this.expiresMs);
+  final String accountId;
+  final String token;
+  final int expiresMs;
+}
+
 abstract final class AntiBanPolicy {
   static const quotaWarnPercent = 85;
   static const quotaStopPercent = 100;
@@ -21,6 +28,32 @@ abstract final class AntiBanPolicy {
   static const minRequestIntervalMs = 1500;
   static const maxJitterMs = 1500;
   static const maxConcurrentPerAccount = 1;
+  static final _reservations = <String, AccountReservation>{};
+  static var _reservationSeq = 0;
+
+  static void _pruneReservations(int nowMs) => _reservations.removeWhere((_, r) => r.expiresMs <= nowMs);
+
+  static bool isReserved(String accountId, int nowMs) {
+    _pruneReservations(nowMs);
+    return _reservations.containsKey(accountId);
+  }
+
+  /// 并发预留:同步原子占号,同账号第二路 pick 必落空/另选。
+  static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 300000}) {
+    _pruneReservations(nowMs);
+    if (_reservations.containsKey(a.id) || !usable(a, nowMs)) return null;
+    final token = '${a.id}:$nowMs:${_reservationSeq++}';
+    final r = AccountReservation(a.id, token, nowMs + ttlMs);
+    _reservations[a.id] = r;
+    return r;
+  }
+
+  static bool releaseReservation(String token) {
+    final id = _reservations.entries.where((e) => e.value.token == token).firstOrNull?.key;
+    if (id == null) return false;
+    _reservations.remove(id);
+    return true;
+  }
 
   static AccountHealth health(AccountRecord a, int nowMs) {
     if (a.needsAuth) return AccountHealth.needsAuth;
@@ -68,16 +101,29 @@ abstract final class AntiBanPolicy {
     required AccountChannel channel,
     String? stickyId,
     Set<String>? eligibleIds,
+    Set<String> excludedIds = const {},
   }) {
     if (!AccountChannelGate.allows(channel)) return null;
-    final pool = [
-      for (final a in accounts)
-        if (a.channel == channel) a,
-    ];
+    _pruneReservations(nowMs);
+    // 去重:同 id 冲突记录整组排除,完全相同只留一份。
+    final byId = <String, List<AccountRecord>>{};
+    for (final a in accounts) {
+      if (a.channel == channel) byId.putIfAbsent(a.id, () => []).add(a);
+    }
+    final pool = <AccountRecord>[];
+    for (final group in byId.values) {
+      final first = group.first;
+      if (group.every((a) => a.profileId == first.profileId && a.customSiteOrigin == first.customSiteOrigin)) {
+        pool.add(first);
+      }
+    }
     // 封号/认证停轮:同渠道任一账号冷却中或 NeedsAuth(封号禁用后
     // enabled=false 也算)整轮停选,不得换号续打;人工重新登录后才恢复。
     if (pool.any((a) => a.cooldownUntilMs > nowMs || a.needsAuth)) return null;
-    bool eligible(AccountRecord a) => eligibleIds == null || eligibleIds.contains(a.id);
+    bool eligible(AccountRecord a) =>
+        (eligibleIds == null || eligibleIds.contains(a.id)) &&
+        !excludedIds.contains(a.id) &&
+        !_reservations.containsKey(a.id);
     if (stickyId != null) {
       for (final a in pool) {
         if (a.id != stickyId) continue;
@@ -85,6 +131,7 @@ abstract final class AntiBanPolicy {
         // NeedsAuth/禁用停选不静默换号。
         if (usable(a, nowMs) && eligible(a) && stickyOk(a)) return a;
         if (health(a, nowMs) == AccountHealth.exhausted) break;
+        if (excludedIds.contains(a.id) || _reservations.containsKey(a.id)) break;
         if (!usable(a, nowMs) || !eligible(a)) return null;
         break;
       }
@@ -113,6 +160,28 @@ abstract final class AntiBanPolicy {
     return candidates.first;
   }
 
+  /// pick+预留一步完成(同步,无并发窗口);预留失败整轮落空不换号撞。
+  static (AccountRecord, AccountReservation)? pickAndReserve(
+    List<AccountRecord> accounts,
+    int nowMs, {
+    required AccountChannel channel,
+    String? stickyId,
+    Set<String>? eligibleIds,
+    Set<String> excludedIds = const {},
+  }) {
+    final picked = pick(
+      accounts,
+      nowMs,
+      channel: channel,
+      stickyId: stickyId,
+      eligibleIds: eligibleIds,
+      excludedIds: excludedIds,
+    );
+    if (picked == null) return null;
+    final reservation = reserve(picked, nowMs);
+    return reservation == null ? null : (picked, reservation);
+  }
+
   /// 风控命中后的冷却截止;命中即停号,不自动重试。
   static int cooldownAfterRiskHit(int nowMs) => nowMs + riskCooldownMs;
 
@@ -122,6 +191,18 @@ abstract final class AntiBanPolicy {
 
   /// 封号/账号被禁:禁用+NeedsAuth+清认证,须人工重新登录确认,
   /// 不得自动换号续打。调用方必须持久化。
+  static AccountRecord applyNeedsAuth(AccountRecord a, int nowMs) => a.copyWith(
+    enabled: false,
+    authenticated: false,
+    needsAuth: true,
+    busyUntilMs: 0,
+    cooldownUntilMs: cooldownAfterRiskHit(nowMs),
+  );
+
+  /// needsAuth 恢复形态:人工登录确认后清标记,仍停用待手动启用。
+  static AccountRecord applyAuthRecovered(AccountRecord a) =>
+      a.copyWith(enabled: false, authenticated: true, needsAuth: false, busyUntilMs: 0, cooldownUntilMs: 0);
+
   static AccountRecord applyBanned(AccountRecord a, int nowMs) => a.copyWith(
     enabled: false,
     authenticated: false,

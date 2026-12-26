@@ -24,7 +24,7 @@ class AccountVault {
   SecretKey? _key;
   Future<SecretKey>? _keyFuture;
   // 串行锁:put/get/delete 的读-改-写排队,防并发互相覆盖/复活。
-  Future<void> _lock = Future<void>.value();
+  static Future<void> _lock = Future<void>.value(); // 跨实例单例锁
   Future<T> _serialized<T>(Future<T> Function() op) {
     final run = _lock.then((_) => op());
     _lock = run.then((_) {}, onError: (_) {});

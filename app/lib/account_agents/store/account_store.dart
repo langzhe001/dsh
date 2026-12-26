@@ -24,6 +24,7 @@ class AccountRecord {
     this.hasProxy = false,
     this.timezone,
     this.userAgent,
+    this.customSiteOrigin,
     this.enabled = false,
     this.authenticated = false,
     this.needsAuth = false,
@@ -49,6 +50,9 @@ class AccountRecord {
   final bool hasProxy;
   final String? timezone;
   final String? userAgent;
+
+  /// custom 渠道站点 origin(https://host),非 custom 必须为空。
+  final String? customSiteOrigin;
   final bool enabled;
 
   /// 登录态是否已确认有效;未认证不得进入自动化流程。
@@ -77,6 +81,7 @@ class AccountRecord {
     bool? hasProxy,
     Object? timezone = _unset,
     Object? userAgent = _unset,
+    Object? customSiteOrigin = _unset,
     bool? enabled,
     bool? authenticated,
     bool? needsAuth,
@@ -94,8 +99,9 @@ class AccountRecord {
     hasProxy: hasProxy ?? this.hasProxy,
     timezone: identical(timezone, _unset) ? this.timezone : timezone as String?,
     userAgent: identical(userAgent, _unset) ? this.userAgent : userAgent as String?,
+    customSiteOrigin: identical(customSiteOrigin, _unset) ? this.customSiteOrigin : customSiteOrigin as String?,
     enabled: enabled ?? this.enabled,
-    authenticated: authenticated ?? this.authenticated,
+    authenticated: (needsAuth ?? this.needsAuth) ? false : (authenticated ?? this.authenticated),
     needsAuth: needsAuth ?? this.needsAuth,
     busyUntilMs: busyUntilMs ?? this.busyUntilMs,
     quotaUsedPercent: identical(quotaUsedPercent, _unset) ? this.quotaUsedPercent : quotaUsedPercent as int?,
@@ -114,6 +120,7 @@ class AccountRecord {
     'hasProxy': proxyConfigured,
     'timezone': timezone,
     'userAgent': userAgent,
+    'customSiteOrigin': customSiteOrigin,
     'enabled': enabled,
     'authenticated': authenticated,
     'needsAuth': needsAuth,
@@ -134,8 +141,9 @@ class AccountRecord {
     hasProxy: j['hasProxy'] as bool? ?? ((j['proxyUrl'] as String?)?.isNotEmpty ?? false),
     timezone: j['timezone'] as String?,
     userAgent: j['userAgent'] as String?,
+    customSiteOrigin: j['customSiteOrigin'] as String?,
     enabled: j['enabled'] as bool? ?? false,
-    authenticated: j['authenticated'] as bool? ?? false,
+    authenticated: (j['needsAuth'] as bool? ?? false) ? false : (j['authenticated'] as bool? ?? false),
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
@@ -158,7 +166,7 @@ class AccountStore {
   static const proxyKind = 'proxyUrl';
   Future<SharedPreferences> get _prefs async => _prefsOverride ?? SharedPreferences.getInstance();
   // 串行锁:list 迁移/upsert/remove/resolve 排队,防读-改-写竞态。
-  Future<void> _lock = Future<void>.value();
+  static Future<void> _lock = Future<void>.value(); // 跨实例单例锁
   Future<T> _serialized<T>(Future<T> Function() op) {
     final run = _lock.then((_) => op());
     _lock = run.then((_) {}, onError: (_) {});
@@ -186,7 +194,11 @@ class AccountStore {
       migrated = true;
     }
     if (migrated) await _saveRaw(prefs, entries);
-    final records = [for (final e in entries) AccountRecord.fromJson(e)];
+    // 未知渠道枚举隔离:不供数、不删除,保存时原样保留(见 _save)。
+    final records = [
+      for (final e in entries)
+        if (AccountChannel.values.any((c) => c.name == e['channel'])) AccountRecord.fromJson(e),
+    ];
     // id/profile 碰撞=数据损坏,拒绝供数防串账号。
     if (records.map((a) => a.id).toSet().length != records.length ||
         records.map((a) => a.profileId).toSet().length != records.length) {
@@ -201,8 +213,36 @@ class AccountStore {
     }
   }
 
-  Future<void> _save(List<AccountRecord> all) async =>
-      _saveRaw(await _prefs, [for (final a in all) a.toJson().cast<String, dynamic>()]);
+  Future<void> _save(List<AccountRecord> all) async {
+    final prefs = await _prefs;
+    final raw = prefs.getString(_key);
+    final unknown = <Map<String, dynamic>>[];
+    if (raw != null && raw.isNotEmpty) {
+      for (final e in jsonDecode(raw) as List) {
+        final m = (e as Map).cast<String, dynamic>();
+        if (!AccountChannel.values.any((c) => c.name == m['channel'])) unknown.add(m);
+      }
+    }
+    await _saveRaw(prefs, [for (final a in all) a.toJson().cast<String, dynamic>(), ...unknown]);
+    // 落盘核实:复读条数一致才算成功。
+    final verify = prefs.getString(_key);
+    if (verify == null || (jsonDecode(verify) as List).length != all.length + unknown.length) {
+      throw StateError('ACCOUNT_STORE_PERSIST_VERIFY_FAILED');
+    }
+  }
+
+  static bool validCustomOrigin(String? origin) {
+    if (origin == null) return false;
+    final uri = Uri.tryParse(origin);
+    return uri != null &&
+        uri.scheme == 'https' &&
+        uri.host.contains('.') &&
+        uri.userInfo.isEmpty &&
+        (uri.path.isEmpty || uri.path == '/') &&
+        uri.query.isEmpty &&
+        uri.fragment.isEmpty &&
+        origin == 'https://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
+  }
 
   /// 写入记录;proxyUrl 语义绑定:非空=写入 vault,显式 null 且
   /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
@@ -219,11 +259,21 @@ class AccountStore {
         (record.timezone?.length ?? 0) > 64 ||
         (record.userAgent?.length ?? 0) > 512 ||
         record.id.contains('\u0000') ||
-        record.profileId.contains('\u0000')) {
+        record.profileId.contains('\u0000') ||
+        (record.channel == AccountChannel.custom
+            ? !validCustomOrigin(record.customSiteOrigin)
+            : record.customSiteOrigin != null)) {
       throw ArgumentError('ACCOUNT_FIELD_INVALID');
     }
     final all = await _list();
     final i = all.indexWhere((a) => a.id == record.id);
+    // 重绑拒绝:同 id 不得换渠道/profile/custom 站点,防孤儿凭据串号。
+    if (i >= 0 &&
+        (all[i].channel != record.channel ||
+            all[i].profileId != record.profileId ||
+            all[i].customSiteOrigin != record.customSiteOrigin)) {
+      throw StateError('ACCOUNT_REBIND_REJECTED');
+    }
     if (all.any((a) => a.id != record.id && a.profileId == record.profileId)) {
       throw StateError('PROFILE_ALREADY_OWNED');
     }
@@ -300,6 +350,39 @@ class AccountStore {
       throw StateError('PROXY_BINDING_INCONSISTENT');
     }
     return proxy == null ? null : AccountVault.mask(proxy);
+  });
+
+  /// needsAuth 生产者:风控/auth 落盘(禁用+清认证+冷却),不靠调用方记得存。
+  Future<AccountRecord> markNeedsAuth(AccountRecord record, int nowMs) => _serialized(() async {
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(
+        enabled: false,
+        authenticated: false,
+        needsAuth: true,
+        busyUntilMs: 0,
+        cooldownUntilMs: nowMs + 120000,
+        proxyUrl: null,
+        hasProxy: stored.hasProxy,
+      ),
+    );
+  });
+
+  /// needsAuth 恢复:仅人工重新登录确认后;恢复后仍停用,须手动启用。
+  Future<AccountRecord> recoverAuth(AccountRecord record, {required bool loginConfirmed}) => _serialized(() async {
+    if (!loginConfirmed) throw StateError('AUTH_RECOVERY_NOT_CONFIRMED');
+    final stored = await _bound(record);
+    return _upsert(
+      stored.copyWith(
+        enabled: false,
+        authenticated: true,
+        needsAuth: false,
+        busyUntilMs: 0,
+        cooldownUntilMs: 0,
+        proxyUrl: null,
+        hasProxy: stored.hasProxy,
+      ),
+    );
   });
 
   /// 删除元数据记录,返回是否原本存在;落盘失败抛错、记录保留。

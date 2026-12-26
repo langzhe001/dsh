@@ -24,9 +24,16 @@ class QuotaWindow {
   final int usedPercent;
   final int? resetAtMs;
   final int? windowSeconds;
+
+  /// 诚实壳:无实时抓取,数字只是本地缓存百分比,不得冒充 live。
+  bool get isLive => false;
+  String get source => 'cachedOnly';
 }
 
 abstract final class QuotaBoard {
+  /// 额度抓取未实现(无逐渠道官方接口联调),仅缓存壳。
+  static const liveFetchImplemented = false;
+
   /// 内部门判定:逐账号查其渠道门,调用方无从伪造 gateOpen;
   /// 门关显已关闭不供缓存数,百分比钳制 0..100。
   static List<QuotaWindow?> board(List<AccountRecord> accounts) => [
@@ -52,7 +59,7 @@ abstract final class EncryptedExport {
   static const _maxAccounts = 200;
   static const maxExportBytes = 1024 * 1024;
   static const _maxFieldChars = 512;
-  static const _allowedFields = {'id', 'channel', 'label', 'timezone', 'userAgent'};
+  static const _allowedFields = {'id', 'channel', 'label', 'timezone', 'userAgent', 'customSiteOrigin'};
   static final _aes = DartAesGcm.with256bits();
 
   static Future<SecretKey> _derive(String password, List<int> salt, int iterations) => Pbkdf2(
@@ -70,21 +77,22 @@ abstract final class EncryptedExport {
     'label': a.label,
     'timezone': a.timezone,
     'userAgent': a.userAgent,
+    'customSiteOrigin': a.customSiteOrigin,
   };
 
   /// 导出账号元数据(allowlist),salt 内部生成,调用方无从复用/弱化。
   static const _consentKey = 'account_agents.export.d7_opt_in';
 
   /// D-7 同意须持久化(设置页动作落盘),调用方布尔不作数。
-  static Future<void> setExportConsent(bool enabled, {SharedPreferences? prefs}) async {
-    final p = prefs ?? await SharedPreferences.getInstance();
+  static Future<void> setExportConsent(bool enabled) async {
+    final p = await SharedPreferences.getInstance();
     if (!await p.setBool(_consentKey, enabled) || p.getBool(_consentKey) != enabled) {
       throw StateError('EXPORT_CONSENT_PERSIST_FAILED');
     }
   }
 
-  static Future<void> _requireConsent(SharedPreferences? prefs) async {
-    final p = prefs ?? await SharedPreferences.getInstance();
+  static Future<void> _requireConsent() async {
+    final p = await SharedPreferences.getInstance();
     if (p.getBool(_consentKey) != true) throw StateError('EXPORT_D7_NOT_ENABLED');
   }
 
@@ -92,12 +100,8 @@ abstract final class EncryptedExport {
     if (v != null && v.length > max) throw ArgumentError('EXPORT_FIELD_TOO_LONG:$name');
   }
 
-  static Future<String> exportAccounts(
-    List<AccountRecord> accounts,
-    String password, {
-    SharedPreferences? prefs,
-  }) async {
-    await _requireConsent(prefs);
+  static Future<String> exportAccounts(List<AccountRecord> accounts, String password) async {
+    await _requireConsent();
     if (password.length < 12 || password.length > 256) throw ArgumentError('口令须 12..256 位');
     if (accounts.length > _maxAccounts) throw ArgumentError('EXPORT_TOO_MANY_ACCOUNTS');
     if (accounts.map((a) => a.id).toSet().length != accounts.length) {
@@ -109,6 +113,11 @@ abstract final class EncryptedExport {
       _checkField(a.timezone, 64, 'timezone');
       _checkField(a.userAgent, _maxFieldChars, 'userAgent');
       if (a.id.isEmpty || a.label.isEmpty) throw ArgumentError('EXPORT_FIELD_EMPTY');
+      if (a.channel == AccountChannel.custom
+          ? !AccountStore.validCustomOrigin(a.customSiteOrigin)
+          : a.customSiteOrigin != null) {
+        throw ArgumentError('EXPORT_CUSTOM_SITE_INVALID');
+      }
     }
     final random = Random.secure();
     final salt = List<int>.generate(32, (_) => random.nextInt(256));
@@ -135,13 +144,10 @@ abstract final class EncryptedExport {
 
   /// 导入预览:只解密校验不落盘。schema 外字段(含一切密钥字段)
   /// 出现即整包拒绝;预览记录不可直接启用。
-  static Future<ImportPreview> previewImport(
-    String exported,
-    String password, {
-    SharedPreferences? prefs,
-    Set<String> existingIds = const {},
-  }) async {
-    await _requireConsent(prefs);
+  static Future<ImportPreview> previewImport(String exported, String password) async {
+    await _requireConsent();
+    // existingIds 强制内部读 store,调用方无从省略/伪造碰撞检查。
+    final existingIds = {for (final a in await AccountStore().list()) a.id};
     if (password.length < 12 || password.length > 256) throw ArgumentError('口令须 12..256 位');
     if (utf8.encode(exported).length > maxExportBytes) {
       throw const FormatException('EXPORT_TOO_LARGE');
@@ -207,6 +213,12 @@ abstract final class EncryptedExport {
           channelName.length > 32) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
+      final customOrigin = e['customSiteOrigin'];
+      if (channel == AccountChannel.custom
+          ? !AccountStore.validCustomOrigin(customOrigin as String?)
+          : customOrigin != null) {
+        throw const FormatException('EXPORT_CUSTOM_SITE_INVALID');
+      }
       records.add(
         AccountRecord(
           id: id,
@@ -216,6 +228,7 @@ abstract final class EncryptedExport {
           profileId: '',
           timezone: e['timezone'] as String?,
           userAgent: e['userAgent'] as String?,
+          customSiteOrigin: customOrigin as String?,
           enabled: false,
           authenticated: false,
           riskAcknowledgedMs: 0,

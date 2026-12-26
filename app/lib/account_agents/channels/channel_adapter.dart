@@ -17,6 +17,7 @@ enum TurnOutcome { submitted, notSubmitted, unknown }
 
 enum ChannelStartBlock {
   gateClosed,
+  customSiteMissing,
   channelMismatch,
   manualOnly,
   disabled,
@@ -116,12 +117,29 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
   ),
 };
 
+/// custom 站点记录解析:origin 须已记录且合法,否则无描述符(排除)。
+ChannelDescriptor? descriptorForAccount(AccountRecord account) {
+  if (account.channel != AccountChannel.custom) return channelDescriptors[account.channel];
+  if (!AccountStore.validCustomOrigin(account.customSiteOrigin)) return null;
+  final host = Uri.parse(account.customSiteOrigin!).host;
+  return ChannelDescriptor(
+    channel: AccountChannel.custom,
+    loginUrl: account.customSiteOrigin!,
+    cookieDomain: host,
+    cookieDomains: [host],
+    riskLevel: '中(用户声明站点)',
+  );
+}
+
 abstract final class ChannelFlow {
   /// 账号进入自动化流程前的全项检查:门/渠道匹配/启用/风险确认/
   /// 认证/冷却/忙碌/额度。返回 null 才可启动。
   static ChannelStartBlock? startBlock(AccountRecord account, int nowMs) {
     if (!AccountChannelGate.allows(account.channel)) return ChannelStartBlock.gateClosed;
     if (account.channel == AccountChannel.gemini) return ChannelStartBlock.manualOnly;
+    if (account.channel == AccountChannel.custom && descriptorForAccount(account) == null) {
+      return ChannelStartBlock.customSiteMissing;
+    }
     return switch (AntiBanPolicy.health(account, nowMs)) {
       AccountHealth.disabled => ChannelStartBlock.disabled,
       AccountHealth.unacknowledged => ChannelStartBlock.unacknowledged,
@@ -189,8 +207,20 @@ abstract final class ChannelFlow {
     };
   }
 
-  static ChannelFlowStep? fallbackStep(AccountChannel channel, TurnOutcome outcome, {String reason = ''}) =>
-      fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
+  /// fallbackStep 带门+健康全查:门关/渠道错配/needsAuth/冷却/耗尽/
+  /// 未认证/未确认/禁用一律无回退步;busy 为本轮占号不拦。
+  static ChannelFlowStep? fallbackStep(
+    AccountChannel channel,
+    TurnOutcome outcome, {
+    required AccountRecord account,
+    required int nowMs,
+    String reason = '',
+  }) {
+    if (account.channel != channel || !AccountChannelGate.allows(channel)) return null;
+    final block = startBlock(account, nowMs);
+    if (block != null && block != ChannelStartBlock.busy) return null;
+    return fallbackAllowed(channel, outcome, reason: reason) ? ChannelFlowStep.domFallback : null;
+  }
 
   /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
@@ -214,7 +244,7 @@ abstract final class ChannelFlow {
     ChannelErrorKind.rateLimited ||
     ChannelErrorKind.captcha ||
     ChannelErrorKind.riskControl => AntiBanPolicy.applyRiskHit(a, nowMs),
-    ChannelErrorKind.auth => a.copyWith(authenticated: false, needsAuth: true, busyUntilMs: 0),
+    ChannelErrorKind.auth => AntiBanPolicy.applyNeedsAuth(a, nowMs),
     _ => a,
   };
 

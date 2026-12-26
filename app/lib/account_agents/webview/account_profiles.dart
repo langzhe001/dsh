@@ -27,7 +27,7 @@ abstract final class AccountProfileStoreBridge {
   static Future<void> create(AccountRecord account) async {
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
-    final descriptor = channelDescriptors[account.channel];
+    final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.cookieDomains.isEmpty) {
       throw StateError('CHANNEL_NO_COOKIE_DESCRIPTOR');
     }
@@ -44,9 +44,25 @@ abstract final class AccountProfileStoreBridge {
   static Future<bool> delete(String profileId, String accountId) async =>
       await _channel.invokeMethod<bool>('deleteProfile', {'profileId': profileId, 'accountId': accountId}) ?? false;
 
-  static Future<List<String>> list() async => (await _channel.invokeListMethod<String>('listProfiles')) ?? const [];
+  /// 列表门控:只列本账号绑定 profile,门关不列,不暴露全部 profile 名。
+  static Future<List<String>> list(AccountRecord account) async {
+    AccountChannelGate.require(account.channel);
+    return (await _channel.invokeListMethod<String>('listProfiles', {
+          'profileId': account.profileId,
+          'accountId': account.id,
+          'channel': account.channel.name,
+        })) ??
+        const [];
+  }
 
-  static Future<bool> exists(String profileId) async => (await list()).contains(profileId);
+  /// 删除核实专用:原生绑定校验,不查门(关门也要能清理),不列全表。
+  static Future<bool> exists(AccountRecord account) async =>
+      await _channel.invokeMethod<bool>('existsProfile', {
+        'profileId': account.profileId,
+        'accountId': account.id,
+        'channel': account.channel.name,
+      }) ??
+      false;
 
   /// 门开+账号渠道匹配+URL 域在描述符白名单内时,原生捕获 cookie
   /// 加密落盘,只回掩码;vault 存标记不存原始 cookie。
@@ -57,14 +73,18 @@ abstract final class AccountProfileStoreBridge {
   }) async {
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
     AccountChannelGate.require(account.channel);
-    final descriptor = channelDescriptors[account.channel];
+    final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.cookieDomains.isEmpty) {
       throw StateError('CHANNEL_NO_COOKIE_DESCRIPTOR');
     }
     final uri = Uri.tryParse(url);
     final host = uri?.host.toLowerCase() ?? '';
     final inDomain = descriptor.cookieDomains.any((d) => host == d || host.endsWith('.$d'));
-    if (uri == null || uri.scheme != 'https' || !inDomain) {
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.userInfo.isNotEmpty ||
+        (uri.hasPort && uri.port != 443) ||
+        !inDomain) {
       throw StateError('COOKIE_URL_DOMAIN_MISMATCH');
     }
     final mask = await _channel.invokeMethod<String>('captureCookies', {

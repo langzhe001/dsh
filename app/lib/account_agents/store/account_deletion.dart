@@ -18,6 +18,7 @@ class AccountDeletionReceipt {
     required this.mediaStatus,
     required this.recordRemoved,
     required this.errors,
+    this.token = '',
   });
   final String accountId;
   final bool disabled;
@@ -27,6 +28,7 @@ class AccountDeletionReceipt {
   final MediaCleanupStatus mediaStatus;
   final bool recordRemoved;
   final List<String> errors;
+  final String token;
 
   bool get complete =>
       disabled &&
@@ -42,7 +44,7 @@ class AccountDeletionService {
     required this._store,
     required this._vault,
     Future<bool> Function(String profileId, String accountId)? profileDeleter,
-    Future<bool> Function(String profileId)? profileExists,
+    Future<bool> Function(AccountRecord account)? profileExists,
     this._mediaDeleter,
     this._mediaApplicable = true,
   }) : _profileDeleter = profileDeleter ?? AccountProfileStoreBridge.delete,
@@ -51,20 +53,43 @@ class AccountDeletionService {
   final AccountStore _store;
   final AccountVault _vault;
   final Future<bool> Function(String profileId, String accountId) _profileDeleter;
-  final Future<bool> Function(String profileId) _profileExists;
+  final Future<bool> Function(AccountRecord account) _profileExists;
 
   /// 媒体清理器未接线时为 null:回执明示 notConfigured 且不删元数据,
   /// 不假装媒体已清。
   final Future<bool> Function(String accountId)? _mediaDeleter;
   final bool _mediaApplicable;
-  bool _cancelRequested = false;
+  // 跨实例单例锁+删除 token:并发删除串行,取消只认本轮 token。
+  static Future<void> _lock = Future<void>.value();
+  static String? _activeToken;
+  static final _cancelledTokens = <String>{};
+  static var _tokenSeq = 0;
+  bool get _cancelRequested => _activeToken != null && _cancelledTokens.contains(_activeToken);
 
-  /// 取消删除:当前步完成后停,不删元数据,回执明示 cancelled。
-  void cancel() => _cancelRequested = true;
+  /// 取消删除:须带本轮 token,旧 token/无 token 不得误取消新一轮。
+  void cancel(String token) {
+    if (token.isNotEmpty) _cancelledTokens.add(token);
+  }
 
-  Future<AccountDeletionReceipt> delete(AccountRecord input) async {
-    // 取消标记每轮提前重置:上轮取消不污染本轮,本轮中途 cancel 才生效。
-    _cancelRequested = false;
+  String newToken() => 'del-${DateTime.now().millisecondsSinceEpoch}-${_tokenSeq++}';
+
+  Future<AccountDeletionReceipt> delete(AccountRecord input, {String? token}) {
+    final run = _lock.then((_) => _delete(input, token ?? newToken()));
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<AccountDeletionReceipt> _delete(AccountRecord input, String token) async {
+    _activeToken = token;
+    try {
+      return await _deleteInner(input, token);
+    } finally {
+      _cancelledTokens.remove(token);
+      if (_activeToken == token) _activeToken = null;
+    }
+  }
+
+  Future<AccountDeletionReceipt> _deleteInner(AccountRecord input, String token) async {
     final errors = <String>[];
     var disabled = false;
     var vaultCleared = false;
@@ -113,10 +138,10 @@ class AccountDeletionService {
     // 核实不看 deleter 自报:删后 exists 复读为准。
     try {
       if (_cancelRequested) throw StateError('cancelled');
-      if (await _profileExists(account.profileId)) {
+      if (await _profileExists(account)) {
         await _profileDeleter(account.profileId, account.id);
       }
-      profileDeleted = !await _profileExists(account.profileId);
+      profileDeleted = !await _profileExists(account);
       if (!profileDeleted) errors.add('profile:verify_residual');
     } catch (e) {
       errors.add('profile:$e');
@@ -175,6 +200,7 @@ class AccountDeletionService {
     bool recordRemoved,
     List<String> errors,
   ) => AccountDeletionReceipt(
+    token: _activeToken ?? '',
     accountId: id,
     disabled: disabled,
     vaultCleared: vaultCleared,

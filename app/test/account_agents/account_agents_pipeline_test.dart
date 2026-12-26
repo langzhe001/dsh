@@ -36,9 +36,18 @@ void main() {
 
   test('dispatch only with turn nonce', () {
     const nonce = 'nonce-0123456789abcdef';
-    expect(Orchestrator.parseDispatch('brain_dispatch:$nonce\nmember-a\nend_dispatch', nonce), ['member-a']);
-    expect(Orchestrator.parseDispatch('brain_dispatch:old\nmember-a\nend_dispatch', nonce), isEmpty);
-    expect(Orchestrator.parseDispatch('brain_dispatch:n1\nmember-a\nend_dispatch', 'n1'), isEmpty);
+    expect(
+      Orchestrator.parseDispatch('brain_dispatch:$nonce\nmember-a\nend_dispatch', nonce, allowedTargets: {'member-a'}),
+      ['member-a'],
+    );
+    expect(
+      Orchestrator.parseDispatch('brain_dispatch:old\nmember-a\nend_dispatch', nonce, allowedTargets: {'member-a'}),
+      isEmpty,
+    );
+    expect(
+      Orchestrator.parseDispatch('brain_dispatch:n1\nmember-a\nend_dispatch', 'n1', allowedTargets: {'member-a'}),
+      isEmpty,
+    );
   });
 
   test('channel flow gated + error classify cooldown', () {
@@ -65,10 +74,10 @@ void main() {
       createdMs: 0,
     );
     SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
-    await EncryptedExport.setExportConsent(true, prefs: prefs);
-    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123', prefs: prefs);
-    final preview = await EncryptedExport.previewImport(exported, 'long-password-123', prefs: prefs);
+    await SharedPreferences.getInstance();
+    await EncryptedExport.setExportConsent(true);
+    final exported = await EncryptedExport.exportAccounts([account], 'long-password-123');
+    final preview = await EncryptedExport.previewImport(exported, 'long-password-123');
     expect(preview.records.single.id, 'a');
     expect(preview.records.single.enabled, isFalse);
     expect(preview.records.single.proxyUrl, isNull);
