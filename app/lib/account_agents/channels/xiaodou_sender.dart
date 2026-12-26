@@ -68,6 +68,7 @@ class XiaodouSseAccumulator {
   String? errorMsg;
   ChannelErrorKind? structuredKind;
   String _fullText = '';
+  bool _endSeen = false; // 第二 END 不重复终态:迟到 END 不改写已定终态/partial
   final _order = <String>[];
   final _blocks = <String, ({String content, bool isCode, String language})>{};
 
@@ -202,6 +203,8 @@ class XiaodouSseAccumulator {
     }
     final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (ev == 'SSE_REPLY_END') {
+      if (_endSeen) return; // 第二 END 吸收:不重复终态、不丢 partial
+      _endSeen = true;
       finished = true;
       // END payload 不吞:内含错误码/结构错误/最终文本照常消费。
       final endData = rawData.trim();
@@ -266,8 +269,10 @@ class XiaodouSseAccumulator {
       return;
     }
     if (isErrorEvent) {
-      errorCode = int.tryParse('${val['error_code'] ?? ''}') ?? int.tryParse('${val['code'] ?? ''}');
-      errorMsg = [val['error_msg'], val['message'], val['error_message']]
+      // END 后错误帧宽限仍收,但不覆盖已定错误码/信息(??=),
+      // 解析失败的 null 不抹掉先行 errorCode。
+      errorCode ??= int.tryParse('${val['error_code'] ?? ''}') ?? int.tryParse('${val['code'] ?? ''}');
+      errorMsg ??= [val['error_msg'], val['message'], val['error_message']]
           .map((e) => e?.toString().trim() ?? '')
           .firstWhere((s) => s.isNotEmpty, orElse: () => '小豆流式回复失败');
       finished = true;
@@ -348,9 +353,12 @@ String? findXiaodouReplyInRecent(
   final indexed = [for (var i = 0; i < messages.length; i++) (i, messages[i])];
   // qid 精确匹配优先且独占:命中时只认该轮,cid 不符也不误杀
   // (会话 id 可能已轮换);无 qid 命中才回退时间窗+cid 过滤。
+  // qid 精确匹配时 user_type 缺失(null)不误判 user 回声丢弃 bot
+  // 回复:reply_id=question_id 本身即本轮 bot 证据;时间窗回退
+  // 无此证据,仍只认 user_type=2 防自己 prompt 回声冒充。
   final qidMatched = [
     for (final e in indexed)
-      if (userType(e.$2) == 2 &&
+      if ((userType(e.$2) == 2 || e.$2['user_type'] == null) &&
           questionId != null &&
           questionId.isNotEmpty &&
           (e.$2['reply_id']?.toString() ?? '') == questionId)

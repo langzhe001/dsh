@@ -109,11 +109,15 @@ class CueStreamAccumulator {
     return sendStartedMs > 100000000000 && v > 1000000000 && v < 100000000000 ? v * 1000 : v;
   }
 
-  void pushFrame(Map<String, dynamic> obj, String sessionUid) {
-    // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态。
-    if (settled && errorMsg != null) { _noteStructured(obj); return; }
+  void pushFrame(Map<String, dynamic> obj, String sessionUid, {int depth = 0}) {
+    // 深度帽:eventsNotifyEventsAfter 嵌套递归封顶,超深丢弃并记
+    // 协议错误,防恶意/畸形帧栈溢出。
+    if (depth > 4) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
     final sid = obj['sessionId']?.toString() ?? '';
     if (sid.isNotEmpty && sessionUid.isNotEmpty && sid != sessionUid) return;
+    // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态
+    // (sid 已核,他会话帧不污染结构分类)。
+    if (settled && errorMsg != null) { _noteStructured(obj); return; }
     final topType = obj['type']?.toString() ?? '';
     if (topType == 'agent_error') {
       // 历史错误同过相序:带时间戳且早于发送窗的顶层错误不误停本轮;
@@ -127,18 +131,21 @@ class CueStreamAccumulator {
       settled = true;
       return;
     }
-    _noteStructured(obj);
-    if (topType != 'event') return;
+    if (topType != 'event') { _noteStructured(obj); return; }
     final ev = obj['event'];
     if (ev is! Map) return;
     final evMap = ev.cast<String, dynamic>();
     // 嵌套 sid:内层非空 sid 与会话不符即拒,空 sid 不掩盖外层不符。
+    // evSid 核实前不 note 外层:他会话 inner 结构字段不污染本轮。
     final evSid = evMap['sessionId']?.toString().trim() ?? '';
     if (evSid.isNotEmpty && sessionUid.isNotEmpty && evSid != sessionUid) return;
     if (evMap['type'] == 'eventsNotifyEventsAfter') {
+      // notify 帧不 note 外层(全嵌套含他会话 item);只在逐 item
+      // sid 过滤后由 _pushSingle/递归 note 本会话 inner。
       final arr = evMap['events'] ?? evMap['items'];
       if (arr is List) {
-        for (final item in arr) {
+        // 数量帽:单帧超 200 只处理前 200,防畸形大帧拖死累加器。
+        for (final item in arr.take(200)) {
           if (item is! Map) continue;
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
           final innerSid = inner['sessionId']?.toString().trim() ?? '';
@@ -146,7 +153,7 @@ class CueStreamAccumulator {
           final isid = innerSid.isNotEmpty ? innerSid : itemSid;
           if (isid.isNotEmpty && sessionUid.isNotEmpty && isid != sessionUid) continue;
           if (inner['type'] == 'eventsNotifyEventsAfter') {
-            pushFrame({'type': 'event', 'sessionId': isid, 'event': inner}, sessionUid);
+            pushFrame({'type': 'event', 'sessionId': isid, 'event': inner}, sessionUid, depth: depth + 1);
           } else {
             _pushSingle(inner);
           }
@@ -154,6 +161,7 @@ class CueStreamAccumulator {
       }
       return;
     }
+    _noteStructured(obj);
     _pushSingle(evMap);
   }
 

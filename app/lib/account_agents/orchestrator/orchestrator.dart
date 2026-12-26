@@ -282,14 +282,28 @@ final class ApprovalQueue {
       if (draw != null && draw.isNotEmpty) {
         final dm = jsonDecode(draw);
         if (dm is! Map) throw const FormatException('DECIDED_SCHEMA_INVALID');
-        final parsed = <String, ApprovalOutcome>{};
+        // 逐条 salvage:有效墓碑照载;损坏/冲突条目只墓碑该 id
+        // 为 invalid(冲突保留内存既有终态),不整键隔离连带
+        // 丢全部已决并误杀待审批。
+        var salvagedCorrupt = false;
         for (final e in dm.entries) {
+          final id = '${e.key}';
           final o = ApprovalOutcome.values.where((x) => x.name == e.value).firstOrNull;
-          if (o == null || '${e.key}'.isEmpty) throw const FormatException('DECIDED_SCHEMA_INVALID');
-          if (_decided.containsKey('${e.key}') && _decided['${e.key}'] != o) throw const FormatException('DECIDED_CONFLICT');
-          parsed['${e.key}'] = o;
+          if (o == null || id.isEmpty) {
+            salvagedCorrupt = true;
+            if (id.isNotEmpty && !_decided.containsKey(id)) {
+              _decided[id] = ApprovalOutcome.invalid;
+              _pending.remove(id);
+            }
+            continue;
+          }
+          if (_decided.containsKey(id) && _decided[id] != o) {
+            salvagedCorrupt = true; // 冲突不覆盖既有终态,不复活
+            continue;
+          }
+          _decided[id] = o;
         }
-        _decided.addAll(parsed);
+        if (salvagedCorrupt) await _salvageCorrupt(prefs, _decidedKey, draw);
       }
     } catch (_) {
       await _quarantine(prefs, _decidedKey);
@@ -342,6 +356,25 @@ final class ApprovalQueue {
       if (added) await _persistDecided();
     }
   }
+  /// salvage 收尾:原文留 .corrupt 备查,阻断决策待人工恢复,
+  /// 有效记录重写回原键;任一步失败不抛(内存态已 fail-closed,
+  /// 重启再次 salvage),不触发整键隔离连带丢弃有效记录。
+  /// rewritePending 仅 pending 自身 salvage 时用:decided/audit
+  /// salvage 时 pending 尚未载入,重写会抹掉磁盘待审批。
+  Future<void> _salvageCorrupt(SharedPreferences prefs, String key, String raw,
+      {bool rewritePending = false, List<Map<String, Object?>>? rewriteAudit}) async {
+    _corruptBlocked = true;
+    try { await prefs.setString('$key.corrupt', raw); } catch (_) {}
+    try { await _persistDecided(); } catch (_) {}
+    if (rewritePending) {
+      try { await _persistPending(); } catch (_) {}
+    }
+    if (rewriteAudit != null) {
+      try { await prefs.setString(_auditKey, jsonEncode(rewriteAudit)); } catch (_) {}
+    }
+    try { await prefs.setBool(_corruptKey, true); } catch (_) {}
+  }
+
   /// 人工恢复损坏隔离:核对后清标志,pending/audit 损坏件已隔离不重放。
   Future<void> recoverCorrupt() {
     final run = _lock.then((_) async {
@@ -360,42 +393,64 @@ final class ApprovalQueue {
     if (pendingRaw == null || pendingRaw.isEmpty) return;
     final decoded = jsonDecode(pendingRaw);
     if (decoded is! List) throw const FormatException('PENDING_SCHEMA_INVALID');
-    // 先全量校验再提交:一键畸形不半载入、不清既有队列。
+    // 逐条 salvage:有效待审批照载;损坏记录只墓碑该 id 为
+    // invalid 不重放,不整键隔离连带丢全部待审批;已决 id
+    // 一律不复活。顶层不可解析才整键隔离(调用方 catch)。
+    var salvagedCorrupt = false;
     final parsed = <String, ApprovalRequest>{};
     for (final e in decoded) {
-      if (e is! Map) throw const FormatException('PENDING_SCHEMA_INVALID');
-      final m = e.cast<String, dynamic>();
-      final storedHash = m['argsHash'];
-      if (storedHash is! String || storedHash.isEmpty ||
-          m['id'] is! String || (m['id'] as String).isEmpty ||
-          m['accountId'] is! String || (m['accountId'] as String).isEmpty ||
-          m['toolId'] is! String || (m['toolId'] as String).isEmpty ||
-          m['args'] is! Map ||
-          m['summary'] is! String ||
-          m['expiryMs'] is! int || (m['expiryMs'] as int) <= 0 ||
-          (m['autoApproveAllowed'] != null && m['autoApproveAllowed'] is! bool) ||
-          (m['source'] != null && (m['source'] is! String || (m['source'] as String).trim().isEmpty))) {
-        throw const FormatException('PENDING_SCHEMA_INVALID');
+      ApprovalRequest? r;
+      String? rawId;
+      if (e is Map) {
+        final m = e.cast<String, dynamic>();
+        if (m['id'] is String && (m['id'] as String).isNotEmpty) rawId = m['id'] as String;
+        final storedHash = m['argsHash'];
+        if (storedHash is String && storedHash.isNotEmpty &&
+            rawId != null &&
+            m['accountId'] is String && (m['accountId'] as String).isNotEmpty &&
+            m['toolId'] is String && (m['toolId'] as String).isNotEmpty &&
+            m['args'] is Map &&
+            m['summary'] is String &&
+            m['expiryMs'] is int && (m['expiryMs'] as int) > 0 &&
+            (m['autoApproveAllowed'] == null || m['autoApproveAllowed'] is bool) &&
+            (m['source'] == null || (m['source'] is String && (m['source'] as String).trim().isNotEmpty))) {
+          r = ApprovalRequest._restored(
+            id: rawId,
+            accountId: m['accountId'] as String,
+            toolId: m['toolId'] as String,
+            args: (m['args'] as Map).cast<String, Object?>(),
+            summary: m['summary'] as String,
+            expiryMs: m['expiryMs'] as int,
+            argsHash: storedHash,
+            autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
+            source: m['source'] as String? ?? 'local',
+          );
+        }
       }
-      final r = ApprovalRequest._restored(
-        id: m['id'] as String,
-        accountId: m['accountId'] as String,
-        toolId: m['toolId'] as String,
-        args: (m['args'] as Map).cast<String, Object?>(),
-        summary: m['summary'] as String,
-        expiryMs: m['expiryMs'] as int,
-        argsHash: storedHash,
-        autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
-        source: m['source'] as String? ?? 'local',
-      );
+      if (r == null) {
+        salvagedCorrupt = true;
+        if (rawId != null && !_decided.containsKey(rawId)) {
+          _decided[rawId] = ApprovalOutcome.invalid;
+          _pending.remove(rawId);
+        }
+        continue;
+      }
       final prev = parsed[r.id] ?? _pending[r.id];
       if (prev != null && (prev.argsHash != r.argsHash || prev.toolId != r.toolId || prev.accountId != r.accountId)) {
-        throw const FormatException('PENDING_DUPLICATE_CONFLICT');
+        // 同 id 冲突:该 id 墓碑 invalid 不重放,其余待审批保留。
+        salvagedCorrupt = true;
+        parsed.remove(r.id);
+        if (!_decided.containsKey(r.id)) _decided[r.id] = ApprovalOutcome.invalid;
+        _pending.remove(r.id);
+        continue;
       }
       parsed[r.id] = r;
     }
     for (final r in parsed.values) {
       if (!_decided.containsKey(r.id)) _pending[r.id] = r;
+    }
+    if (salvagedCorrupt) {
+      await _salvageCorrupt(prefs, _pendingKey, pendingRaw, rewritePending: true);
     }
   }
 
@@ -404,21 +459,29 @@ final class ApprovalQueue {
     if (raw == null || raw.isEmpty) return;
     final decoded = jsonDecode(raw);
     if (decoded is! List) throw const FormatException('AUDIT_SCHEMA_INVALID');
-    // 先全量校验再提交:畸形条目不半写 decided/audit 别名。
+    // 逐条 salvage:有效审计/墓碑照载;损坏/冲突条目只墓碑该
+    // id(冲突保留既有终态),不整键隔离连带丢全部审计与已决。
+    var salvagedCorrupt = false;
     final entries = <Map<String, Object?>>[];
     final decided = <String, ApprovalOutcome>{};
     for (final e in decoded) {
-      if (e is! Map) throw const FormatException('AUDIT_SCHEMA_INVALID');
+      if (e is! Map) { salvagedCorrupt = true; continue; }
       final entry = _deepCopy(e) as Map<String, Object?>;
       final id = entry['id'];
       final outcome = ApprovalOutcome.values.where((o) => o.name == entry['outcome']).firstOrNull;
       if (id is! String || id.isEmpty || outcome == null ||
           entry['accountId'] is! String || entry['toolId'] is! String || entry['argsHash'] is! String) {
-        throw const FormatException('AUDIT_SCHEMA_INVALID');
+        salvagedCorrupt = true;
+        if (id is String && id.isNotEmpty &&
+            !_decided.containsKey(id) && !decided.containsKey(id)) {
+          decided[id] = ApprovalOutcome.invalid;
+        }
+        continue;
       }
       if ((_decided.containsKey(id) && _decided[id] != outcome) ||
           (decided.containsKey(id) && decided[id] != outcome)) {
-        throw const FormatException('AUDIT_CONFLICT');
+        salvagedCorrupt = true; // 冲突保留既有终态,不复活不覆盖
+        continue;
       }
       entries.add(entry);
       decided[id] = outcome;
@@ -429,6 +492,9 @@ final class ApprovalQueue {
     _decided.addAll(decided);
     for (final id in decided.keys) {
       _pending.remove(id);
+    }
+    if (salvagedCorrupt) {
+      await _salvageCorrupt(prefs, _auditKey, raw, rewriteAudit: entries);
     }
   }
 

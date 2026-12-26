@@ -44,6 +44,8 @@ abstract final class AntiBanPolicy {
   static int quarantineTokenCount(AccountChannel c) => _quarantinedChannels[c]?.length ?? 0;
   static bool hasActiveQuarantine(AccountChannel c) =>
       (_quarantinedChannels[c] ?? const <String>{}).any(_activeQuarantineTokens.contains);
+  static int activeQuarantineTokenCount(AccountChannel c) =>
+      (_quarantinedChannels[c] ?? const <String>{}).where(_activeQuarantineTokens.contains).length;
   static bool _quarantineLoaded = false;
   static bool _transientQuarantine = false;
 
@@ -340,21 +342,24 @@ abstract final class AntiBanPolicy {
     _quarantineLoaded = true;
   }
 
-  /// 人工确认恢复:只清本渠道全部隔离令牌(含活跃/孤儿/损坏,
-  /// 人工核对即出口,不留活跃砖),他渠道令牌一律不动。
-  /// 落盘失败回滚内存隔离并抛错,UI 不得谎报已恢复。
+  /// 人工确认恢复:只清本渠道非活跃隔离令牌(孤儿/损坏),
+  /// 活跃令牌(在飞 persistStop 停号落盘中)保留——人工恢复
+  /// 不得在停号落盘完成前放行渠道换号续打;活跃令牌由其
+  /// 持有人落盘成功后清、失败后 deactivate 成孤儿再人工清。
+  /// 他渠道令牌一律不动。落盘失败回滚内存隔离并抛错,
+  /// UI 不得谎报已恢复。
   static Future<void> recoverQuarantine(AccountChannel c) => _serializedQuarantine(() async {
     await _loadQuarantineLocked();
-    final removed = {...?_quarantinedChannels[c]};
-    if (removed.isEmpty) return;
-    final wasActive = removed.intersection(_activeQuarantineTokens);
-    _quarantinedChannels.remove(c);
-    _activeQuarantineTokens.removeAll(removed);
+    final all = _quarantinedChannels[c];
+    if (all == null) return;
+    final removed = all.where((t) => !_activeQuarantineTokens.contains(t)).toSet();
+    if (removed.isEmpty) return; // 只剩活跃令牌:保留,不谎报恢复
+    all.removeAll(removed);
+    if (all.isEmpty) _quarantinedChannels.remove(c);
     try {
       await _persistQuarantine();
     } catch (_) {
       (_quarantinedChannels[c] ??= {}).addAll(removed);
-      _activeQuarantineTokens.addAll(wasActive);
       rethrow;
     }
   });

@@ -66,7 +66,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://muse.ai/',
     cookieDomain: 'muse.ai',
     cookieDomains: ['muse.ai'],
-    authHosts: ['muse.ai'],
+    authHosts: ['muse.ai', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '高(逆向 Noise 协议)',
   ),
   AccountChannel.hark: ChannelDescriptor(
@@ -74,7 +74,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://app.hark.com/',
     cookieDomain: 'app.hark.com',
     cookieDomains: ['app.hark.com'],
-    authHosts: ['app.hark.com', 'hark.com'],
+    authHosts: ['app.hark.com', 'hark.com', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '中(OAuth)',
   ),
   AccountChannel.cue: ChannelDescriptor(
@@ -82,7 +82,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://cue.im/',
     cookieDomain: 'cue.im',
     cookieDomains: ['cue.im'],
-    authHosts: ['cue.im', 'manus.im', 'api.manus.im'],
+    authHosts: ['cue.im', 'manus.im', 'api.manus.im', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '高(token 协议)',
   ),
   AccountChannel.xiaodou: ChannelDescriptor(
@@ -90,7 +90,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://www.doubao.com/',
     cookieDomain: 'www.doubao.com',
     cookieDomains: ['www.doubao.com'],
-    authHosts: ['www.doubao.com', 'doubao.com'],
+    authHosts: ['www.doubao.com', 'doubao.com', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '高(冒充客户端)',
   ),
   AccountChannel.dot: ChannelDescriptor(
@@ -98,7 +98,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://chatgpt.com/dots',
     cookieDomain: 'chatgpt.com',
     cookieDomains: ['chatgpt.com'],
-    authHosts: ['chatgpt.com', 'auth.openai.com'],
+    authHosts: ['chatgpt.com', 'auth.openai.com', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '高(D-3 默认降级 custom)',
   ),
   AccountChannel.instinct: ChannelDescriptor(
@@ -106,7 +106,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://app.instinct.com/',
     cookieDomain: 'app.instinct.com',
     cookieDomains: ['app.instinct.com'],
-    authHosts: ['app.instinct.com', 'instinct.com'],
+    authHosts: ['app.instinct.com', 'instinct.com', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.grok: ChannelDescriptor(
@@ -114,7 +114,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://x.com/i/chat',
     cookieDomain: 'x.com',
     cookieDomains: ['x.com'],
-    authHosts: ['x.com', 'twitter.com', 'grok.com', 'x.ai'],
+    authHosts: ['x.com', 'twitter.com', 'grok.com', 'x.ai', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.custom: ChannelDescriptor(
@@ -129,7 +129,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://gemini.google.com/app',
     cookieDomain: 'gemini.google.com',
     cookieDomains: ['gemini.google.com'],
-    authHosts: ['gemini.google.com', 'accounts.google.com'],
+    authHosts: ['gemini.google.com', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'],
     riskLevel: '高(仅手动浏览 D-4)',
   ),
 };
@@ -326,10 +326,19 @@ abstract final class ChannelFlow {
     return d.toInt();
   }
   // success/ok 语义与 code 相反:0/'0'/false 是失败,不得按良性码放行。
+  // '200' 等 2xx 数字串良性;数组全良性(非空)判良性;对象递归
+  // 查结构(无结构错误且非空才良性,空对象无成功证据 fail-closed)。
   static bool _successBenign(Object? v) {
     if (v == null) return true;
     if (v is bool) return v;
     if (v is num) return v == 1 || (v >= 200 && v < 300);
+    if (v is List) return v.isNotEmpty && v.every(_successBenign);
+    if (v is Map) {
+      return v.isNotEmpty &&
+          structuredErrorKind(v.cast<String, dynamic>()) == null;
+    }
+    final n = _numCode(v);
+    if (n != null) return n == 1 || (n >= 200 && n < 300);
     final t = _normBenign(v);
     return t.isEmpty || const {'true','1','ok','success','successful','yes'}.contains(t);
   }
@@ -337,7 +346,12 @@ abstract final class ChannelFlow {
   static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','dismissed','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived','loading','loaded','ack','acknowledged','heartbeat','connected','connecting','reconnecting','syncing','fetching','typing','received','seen','unread','draft','online','normal','default','alive','ping','pong','subscribed','trial'};
   static bool _benignValue(Object? v) {
     if (v == null) return true;
-    if (v is bool) return v;
+    // bool 本身不作错误证据:error:false/errors:false/type:false
+    // 良性不触发 siblingErr;error:true 由 addField bool 分支在
+    // 错误上下文定错,success/ok 由 _successBenign 单独判。
+    if (v is bool) return true;
+    if (v is List) return v.every(_benignValue);
+    if (v is Map) return v.isEmpty;
     if (v is num) return v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300);
     final t = _normBenign(v);
     final n = _numCode(t);
@@ -378,10 +392,12 @@ abstract final class ChannelFlow {
     // body 不被预检掩盖:>=300 一律扫 body(结构类与 WAF/验证码文案
     // 合并只升不降);2xx 非 JSON 的强 WAF 挑战页同样停号,正常
     // JSON 回复正文不扫防误停。
-    final low = body.toLowerCase();
+    // strongWaf 归一:challenge_platform/cf_ray 等下划线/连字符
+    // 形态与空格形态同判,不漏 2xx 非 JSON 挑战页。
+    final low = body.toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ');
     final strongWaf = !decodedJson &&
-        (low.contains('just a moment') || low.contains('challenge-platform') ||
-         low.contains('cf-ray') || low.contains('attention required') ||
+        (low.contains('just a moment') || low.contains('challenge platform') ||
+         low.contains('cf ray') || low.contains('attention required') ||
          low.contains('web application firewall'));
     final scanBody = (statusCode != null && statusCode >= 300) || strongWaf;
     final statusKind = classify(statusCode, scanBody ? body : '');
@@ -389,20 +405,42 @@ abstract final class ChannelFlow {
     return bk == null ? statusKind : mergeKind(bk, statusKind);
   }
 
+  // 结构递归总深度帽:success/type 对象递归经 structuredErrorKind
+  // 重入时 addField depth 会重置,靠此计数封顶防栈溢(fail-closed)。
+  static int _structuredDepth = 0;
+
   static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
+    if (_structuredDepth > 16) return ChannelErrorKind.protocolChanged;
+    _structuredDepth++;
+    try {
+      return _structuredErrorKindInner(body);
+    } finally {
+      _structuredDepth--;
+    }
+  }
+
+  static ChannelErrorKind? _structuredErrorKindInner(Map<String, dynamic> body) {
     final hints = <String>[];
     final codes = <int>[];
     var hasError = false;
-    const errBenign = {'','ok','success','none','null','true','0','1','200','201','202','204'};
+    // errBenign 与 Kotlin 一致含 loading/ack/acknowledged。
+    const errBenign = {'','ok','success','none','null','true','0','1','200','201','202','204','loading','ack','acknowledged'};
+    const typeKeys = ['type','errorType','error_type','error_kind','errorKind'];
     void addField(Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
       if (depth > 12) { hasError = true; hints.add('protocol depth'); return; }
       if (v == null) return;
       if (v is Map) {
         // 同级错误证据(success:false/非良性 code/error 键/type 错误词)
         // 使 message/detail 进入错误上下文,不被提示门抑制;无证据的
-        // 正常回复 message 仍不扫。
+        // 正常回复 message 仍不扫。error:false/errors:false 良性
+        // (_benignValue bool/空集),不触发 siblingErr。
         bool typeErr(Object? x) {
-          final t = '${x ?? ''}'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
+          if (x == null || x is bool) return false; // type:false 良性
+          final n = _numCode(x);
+          if (n != null) return !(n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300));
+          if (x is List) return x.any(typeErr);
+          if (x is Map) return structuredErrorKind(x.cast<String, dynamic>()) != null;
+          final t = '$x'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
           final toks = t.split(' ').toSet();
           return toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
               t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
@@ -413,20 +451,65 @@ abstract final class ChannelFlow {
             (v.containsKey('success') && !_successBenign(v['success'])) ||
             (v.containsKey('ok') && !_successBenign(v['ok'])) ||
             ['code','error_code','errorCode','err_code','errno','status_code','statusCode'].any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
-            ['type','errorType','error_type'].any((k) => v.containsKey(k) && typeErr(v[k]));
+            typeKeys.any((k) => v.containsKey(k) && typeErr(v[k]));
         // 任意嵌套层都查结构字段;message/detail 仅错误上下文。
-        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code','type','errorType','error_type','kind','category','status','state','name','reason','message','detail','errmsg','error_message','errorMessage','error_description','msg']) {
+        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code',...typeKeys,'kind','category','status','state','name','reason','message','detail','errmsg','error_msg','errorMsg','err_msg','errMsg','error_message','errorMessage','error_description','msg']) {
+          if (!v.containsKey(k)) continue;
           if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name' || k == 'msg') && !siblingErr) continue;
-          if ((k == 'type' || k == 'errorType' || k == 'error_type') && !typeErr(v[k])) continue;
+          if (typeKeys.contains(k)) {
+            final tv = v[k];
+            if (tv == null || tv == false) continue; // type:false 良性
+            // type 数值/数字串按 code 定类(type:429 与 type:"429" 同判),
+            // 良性码(0/1/10000/2xx)跳过;数组/对象递归查结构。
+            if (tv is List || tv is Map) {
+              addField(tv, errorContext: true, depth: depth + 1);
+              continue;
+            }
+            if (_numCode(tv) == null && !typeErr(tv)) continue;
+            addField(tv, errorContext: true, depth: depth + 1);
+            continue;
+          }
           if ((k == 'kind' || k == 'category') &&
               !typeErr(v[k]) && (_benignValue(v[k]) || _numCode(v[k]) == null)) {
             continue;
           }
-          if (v.containsKey(k)) addField(v[k], errorContext: true, statusField: !errorContext && {'status','state','code','status_code','statusCode'}.contains(k), depth: depth + 1);
+          addField(v[k], errorContext: true, statusField: !errorContext && {'status','state','code','status_code','statusCode'}.contains(k), depth: depth + 1);
         }
-        for (final k in ['success','ok']) { if (v.containsKey(k) && !_successBenign(v[k])) { hasError = true; hints.add('success false'); } }
-        for (final k in ['error','errors','data','result','payload','response','body','detail','cause','credits','freeQuota','free_quota','items','list','value','records','info','meta','extra','nested','inner']) {
-          if (v.containsKey(k)) addField(v[k], errorContext: errorContext || k == 'error' || k == 'errors' || k == 'cause', depth: depth + 1);
+        for (final k in ['success','ok']) {
+          if (v.containsKey(k) && !_successBenign(v[k])) {
+            hasError = true;
+            hints.add('success false');
+            // success 对象/数组内层结构 kind 传播,不降 protocolChanged
+            // (success:{code:429} 判 rateLimited)。
+            void noteSuccessKind(Object? sv) {
+              if (sv is Map) {
+                final sk = structuredErrorKind(sv.cast<String, dynamic>());
+                if (sk != null) {
+                  hints.add(switch (sk) {
+                    ChannelErrorKind.captcha => 'captcha',
+                    ChannelErrorKind.rateLimited => 'rate limit',
+                    ChannelErrorKind.banned => 'banned',
+                    ChannelErrorKind.riskControl => 'risk control',
+                    ChannelErrorKind.quotaExhausted => 'quota exceeded',
+                    ChannelErrorKind.auth => 'unauthorized',
+                    _ => 'protocol',
+                  });
+                }
+              } else if (sv is List) {
+                for (final e in sv) { noteSuccessKind(e); }
+              }
+            }
+            noteSuccessKind(v[k]);
+          }
+        }
+        // wrapper 递归传播 siblingErr:同级错误证据进 wrapper 内
+        // message 收集({data:{message:"captcha"},code:403} 判
+        // captcha 不降 auth);无同级证据的正常回复 message 不扫。
+        for (final k in ['error','errors','data','result','payload','response','body','detail','details','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem','credits','freeQuota','free_quota','items','list','value','records','info','meta','extra','nested','inner']) {
+          if (v.containsKey(k)) {
+            const errorish = {'error','errors','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem'};
+            addField(v[k], errorContext: errorContext || siblingErr || errorish.contains(k), depth: depth + 1);
+          }
         }
         return;
       }
@@ -592,7 +675,12 @@ abstract final class ChannelFlow {
     var invalidateOk = true;
     try { await store.invalidateManualQuota(account); } catch (_) { invalidateOk = false; }
     if (!invalidateOk) {
-      try { await AntiBanPolicy.quarantineChannelToken(account.channel); } catch (_) {}
+      // 新隔离令牌捕获后立即 deactivate 成孤儿:永不 deactivate
+      // 会成活跃砖,人工恢复也清不掉;孤儿可人工核对后清。
+      try {
+        final t2 = await AntiBanPolicy.quarantineChannelToken(account.channel);
+        AntiBanPolicy.deactivateQuarantineToken(t2);
+      } catch (_) {}
       if (token != null) AntiBanPolicy.deactivateQuarantineToken(token);
       return;
     }
@@ -609,7 +697,12 @@ abstract final class ChannelFlow {
     try {
       await store.invalidateManualQuota(account);
     } catch (_) {
-      try { await AntiBanPolicy.quarantineChannelToken(account.channel); } catch (_) {}
+      // 同 persistStop:新令牌 deactivate 成孤儿,人工恢复可清,
+      // 不留永不 deactivate 的活跃砖。
+      try {
+        final t = await AntiBanPolicy.quarantineChannelToken(account.channel);
+        AntiBanPolicy.deactivateQuarantineToken(t);
+      } catch (_) {}
     }
   }
 

@@ -1197,11 +1197,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             null, org.json.JSONObject.NULL -> true
             is Boolean -> v
             is Number -> { val d = v.toDouble(); d == Math.floor(d) && (d == 1.0 || d in 200.0..299.0) }
-            else -> norm(v) in setOf("","true","1","ok","success","successful","yes")
+            // 字符串数字与数值同判:"200"/"201" 等 2xx 良性
+            // (与 Dart 侧同步);0/"0"/false/"false" 仍判失败。
+            else -> {
+                val t = norm(v)
+                val d = t.toDoubleOrNull()
+                if (d != null && d == Math.floor(d)) d == 1.0 || d in 200.0..299.0
+                else t in setOf("","true","1","ok","success","successful","yes")
+            }
         }
         fun hintOf(root: Any?): String {
             val parts = mutableListOf<String>(); var has = false
-            val errBenign = setOf("","ok","success","none","null","true","0","1","200","201","202","204","loading","ack","acknowledged")
+            // error:false/errors:false(含字符串 "false")判良性无错误,与 Dart 同步。
+            val errBenign = setOf("","ok","success","none","null","true","false","0","1","200","201","202","204","loading","ack","acknowledged")
             val msgKeys = setOf("message","detail","reason","name","msg")
             val typeKeys = setOf("type","errorType","error_type","kind","error_kind","errorKind","category")
             val wrapperKeys = listOf("error","errors","data","result","payload","response","body","detail","details","cause","credits","freeQuota","free_quota","err","exception","error_info","errorInfo","error_detail","errorDetail","fault","failure","problem","meta","items","list","value","records","info","extra","nested","inner")
@@ -1215,9 +1223,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (typeField) {
                     when (v) {
                         null, org.json.JSONObject.NULL -> return
+                        // type/kind:false 良性无错误,不标 has。
+                        is Boolean -> { if (v) add(v, true, depth + 1); return }
                         is org.json.JSONArray -> { for (i in 0 until v.length()) add(v.opt(i), true, depth + 1, typeField = true); return }
                         is org.json.JSONObject -> { add(v, true, depth + 1); return }
-                        is Number, is Boolean -> { add(v, true, depth + 1); return }
+                        is Number -> { add(v, true, depth + 1); return }
                         else -> {
                             val raw = v.toString().trim()
                             if (raw.toDoubleOrNull()?.let { it == Math.floor(it) } != true) {
@@ -1246,7 +1256,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             for (k in typeKeys) if (v.has(k)) add(v.opt(k), true, depth + 1, typeField = true)
                             for (k in listOf("success","ok")) if (v.has(k)) {
                                 val sv = v.opt(k)
-                                if (sv is org.json.JSONArray && (0 until sv.length()).all { successBenign(sv.opt(it)) }) Unit
+                                // 空数组/空对象无成功证据 fail-closed(与 Dart 同口径)。
+                                if (sv is org.json.JSONArray && sv.length() > 0 && (0 until sv.length()).all { successBenign(sv.opt(it)) }) Unit
+                                else if (sv is org.json.JSONObject && sv.length() == 0) { has = true; parts.add("success empty") }
                                 else if (sv is org.json.JSONObject || sv is org.json.JSONArray) add(sv, true, depth + 1)
                                 else if (!successBenign(sv)) { has = true; parts.add(norm(sv)) }
                             }
@@ -2645,30 +2657,115 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 探针可见性:computed style+rect 判 shown,不用 offsetParent
             // (position:fixed/sticky 的 offsetParent 为 null 会误判不可见);
             // first 遍历全部匹配跳过首个隐藏模板/移动端副本。
+            // shown 查全祖先链:shadow host 经 getRootNode().host 跨越,
+            // iframe 内元素经 frameElement 跨越(矩形换算到父视口坐标);
+            // 任一 display:none/visibility:hidden/opacity 乘积 0/hidden/
+            // aria-hidden/clip-path 全裁剪(inset 上+下或左+右>=100%)
+            // 即不可见;与视口无交集(离屏)、与 overflow 裁剪祖先
+            // (hidden/auto/scroll/clip)矩形无交集亦不可见。
+            // position:fixed 跳过 overflow 裁剪(固定定位逃出普通
+            // 祖先裁剪),不误判;其余祖先样式检查照常。
             val domHelpers = """
-                  function shown(e){try{if(!e)return false;if(e.closest&&e.closest('[hidden],[aria-hidden="true"]'))return false;var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)return false;var win=(e.ownerDocument&&e.ownerDocument.defaultView)||window;var st=win.getComputedStyle(e);if(st.display==='none'||st.visibility==='hidden'||st.visibility==='collapse'||parseFloat(st.opacity||'1')===0)return false;return true;}catch(x){return false;}}
+                  function shown(e){try{
+                    if(!e)return false;
+                    var win=(e.ownerDocument&&e.ownerDocument.defaultView)||window;
+                    var r0=e.getBoundingClientRect();
+                    if(r0.width<=0||r0.height<=0)return false;
+                    if(r0.right<=0||r0.bottom<=0||r0.left>=win.innerWidth||r0.top>=win.innerHeight)return false;
+                    var r={left:r0.left,right:r0.right,top:r0.top,bottom:r0.bottom};
+                    var fixed=false;
+                    try{fixed=win.getComputedStyle(e).position==='fixed';}catch(x){}
+                    var opacity=1,node=e,guard=0;
+                    while(node&&guard++<300){
+                      var nwin=(node.ownerDocument&&node.ownerDocument.defaultView)||window;
+                      var st=nwin.getComputedStyle(node);
+                      if(node.hidden===true)return false;
+                      if(node.getAttribute&&(node.getAttribute('hidden')!==null||node.getAttribute('aria-hidden')==='true'))return false;
+                      if(st.display==='none'||st.visibility==='hidden'||st.visibility==='collapse')return false;
+                      var op=parseFloat(st.opacity||'1');
+                      if(!isNaN(op)){opacity*=op;if(opacity===0)return false;}
+                      var clip=((st.clipPath||st.webkitClipPath||'')+'').toLowerCase();
+                      var im=clip.match(/inset\(\s*([0-9.]+)%(?:\s+([0-9.]+)%)?(?:\s+([0-9.]+)%)?(?:\s+([0-9.]+)%)?\s*(?:round[^)]*)?\)/);
+                      if(im){
+                        var t=parseFloat(im[1]),rt=im[2]===undefined?t:parseFloat(im[2]);
+                        var b=im[3]===undefined?t:parseFloat(im[3]),l=im[4]===undefined?rt:parseFloat(im[4]);
+                        if(t+b>=100||l+rt>=100)return false;
+                      }
+                      if(node!==e&&!fixed){
+                        var ox=st.overflowX||'',oy=st.overflowY||'';
+                        if(ox==='hidden'||ox==='auto'||ox==='scroll'||ox==='clip'||
+                           oy==='hidden'||oy==='auto'||oy==='scroll'||oy==='clip'){
+                          var cr=node.getBoundingClientRect();
+                          if(r.right<=cr.left||r.left>=cr.right||r.bottom<=cr.top||r.top>=cr.bottom)return false;
+                        }
+                      }
+                      var parent=node.parentElement||null;
+                      if(!parent){
+                        var root=null;
+                        try{root=node.getRootNode?node.getRootNode():null;}catch(x){}
+                        if(root&&root.host){parent=root.host;}
+                        else{
+                          var fe=null;
+                          try{fe=node.ownerDocument&&node.ownerDocument.defaultView?node.ownerDocument.defaultView.frameElement:null;}catch(x){}
+                          if(fe){
+                            var fr=fe.getBoundingClientRect();
+                            r={left:r.left+fr.left,right:r.right+fr.left,top:r.top+fr.top,bottom:r.bottom+fr.top};
+                            var pwin=(fe.ownerDocument&&fe.ownerDocument.defaultView)||window;
+                            if(r.right<=0||r.bottom<=0||r.left>=pwin.innerWidth||r.top>=pwin.innerHeight)return false;
+                            parent=fe;
+                          }
+                        }
+                      }
+                      node=parent;
+                    }
+                    return true;
+                  }catch(x){return false;}}
                   function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&shown(f[i]))docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<3000&&acc.length<8;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;}
                   function allShown(sels){var ds=docs(document,[]);var out=[];for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var els=ds[j].querySelectorAll(sels[i]);for(var k=0;k<els.length;k++){if(shown(els[k]))out.push(els[k]);}}}return out;}
                   function first(sels){var a=allShown(sels);return a.length?a[0]:null;}
                   function firstEnabled(sels){var a=allShown(sels);for(var i=0;i<a.length;i++){if(!a[i].disabled&&a[i].getAttribute('aria-disabled')!=='true')return a[i];}return null;}
+                  function captchaShown(){
+                    var els=allShown(['iframe[src*="captcha"]','iframe[src*="challenge"]','[class*="captcha"]','[id*="captcha"]','[class*="turnstile"]','[class*="hcaptcha"]','[class*="recaptcha"]']);
+                    for(var i=0;i<els.length;i++){
+                      var e=els[i],r=e.getBoundingClientRect();
+                      if(r.width<40||r.height<20)continue;
+                      if((e.tagName||'').toLowerCase()==='iframe')return true;
+                      if(e.querySelector&&e.querySelector('iframe,input,button'))return true;
+                      if(/验证|verify|human/i.test(e.innerText||e.textContent||''))return true;
+                    }
+                    return false;
+                  }
+                  function loginModalShown(hasComposer){
+                    var dialogs=allShown(['[role="dialog"]','[aria-modal="true"]']);
+                    var dialogLogin=dialogs.some(function(e){return /log in|sign in|登录|登入|password|密码/i.test(e.innerText||'');});
+                    var pw=allShown(['input[type="password"]']);
+                    if(pw.length){
+                      if(!hasComposer)return true;
+                      for(var i=0;i<pw.length;i++){
+                        if(pw[i].closest&&pw[i].closest('[role="dialog"],[aria-modal="true"]'))return true;
+                        for(var j=0;j<dialogs.length;j++){if(dialogs[j].contains&&dialogs[j].contains(pw[i]))return true;}
+                      }
+                      if(dialogLogin)return true;
+                      return false;
+                    }
+                    return dialogLogin;
+                  }
             """.trimIndent()
             val probeJs = """
                 (function(){
                   var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
                   $domHelpers
                   var compEl=first(comp);
-                  var texts=[];
+                  var texts=[],truncated=false;
                   for(var i=0;i<asst.length;i++){var els=allShown([asst[i]]);
-                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t.slice(0,24000));}if(texts.length)break;}
+                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){if(t.length>=24000)truncated=true;texts.push(t.slice(0,24000));}}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   var alerts=allShown(['[role="alert"]','[role="banner"]']);
                   var alertText=alerts.map(function(e){return e.innerText||'';}).join(' ');
-                  var dialogs=allShown(['[role="dialog"]','[aria-modal="true"]']);
-                  var loginModal=allShown(['input[type="password"]']).length>0||
-                    dialogs.some(function(e){return /log in|sign in|登录|登入|password|密码/i.test(e.innerText||'');});
-                  return JSON.stringify({composer:!!compEl,texts:texts.slice(-12),
+                  var loginModal=loginModalShown(!!compEl);
+                  return JSON.stringify({composer:!!compEl,texts:texts.slice(-30),truncated:truncated,
                     stopping:!!first(stop),
-                    captcha:allShown(['iframe[src*="captcha"]','iframe[src*="challenge"]','[class*="captcha"]','[id*="captcha"]','[class*="turnstile"]','[class*="hcaptcha"]','[class*="recaptcha"]']).length>0,
+                    captcha:captchaShown(),
                     loginModal:loginModal,ready:document.readyState,
                     rateLimited:/rate limit|too many requests|请求过于频繁/i.test(alertText)||(!compEl&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000))),
                     banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(alertText)||(!compEl&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000))),
@@ -2680,11 +2777,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var comp=${jsArray(composerSel)}, send=${jsArray(sendSel)};
                   var text=${org.json.JSONObject.quote(prompt)};
                   $domHelpers
-                  var dialogs=allShown(['[role="dialog"]','[aria-modal="true"]']);
-                  if(allShown(['input[type="password"]']).length>0||
-                     dialogs.some(function(e){return /log in|sign in|登录|登入|password|密码/i.test(e.innerText||'');}))
-                    return 'login-modal';
-                  var el=first(comp); if(!el) return 'no-composer';
+                  var el=first(comp);
+                  if(loginModalShown(!!el)) return 'login-modal';
+                  if(!el) return 'no-composer';
                   var doc=el.ownerDocument||document; var win=doc.defaultView||window;
                   el.focus();
                   if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){
@@ -2708,6 +2803,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             var lastBaseline = listOf<String>()
             var phase = 0 // 0 等 composer,1 等回复
             var stable = 0
+            var sawStopping = false
             var lastText = ""
             val deadline = System.currentTimeMillis() + 180_000
             fun tick() {
@@ -2748,12 +2844,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         baseline = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                         }
-                        // 基线竞态:ready 后基线稳定 3 轮(精确相等)再填,
-                        // 旧回复未渲染完不抢填误认新回复。
-                        if (json.optString("ready") == "loading") baselineStable = 0
+                        // 基线竞态:ready=complete 后基线稳定(精确相等)
+                        // 再填,旧回复未渲染完不抢填误认新回复;未
+                        // complete 不计稳定。空基线(旧回复可能尚未
+                        // 渲染)稳定轮数加倍:空 <5、非空 <2。
+                        if (json.optString("ready") != "complete") baselineStable = 0
                         else if (baseline == lastBaseline) baselineStable++
                         else { baselineStable = 0; lastBaseline = baseline }
-                        if (baselineStable < 2) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
+                        val baselineNeed = if (baseline.isEmpty()) 5 else 2
+                        if (baselineStable < baselineNeed) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
                         try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
                             if (done.get()) return@evaluateJavascript
@@ -2783,9 +2882,25 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             if (c > 0) counts[t] = c - 1 else if (t.isNotEmpty()) fresh = t
                         }
                         if (fresh.isNotEmpty()) domPartial = fresh
+                        val stoppingNow = json.optBoolean("stopping")
+                        if (stoppingNow) sawStopping = true
+                        // 截断:fresh 达 24000 上限且 probe 报 truncated
+                        // 时文本被钉在上限、看似稳定实则可能仍在生成,
+                        // 未 stopping 也不计 stable;stopping 出现过又
+                        // 消失后仍截断 -> POST_DOM_TRUNCATED(domPartial
+                        // 保留),不冒充完整回复。未见过 stopping(无
+                        // 选择器/生成太快)则继续等,超时兜底。
+                        if (fresh.length >= 24000 && json.optBoolean("truncated") && !stoppingNow) {
+                            if (sawStopping) {
+                                finish(null, "POST_DOM_TRUNCATED"); return@evaluateJavascript
+                            }
+                            stable = 0
+                            lastText = fresh
+                            handler.postDelayed({ tick() }, 900); return@evaluateJavascript
+                        }
                         // 无 stop 选择器时宽限更长,流式停顿不截断收尾。
                         val stableNeed = if (stopSel.isEmpty()) 5 else 3
-                        if (fresh.isNotEmpty() && fresh == lastText && !json.optBoolean("stopping")) {
+                        if (fresh.isNotEmpty() && fresh == lastText && !stoppingNow) {
                             if (++stable >= stableNeed) {
                                 finish(fresh.take(24000), null); return@evaluateJavascript
                             }
@@ -2982,48 +3097,95 @@ private fun trafficGuardJs(allowedHosts: List<String>, exactOrigin: String?): St
               return false;
             }catch(e){return false;}
           }
+          // 锁定包装入口防页面恢复/覆盖原生构造器:defineProperty
+          // 不可写不可配置;个别属性不可定义时退回普通赋值。
+          function lock(obj,name,value){
+            try{Object.defineProperty(obj,name,{value:value,writable:false,configurable:false});}
+            catch(e){try{obj[name]=value;}catch(x){}}
+          }
+          var blocked=function(){throw new DOMException('blocked by traffic guard','SecurityError');};
           var OW=window.WebSocket;
           if(OW){
             var NW=function(u,protocols){
               if(!ok(u,true))throw new DOMException('blocked by traffic guard','SecurityError');
-              return protocols===undefined?new OW(u):new OW(u,protocols);
+              var inst=protocols===undefined?new OW(u):new OW(u,protocols);
+              try{Object.setPrototypeOf(inst,NW.prototype);}catch(e){}
+              return inst;
             };
-            NW.prototype=OW.prototype;
+            // 原型绕防堵:不用 NW.prototype=OW.prototype(页面可经
+            // WebSocket.prototype.constructor 拿原生构造器连任意
+            // wss);Object.create 隔一层且 constructor 锁定为 NW。
+            NW.prototype=Object.create(OW.prototype);
+            lock(NW.prototype,'constructor',NW);
             NW.CONNECTING=OW.CONNECTING;NW.OPEN=OW.OPEN;NW.CLOSING=OW.CLOSING;NW.CLOSED=OW.CLOSED;
-            window.WebSocket=NW;
+            lock(window,'WebSocket',NW);
           }
           if(window.fetch){
             var OF=window.fetch;
-            window.fetch=function(input,init){
+            var NF=function(input,init){
               var u=(input&&input.url)?input.url:input;
               if(!ok(u,false))return Promise.reject(new TypeError('blocked by traffic guard'));
-              return OF.call(window,input,init);
+              // 强制 redirect:'error'(未指定/follow/manual 一律改
+              // error;manual 返回 opaque 无法验 Location):防
+              // 307/308 带 body 跳白名单外主机。原生
+              // shouldInterceptRequest 仍拦重定向目标作第二层。
+              try{
+                var merged={},k;
+                if(init)for(k in init)merged[k]=init[k];
+                merged.redirect='error';
+                if(typeof Request!=='undefined'&&input instanceof Request){
+                  return OF.call(window,new Request(input,merged));
+                }
+                return OF.call(window,input,merged);
+              }catch(e){return Promise.reject(e);}
             };
+            lock(window,'fetch',NF);
           }
           if(window.XMLHttpRequest){
             var OX=window.XMLHttpRequest.prototype.open;
-            window.XMLHttpRequest.prototype.open=function(method,url){
+            // XHR 无法在 JS 层禁重定向,靠原生 shouldInterceptRequest
+            // 拦重定向目标(第二层);此处只验初始 URL 并锁定 open。
+            var NX=function(method,url){
               if(!ok(url,false))throw new DOMException('blocked by traffic guard','SecurityError');
               return OX.apply(this,arguments);
             };
+            lock(window.XMLHttpRequest.prototype,'open',NX);
           }
           if(window.EventSource){
             var OE=window.EventSource;
-            window.EventSource=function(u,init){
+            var NE=function(u,init){
               if(!ok(u,false))throw new DOMException('blocked by traffic guard','SecurityError');
-              return new OE(u,init);
+              var inst=new OE(u,init);
+              try{Object.setPrototypeOf(inst,NE.prototype);}catch(e){}
+              return inst;
             };
-            window.EventSource.prototype=OE.prototype;
+            // 同 WebSocket:原型隔层+constructor 锁定,防经
+            // EventSource.prototype.constructor 拿原生构造器。
+            NE.prototype=Object.create(OE.prototype);
+            lock(NE.prototype,'constructor',NE);
+            NE.CONNECTING=OE.CONNECTING;NE.OPEN=OE.OPEN;NE.CLOSED=OE.CLOSED;
+            lock(window,'EventSource',NE);
           }
           if(navigator.sendBeacon){
             var OB=navigator.sendBeacon.bind(navigator);
-            navigator.sendBeacon=function(u,data){return ok(u,false)?OB(u,data):false;};
+            lock(navigator,'sendBeacon',function(u,data){return ok(u,false)?OB(u,data):false;});
           }
-          var blocked=function(){throw new DOMException('blocked by traffic guard','SecurityError');};
-          window.Worker=blocked;window.SharedWorker=blocked;window.RTCPeerConnection=blocked;
+          lock(window,'Worker',blocked);
+          lock(window,'SharedWorker',blocked);
+          lock(window,'RTCPeerConnection',blocked);
+          // 未包传输一律 blocked 锁定(存在才锁,不新增属性误导
+          // 特性探测):WebTransport/fetchLater/厂商前缀 RTC。
+          // RTCDataChannel 若存在也 blocked:合法页面若用 RTC
+          // 数据通道会被误伤,但 RTCPeerConnection 已一律拒,
+          // fail-closed 取舍一致,不留原型绕口。
+          if('WebTransport' in window)lock(window,'WebTransport',blocked);
+          if('webkitRTCPeerConnection' in window)lock(window,'webkitRTCPeerConnection',blocked);
+          if('mozRTCPeerConnection' in window)lock(window,'mozRTCPeerConnection',blocked);
+          if('RTCDataChannel' in window)lock(window,'RTCDataChannel',blocked);
+          if(document&&'fetchLater' in document)lock(document,'fetchLater',blocked);
           if(navigator.serviceWorker){
             try{
-              navigator.serviceWorker.register=function(){return Promise.reject(new TypeError('blocked by traffic guard'));};
+              lock(navigator.serviceWorker,'register',function(){return Promise.reject(new TypeError('blocked by traffic guard'));});
               if(navigator.serviceWorker.getRegistrations){
                 navigator.serviceWorker.getRegistrations().then(function(rs){
                   rs.forEach(function(r){try{r.unregister();}catch(e){}});
@@ -3203,14 +3365,19 @@ private class AccountLoginView(
             parts[1] == channel && channel != "gemini"
         // 认证域与 cookie 域分开:allowedHosts 须恰为本渠道认证域集合
         // (custom 恰为绑定域),Dart 传 evil.com 之类一律拒绝。
+        // 每渠道另加公共 IdP(Google/Microsoft/Apple)供 OAuth 登录
+        // 跳转;仅登录导航/流量白名单,cookie 捕获仍只认绑定域,
+        // IdP 域 cookie 不入捕获。Dart 描述符须同步同集,否则
+        // authHostsOk 拒绝加载。custom 不变(只认绑定域)。
+        val idpHosts = setOf("accounts.google.com", "login.microsoftonline.com", "appleid.apple.com")
         val expectedAuthHosts = mapOf(
-            "muse" to setOf("muse.ai"),
-            "hark" to setOf("app.hark.com", "hark.com"),
-            "cue" to setOf("cue.im", "manus.im", "api.manus.im"),
-            "xiaodou" to setOf("www.doubao.com", "doubao.com"),
-            "dot" to setOf("chatgpt.com", "auth.openai.com"),
-            "instinct" to setOf("app.instinct.com", "instinct.com"),
-            "grok" to setOf("x.com", "twitter.com", "grok.com", "x.ai"),
+            "muse" to setOf("muse.ai") + idpHosts,
+            "hark" to setOf("app.hark.com", "hark.com") + idpHosts,
+            "cue" to setOf("cue.im", "manus.im", "api.manus.im") + idpHosts,
+            "xiaodou" to setOf("www.doubao.com", "doubao.com") + idpHosts,
+            "dot" to setOf("chatgpt.com", "auth.openai.com") + idpHosts,
+            "instinct" to setOf("app.instinct.com", "instinct.com") + idpHosts,
+            "grok" to setOf("x.com", "twitter.com", "grok.com", "x.ai") + idpHosts,
         )
         val boundDomains = parts?.getOrNull(2)?.split(",")?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
         val authHostsOk = if (channel == "custom") {

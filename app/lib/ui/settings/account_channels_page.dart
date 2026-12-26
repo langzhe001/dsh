@@ -464,13 +464,34 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
               children: [
                 ListTile(
                   title: Text('人工确认恢复本渠道隔离(${AntiBanPolicy.quarantineTokenCount(c)} 个令牌)'),
-                  subtitle: const Text('只清本渠道,他渠道隔离不动;恢复后仍须满足冷却/认证/额度门'),
+                  subtitle: Text('只清本渠道非活跃令牌,他渠道隔离不动;'
+                      '活跃在飞令牌 ${AntiBanPolicy.activeQuarantineTokenCount(c)} 个保留不清;'
+                      '恢复后仍须满足冷却/认证/额度门'),
                   onTap: () => unawaited(_guard(() async {
+                    // 先确认再恢复:说明只清非活跃、活跃在飞保留、
+                    // 恢复后仍过冷却/认证/额度门,取消不恢复。
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: Text('恢复${_channelLabels[c]}渠道隔离?'),
+                        content: Text('只清本渠道非活跃隔离令牌'
+                            '(${AntiBanPolicy.quarantineTokenCount(c) - AntiBanPolicy.activeQuarantineTokenCount(c)} 个),'
+                            '活跃在飞令牌(${AntiBanPolicy.activeQuarantineTokenCount(c)} 个,停号落盘中)保留不清,'
+                            '他渠道隔离不动。恢复后账号仍须满足冷却/认证/额度门才可发送。'
+                            '请先核对账号状态/审批再确认。'),
+                        actions: [
+                          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+                          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('确认恢复')),
+                        ],
+                      ),
+                    );
+                    if (ok != true) return;
                     await AntiBanPolicy.recoverQuarantine(c);
-                    // 如实核实:仍隔离不得谎报已恢复。
+                    // 如实核实:仍隔离报明原因(活跃在飞保留),不谎报已恢复。
                     _snack(AntiBanPolicy.isQuarantined(c)
-                        ? '本渠道仍隔离(${AntiBanPolicy.quarantineTokenCount(c)} 个令牌),未恢复'
-                        : '本渠道隔离已人工恢复(他渠道隔离不受影响)');
+                        ? '本渠道仍隔离:活跃在飞令牌 ${AntiBanPolicy.activeQuarantineTokenCount(c)} 个保留'
+                            '(共 ${AntiBanPolicy.quarantineTokenCount(c)} 个),停号落盘完成后可再恢复'
+                        : '本渠道隔离已人工恢复(他渠道隔离不受影响,仍须满足冷却/认证/额度门)');
                   })),
                 ),
               ],

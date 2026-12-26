@@ -214,7 +214,7 @@ abstract final class HarkSender {
         if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
           // 提交后 PRE/auth 不吞不降:轮询阶段一律 submitted 落盘。
           throw HarkSendException(e.message, outcome: TurnOutcome.submitted, kind: e.kind,
-              partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId));
+              partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId, beforeText));
         }
       }
       final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId);
@@ -232,7 +232,7 @@ abstract final class HarkSender {
       await Future<void>.delayed(pollInterval);
     }
     throw HarkSendException('Hark 回复轮询超时(已提交,不重发)',
-        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId));
+        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId, beforeText));
   }
 
   static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
@@ -568,12 +568,19 @@ abstract final class HarkSender {
     }
   }
 
-  static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId) {
+  // 基线长文指纹:新 id 携带与基线完全相同的长文(重放/换 id)
+  // 不认作本轮回复,防最长文本冒充;短文重复回复仍可认。
+  static bool _isBaselineLongText(String text, Map<String, String> beforeText) =>
+      text.length >= 80 && beforeText.values.any((b) => b.trim() == text);
+
+  static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId,
+      [Map<String, String> beforeText = const {}]) {
     final d = messages[responseId];
     if (d != null && d.role != 'user' && d.content.trim().isNotEmpty) return d.content.trim();
     for (final e in messages.entries) {
       if (e.value.role == 'assistant' && e.value.content.trim().isNotEmpty &&
-          !beforeIds.contains(e.key)) {
+          !beforeIds.contains(e.key) &&
+          !_isBaselineLongText(e.value.content.trim(), beforeText)) {
         return e.value.content.trim();
       }
     }
@@ -601,7 +608,9 @@ abstract final class HarkSender {
     for (final e in messages.entries) {
       final m = e.value;
       if (beforeIds.contains(e.key) || m.content.trim().isEmpty) continue;
-      // 基线已有 id 一律不认(别端续写防冒充);新 id 本身即本轮证据。
+      // 基线已有 id 一律不认(别端续写防冒充);新 id 携带基线
+      // 长文原文(换 id 重放)同样不认,不以最长文本冒充本轮。
+      if (_isBaselineLongText(m.content.trim(), beforeText)) continue;
       final eligible = m.role == 'assistant' || (m.placeholder && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
       if (!eligible) continue;
       final cand = (m.content.trim(), m.streaming);

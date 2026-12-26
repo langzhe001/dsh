@@ -31,14 +31,15 @@ void main() {
     acc.pushLine('{"event":"approval.resolved","payload":{}}');
     expect(acc.hasPendingApproval, isTrue); // 2.6.35:无 id 终态不清 unknown 审批
   });
-  test('隔离人工恢复只清本渠道含活跃', () async {
+  test('隔离人工恢复保活跃只清非活跃', () async {
     SharedPreferences.setMockInitialValues({});
     await AntiBanPolicy.loadQuarantine();
     final tok = await AntiBanPolicy.quarantineChannelToken(AccountChannel.hark);
     await AntiBanPolicy.recoverQuarantine(AccountChannel.hark);
-    expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isFalse); // 人工出口清本渠道全部令牌
-    await AntiBanPolicy.clearQuarantine(AccountChannel.hark, tok);
-    expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isFalse);
+    expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isTrue); // 2.6.36:活跃在飞令牌人工恢复保留
+    AntiBanPolicy.deactivateQuarantineToken(tok);
+    await AntiBanPolicy.recoverQuarantine(AccountChannel.hark);
+    expect(AntiBanPolicy.isQuarantined(AccountChannel.hark), isFalse); // 非活跃后人工恢复清本渠道
   });
   test('审批墓碑持久同意关不重放', () async {
     SharedPreferences.setMockInitialValues({});

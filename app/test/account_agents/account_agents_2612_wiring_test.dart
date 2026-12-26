@@ -73,7 +73,7 @@ void main() {
     expect(member.selectable(now), isTrue);
     final params = AccountProfileStoreBridge.loginViewParams(_account());
     expect(params['profileId'], 'profile-1');
-    expect(params['allowedHosts'], ['app.hark.com', 'hark.com']);
+    expect(params['allowedHosts'], ['app.hark.com', 'hark.com', 'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com']);
     expect(params['cookieDomains'], ['app.hark.com']);
     expect(AccountProfileStoreBridge.webViewBound, isTrue);
     expect(QuotaBoard.board([_account()]).single?.usedPercent, 30);

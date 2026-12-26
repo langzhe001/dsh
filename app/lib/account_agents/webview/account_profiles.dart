@@ -75,7 +75,9 @@ abstract final class AccountProfileStoreBridge {
     _flipListenerInstalled = true;
     AccountChannelGate.addFlipListener((channel, oldEpoch, newEpoch, stillAllowed) {
       // 旧代际 scope 一律销毁:关门停载,关后重开也不复活旧面。
-      final stale = [for (final sc in _scopes.values) if (sc.channel == channel && sc.gateEpoch != newEpoch) sc];
+      // 同 epoch 关门(stillAllowed=false,epoch 不变)同样销毁:
+      // 只比 epoch 会漏掉关门时登记的 login/DOM scope。
+      final stale = [for (final sc in _scopes.values) if (sc.channel == channel && (sc.gateEpoch != newEpoch || !stillAllowed)) sc];
       for (final sc in stale) {
         _scopes.remove(_scopeKey(sc.kind, sc.accountId));
         unawaited(_destroyNative(sc));
@@ -84,6 +86,15 @@ abstract final class AccountProfileStoreBridge {
   }
 
   static AccountWebViewScope _registerScope(String kind, AccountRecord account) {
+    // 门关不登记:登记后翻转监听未必再触发(同 epoch 关门),
+    // scope 会漏销毁。调用方 loginViewParams/domSend 均已查门
+    // 且能承受抛错(登录页 catch 显错、domSend 异步上抛),
+    // 故直接抛 GATE_CLOSED,不登记后补销毁。
+    if (!AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw StateError('GATE_CLOSED');
+    }
     _ensureFlipListener();
     final scope = AccountWebViewScope(
       kind: kind, channel: account.channel, accountId: account.id,
@@ -468,7 +479,11 @@ abstract final class AccountProfileStoreBridge {
       'accountId': account.id,
       'channel': account.channel.name,
       'loginUrl': descriptor.loginUrl,
-      'allowedHosts': descriptor.authHosts,
+      // DOM 流量不放行 IdP:authHosts 含登录 OAuth 公共 IdP,
+      // domSend 只传渠道认证域(与原生 expectedHosts 精确集一致)。
+      'allowedHosts': descriptor.authHosts
+          .where((h) => !const {'accounts.google.com', 'login.microsoftonline.com', 'appleid.apple.com'}.contains(h))
+          .toList(),
       'prompt': prompt,
       'composerSelectors': domComposerSelectors,
       'sendButtonSelectors': domSendButtonSelectors,
