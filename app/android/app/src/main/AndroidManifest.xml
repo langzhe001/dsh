@@ -33,7 +33,7 @@
     <!-- Optional "访问手机文件" mode: shared storage is bind-mounted at /sdcard in the Linux env.
          Never requested at startup: READ/WRITE are asked for only when the user turns that mode
          on (or a save/photo read needs them), and MANAGE_EXTERNAL_STORAGE is only the fallback
-         page for devices that ignore targetSdk 28 legacy storage -- the user grants it there
+         page for devices that ignore targetSdk 28 legacy storage; the user grants it there
          explicitly, and turning the mode off unmounts /sdcard again. -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
