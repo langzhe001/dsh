@@ -1029,6 +1029,37 @@ def validate_overlay_patch(patch):
         raise RuntimeError("generated dsh-web.patch.yml does not parse: %s" % e)
     if node is None or not isinstance(node, yaml.SequenceNode):
         raise RuntimeError("generated dsh-web.patch.yml is not a YAML list")
+    # Syntax alone is not enough: a row the loader cannot address by id is
+    # silently skipped or fails composition on device. Every top-level row
+    # must be a mapping carrying a non-empty id, and an `insert:` row must
+    # carry a non-empty list whose every entry does the same.
+    def row_id(item, where):
+        if not isinstance(item, yaml.MappingNode):
+            raise RuntimeError("generated dsh-web.patch.yml: %s is not a mapping" % where)
+        for key, value in item.value:
+            if isinstance(key, yaml.ScalarNode) and key.value == "id":
+                if isinstance(value, yaml.ScalarNode) and value.value.strip():
+                    return value.value
+                raise RuntimeError("generated dsh-web.patch.yml: %s has an empty id" % where)
+        raise RuntimeError("generated dsh-web.patch.yml: %s has no id" % where)
+    seen = set()
+    for index, item in enumerate(node.value):
+        insert = None
+        if isinstance(item, yaml.MappingNode):
+            for key, value in item.value:
+                if isinstance(key, yaml.ScalarNode) and key.value == "insert":
+                    insert = value
+        if insert is None:
+            ids = [row_id(item, "row %d" % index)]
+        else:
+            if not isinstance(insert, yaml.SequenceNode) or not insert.value:
+                raise RuntimeError("generated dsh-web.patch.yml: row %d insert is not a non-empty list" % index)
+            ids = [row_id(child, "row %d insert entry %d" % (index, n))
+                   for n, child in enumerate(insert.value)]
+        for rid in ids:
+            if rid in seen:
+                raise RuntimeError("generated dsh-web.patch.yml: duplicate row id %r" % rid)
+            seen.add(rid)
 
 
 def bridge_shared_rows():

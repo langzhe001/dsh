@@ -1,7 +1,10 @@
 package io.github.ccch1mneyyy.dsh_app.runtime
 
+import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /**
  * Voice input on the phone: a `--patch` overlay for the voice-input bundle's local recognizer
@@ -48,8 +51,23 @@ object SpeechGuest {
         val target = file(rootfs)
         return try {
             val dir = target.parentFile ?: throw IOException("no parent for ${target.path}")
-            if (!dir.isDirectory && !dir.mkdirs()) throw IOException("could not create ${dir.path}")
-            if (!target.exists() || target.readText() != PATCH_YAML) {
+            // The guest (agent) can plant symlinks under the rootfs; never
+            // write through one. A symlinked component is removed and
+            // recreated as a real directory, like AppAuthGuest.
+            for (component in listOf(File(rootfs, "opt"), dir)) {
+                if (Files.isSymbolicLink(component.toPath()) ||
+                    (component.exists() && !Files.isDirectory(component.toPath(), LinkOption.NOFOLLOW_LINKS))) {
+                    component.delete()
+                }
+                if (!Files.isDirectory(component.toPath(), LinkOption.NOFOLLOW_LINKS) && !component.mkdir()) {
+                    throw IOException("could not create ${component.path}")
+                }
+            }
+            // Only a regular file is compared; a link or FIFO is replaced by
+            // the rename below, never read through.
+            val upToDate = Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                target.readText() == PATCH_YAML
+            if (!upToDate) {
                 val tmp = File(dir, ".${target.name}.dsh-app-${System.nanoTime()}.tmp")
                 try {
                     tmp.writeText(PATCH_YAML)
@@ -60,7 +78,9 @@ object SpeechGuest {
                 }
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // Not silent: a dropped overlay otherwise looks like "voice input vanished".
+            Log.w("SpeechGuest", "voice input overlay not written", e)
             target.delete()
             false
         }

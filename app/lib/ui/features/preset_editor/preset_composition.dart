@@ -337,8 +337,21 @@ class PresetBundle {
     final request = replacing == null
         ? appL10n.featuresPresetCreateRequest(name, id, directory)
         : appL10n.featuresPresetUpdateRequest(name, id, replacing, directory);
+    // The fence must outrun any backtick run inside the content (a persona
+    // prompt or name carrying ``` would otherwise end the block early and
+    // the creator would write truncated files).
+    String fence(String content) {
+      var longest = 0;
+      for (final run in RegExp(r'`+').allMatches(content)) {
+        if (run.group(0)!.length > longest) longest = run.group(0)!.length;
+      }
+      return '`' * (longest < 3 ? 3 : longest + 1);
+    }
+
+    final jsonFence = fence(packageJson);
+    final yamlFence = fence(patch);
     return '$request'
-        '`$directory/package.json`\n```json\n$packageJson\n```\n\n'
-        '`$directory/cordis.patch.yml`\n```yaml\n$patch\n```';
+        '`$directory/package.json`\n${jsonFence}json\n$packageJson\n$jsonFence\n\n'
+        '`$directory/cordis.patch.yml`\n${yamlFence}yaml\n$patch\n$yamlFence';
   }
 }

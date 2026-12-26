@@ -2,7 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,10 +117,17 @@ export function createWebHive(dataRoot) {
       });
     });
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700).catch(() => {});
     const installed = existsSync(patch);
     const plugin = fileURLToPath(new URL('./web-hive-plugin.js', import.meta.url)).replaceAll('\\', '/');
     const overlay = [{ insert: [{ id: 'dsh-go-hive', name: plugin, config: { dataRoot } }] }];
-    await writeFile(patch, JSON.stringify(overlay) + '\n', { mode: 0o600 });
+    // Atomic replace with tightened permissions: writeFile's mode only
+    // applies on creation, so an existing hive.yml would keep looser bits
+    // and a crash mid-write would leave a truncated overlay.
+    const tmp = patch + '.' + process.pid + '.tmp';
+    await writeFile(tmp, JSON.stringify(overlay) + '\n', { mode: 0o600, flag: 'wx' });
+    await chmod(tmp, 0o600);
+    await rename(tmp, patch);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     await rm(discovery, { force: true });

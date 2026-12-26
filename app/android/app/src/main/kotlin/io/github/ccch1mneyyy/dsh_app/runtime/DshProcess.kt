@@ -163,6 +163,11 @@ class DshProcess(
                 argv += expand(withSpeech ?: withAuth ?: withSearch ?: selected ?: arg)
             }
         }
+        // An overlay still pending here means its launchArg anchor did not
+        // match the launch command; say so instead of silently dropping it.
+        if (searchPending) listener.onLog("[dsh-app] message search overlay not injected: launch command anchor mismatch", "system")
+        if (authPending) listener.onLog("[dsh-app] subscription sign-in overlay not injected: launch command anchor mismatch", "system")
+        if (speechPending) listener.onLog("[dsh-app] voice input overlay not injected: launch command anchor mismatch", "system")
         check(!safe || profileSelected) { "safe mode: this runtime's launch command has no `dsh web` to replace" }
 
         val builder = ProcessBuilder(argv).directory(context.filesDir)
