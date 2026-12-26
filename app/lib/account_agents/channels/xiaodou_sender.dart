@@ -208,10 +208,14 @@ class XiaodouSseAccumulator {
     }
     if (decoded is! Map) return;
     final val = decoded.cast<String, dynamic>();
-    // 统一结构停号:任意事件名携带结构化错误都记录,不只 STREAM_ERROR。
-    final sk = ChannelFlow.structuredErrorKind(val);
-    if (sk != null && ev != 'SSE_ACK') {
-      structuredKind = structuredKind == null ? sk : ChannelFlow.mergeKind(structuredKind!, sk);
+    final earlyUserType = ((val['message'] as Map?)?['user_type'] as num?)?.toInt() ?? (val['user_type'] as num?)?.toInt();
+    // 自己消息回显先过滤;ACK 只豁免良性字段,顶层错误仍停。
+    if (earlyUserType != 1) {
+      final sk = ChannelFlow.structuredErrorKind(val);
+      final ackTopError = val.containsKey('error') || val.containsKey('error_code') || val['success'] == false;
+      if (sk != null && (ev != 'SSE_ACK' || ackTopError)) {
+        structuredKind = structuredKind == null ? sk : ChannelFlow.mergeKind(structuredKind!, sk);
+      }
     }
     if (ev == 'SSE_ACK') {
       final q = (val['query_list'] as List?)?.firstOrNull;
@@ -476,9 +480,14 @@ abstract final class XiaodouSender {
       }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      return await sendOnce(account, prompt, transport: transport, pollTransport: pollTransport);
+      final gateEpoch = AccountChannelGate.epoch;
+      final result = await sendOnce(account, prompt, transport: transport, pollTransport: pollTransport);
+      if (AccountChannelGate.epoch != gateEpoch) {
+        throw XiaodouSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
+      }
+      return result;
     } on XiaodouSendException catch (e) {
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
+      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

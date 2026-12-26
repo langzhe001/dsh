@@ -306,47 +306,60 @@ abstract final class ChannelFlow {
   /// 不强转崩;未知结构错误一律 protocolChanged 停号,不落
   /// network/unknown 被 persistStop 放行。
   static int? _numCode(Object? v) => v is num ? v.toInt() : (v is String ? int.tryParse(v.trim()) : null);
-  static bool _successCode(Object? v) {
-    final n = _numCode(v);
-    return n == 0 || n == 200 || v == true;
+  static const _benign = {'ok','success','successful','active','assigned','pending','running','completed','complete','done','stopped','ready','idle','none','null','true','1','0','200','streaming','in_progress','in progress','queued','waiting','open','closed','resolved','approved','denied','dismissed','expired','cancelled','canceled'};
+  static bool _benignValue(Object? v) {
+    if (v == null || v == false) return true;
+    if (v is num) return v == 0 || v == 1 || v == 200;
+    final t = '$v'.trim().toLowerCase();
+    return t.isEmpty || _benign.contains(t);
   }
+  static bool _falseValue(Object? v) => v == false || v == 0 || (v is String && {'false','0','no'}.contains(v.trim().toLowerCase()));
 
   static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
     final hints = <String>[];
     int? status;
     var hasError = false;
-    void addField(Object? v) {
+    void addField(Object? v, {bool errorContext = false}) {
       if (v == null) return;
       if (v is Map) {
-        for (final k in ['code', 'error_code', 'errorCode', 'type', 'status', 'name']) {
-          addField(v[k]);
+        for (final k in ['code','error_code','errorCode','err_code','ret_code','status_code','type','status','name','message','detail']) {
+          if ((k == 'message' || k == 'detail') && !errorContext) continue;
+          addField(v[k], errorContext: true);
         }
         return;
       }
-      if (v is bool) { if (v) hasError = true; return; }
+      if (v is List) { for (final e in v) { addField(e, errorContext: errorContext); } return; }
+      if (v is bool) { if (v && errorContext) hasError = true; return; }
+      if (_benignValue(v)) return;
       final text = '$v'.trim();
-      if (text.isEmpty || _successCode(v)) return;
       hasError = true;
       hints.add(text);
-      status ??= _numCode(v);
+      final n = _numCode(v);
+      if (n != null && n >= 400) status ??= n;
+      if (n != null && status == null && errorContext) status = n;
     }
-    if (body['success'] == false || body['ok'] == false) hasError = true;
-    addField(body['error']);
-    for (final k in ['error_code', 'errorCode', 'status', 'type']) {
-      // type 单独出现只认错误形态值,普通事件 type 不误停。
-      if (k == 'type') {
-        final t = '${body[k] ?? ''}'.toLowerCase();
-        if (t.contains('error') || t.contains('fail')) addField(body[k]);
-      } else {
-        addField(body[k]);
-      }
+    if (_falseValue(body['success']) || _falseValue(body['ok'])) hasError = true;
+    addField(body['error'], errorContext: true);
+    addField(body['errors'], errorContext: true);
+    for (final k in ['error_code','errorCode','err_code','ret_code','status_code','status']) {
+      addField(body[k], errorContext: k != 'status');
     }
-    if (!_successCode(body['code'])) addField(body['code']);
+    final type = '${body['type'] ?? ''}'.trim().toLowerCase();
+    if (type.contains('error') || type.contains('fail') || type.contains('rate') || type.contains('captcha') || type.contains('banned') || type.contains('quota') || type.contains('unauth')) {
+      addField(body['type'], errorContext: true);
+    }
+    if (!_benignValue(body['code'])) addField(body['code'], errorContext: true);
+    final data = body['data'];
+    if (data is Map) {
+      final inner = structuredErrorKind(data.cast<String, dynamic>());
+      if (inner != null) return hasError ? mergeKind(inner, _kindFrom(hints, status)) : inner;
+    }
     if (!hasError) return null;
+    return _kindFrom(hints, status);
+  }
+  static ChannelErrorKind _kindFrom(List<String> hints, int? status) {
     final kind = classify(status, hints.join(' '));
     if (kind != ChannelErrorKind.unknown && kind != ChannelErrorKind.network) return kind;
-    // 裸数字状态:401/403 auth、429 限流、426 协议;其余结构
-    // 错误(含 5xx)按协议变更停号,恢复路径人工核对。
     if (status == 401 || status == 403) return ChannelErrorKind.auth;
     if (status == 429) return ChannelErrorKind.rateLimited;
     return ChannelErrorKind.protocolChanged;
@@ -432,7 +445,7 @@ abstract final class ChannelFlow {
         s.contains('HANDSHAKE 401') || s.contains('HANDSHAKE 403') || raw.contains('登录失效') || raw.contains('登录已过期') || raw.contains('未登录') || raw.contains('身份验证失败')) {
       return ChannelErrorKind.auth;
     }
-    if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP 426')) {
+    if (s.contains('PROTOCOL') || s.contains('UNSUPPORTED VERSION') || s.contains('HTTP 426') || RegExp(r'(RECENT|QUOTA CODE|RPC|LEASE|TOKEN|WAKE|AUTH CHECK) [0-9]').hasMatch(s)) {
       return ChannelErrorKind.protocolChanged;
     }
     return ChannelErrorKind.network;
@@ -446,15 +459,24 @@ abstract final class ChannelFlow {
     AccountRecord account,
     ChannelErrorKind kind, {
     Object? originalError,
+    TurnOutcome? outcome,
+    bool needsApproval = false,
   }) async {
-    if (kind == ChannelErrorKind.network || kind == ChannelErrorKind.unknown) return;
+    // 审批/未知已提交:kind unknown/network 也落持久冷却停号,
+    // 防重启/间隔后重复发送撞审批;人工核对后恢复。
+    if ((kind == ChannelErrorKind.network || kind == ChannelErrorKind.unknown) &&
+        !needsApproval && outcome != TurnOutcome.submitted && outcome != TurnOutcome.unknown) {
+      return;
+    }
+    final effective = (kind == ChannelErrorKind.network || kind == ChannelErrorKind.unknown)
+        ? ChannelErrorKind.riskControl : kind;
     String? token;
     try { token = await AntiBanPolicy.quarantineChannelToken(account.channel); } catch (_) {
       // 隔离落盘失败内存隔离已保留;仍尝试停号落盘,不掩盖原错误/partial。
     }
     try {
       final now = DateTime.now().millisecondsSinceEpoch;
-      await switch (kind) {
+      await switch (effective) {
         ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, now),
         ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, now),
         ChannelErrorKind.rateLimited ||

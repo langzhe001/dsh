@@ -96,9 +96,9 @@ class CueStreamAccumulator {
   }
 
   void pushFrame(Map<String, dynamic> obj, String sessionUid) {
-    _noteStructured(obj);
     final sid = obj['sessionId']?.toString() ?? '';
     if (sid.isNotEmpty && sid != sessionUid) return;
+    _noteStructured(obj);
     final topType = obj['type']?.toString() ?? '';
     if (topType == 'agent_error') {
       final msg = (obj['message']?.toString() ?? 'Cue Agent 返回错误').trim();
@@ -127,12 +127,14 @@ class CueStreamAccumulator {
   bool get _awaitingAck => !userMsgAcked;
 
   void _pushSingle(Map<String, dynamic> ev) {
-    _noteStructured(ev);
-    if (ev['type'] == 'agent_error') { errorMsg ??= (ev['message']?.toString() ?? 'Cue Agent 返回错误'); settled = true; return; }
     final type = ev['type']?.toString() ?? '';
     final ts = (ev['timestamp'] as num?)?.toInt();
     final stale = ts != null && ts < sendStartedMs - 2000;
     final beforeAck = _ackTs != null && ts != null && ts < _ackTs!;
+    if (stale || beforeAck) return; // 历史/ack前帧错误不误停本轮
+    if (_awaitingAck && type != 'chat' && type != 'agent_error') return;
+    _noteStructured(ev);
+    if (ev['type'] == 'agent_error') { errorMsg ??= (ev['message']?.toString() ?? 'Cue Agent 返回错误'); settled = true; return; }
     switch (type) {
       case 'chatDelta':
         if (_awaitingAck || stale || beforeAck) return;
@@ -312,9 +314,14 @@ abstract final class CueSender {
       }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      return await sendOnce(account, prompt, transport: transport);
+      final gateEpoch = AccountChannelGate.epoch;
+      final result = await sendOnce(account, prompt, transport: transport);
+      if (AccountChannelGate.epoch != gateEpoch) {
+        throw CueSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
+      }
+      return result;
     } on CueSendException catch (e) {
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
+      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

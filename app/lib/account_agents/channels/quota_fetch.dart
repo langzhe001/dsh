@@ -252,9 +252,11 @@ abstract final class QuotaFetch {
       if (v is Map) {
         final payload = v.cast<String, dynamic>();
         bodyKind = ChannelFlow.structuredErrorKind(payload);
-        final data = payload['data'];
-        if (bodyKind == null && data is Map) {
-          bodyKind = ChannelFlow.structuredErrorKind(data.cast<String, dynamic>());
+        for (final k in ['data','credits','freeQuota']) {
+          final inner = payload[k];
+          if (bodyKind == null && inner is Map) {
+            bodyKind = ChannelFlow.structuredErrorKind(inner.cast<String, dynamic>());
+          }
         }
       } else {
         bodyKind = ChannelErrorKind.protocolChanged;

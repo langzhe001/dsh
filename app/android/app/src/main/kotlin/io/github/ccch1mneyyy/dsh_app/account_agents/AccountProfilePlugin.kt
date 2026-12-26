@@ -485,9 +485,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val valObj = try { org.json.JSONObject(text) } catch (e: Exception) {
             throw IllegalStateException("PRE_XIAODOU_RECENT_PARSE")
         }
-        val code = if (valObj.has("status_code")) valObj.optLong("status_code") else valObj.optLong("code")
+        structuredStop(status, text, "XIAODOU")?.let { throw IllegalStateException(it) }
+        val code = maxOf(valObj.optLong("status_code"), valObj.optLong("code"))
         if (code == 710012001L || code == 710012002L) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
-        if (code != 0L) throw IllegalStateException("PRE_XIAODOU_RECENT_$code")
+        if (code != 0L) throw IllegalStateException("PRE_XIAODOU_PROTOCOL_$code")
         val messages = valObj.optJSONObject("downlink_body")
             ?.optJSONObject("pull_recent_conv_chain_downlink_body")
             ?.optJSONArray("messages") ?: org.json.JSONArray()
@@ -512,9 +513,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (botId.isEmpty()) {
             botId = try {
                 val (ls, lt) = xiaodouPost(cookie, "/alice/user/launch/core?aid=$XIAODOU_AID", "{}", "application/json", 15000)
+                structuredStop(ls, lt, "XIAODOU")?.let { throw IllegalStateException(it) }
                 if (ls !in 200..299) throw IllegalStateException("PRE_XIAODOU_HTTP_$ls")
                 org.json.JSONObject(lt).optJSONObject("data")?.optString("assistant_bot_id")?.trim()
-                    ?.takeIf { it.isNotEmpty() } ?: XIAODOU_DEFAULT_BOT_ID
+                    ?.takeIf { it.isNotEmpty() } ?: throw IllegalStateException("PRE_XIAODOU_PROTOCOL_LAUNCH")
             } catch (e: Exception) {
                 // 429/登录失效不得吞掉冒充默认 bot 继续发送撞风控。
                 throw e // launch 失败停,不回退默认 bot 续发
@@ -914,32 +916,63 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      * PRE_=提交前(notSubmitted),POST_=已提交,CUE_NEEDS_AUTH=登录失效。
      * 代理未接线由 Dart 侧拒绝发送。未真机联调,实验性。
      */
-    // Cue RPC 停判:非2xx/auth/风险 payload 一律停,绝不第二 RPC 续撞。
-    private fun cueRpcStop(status: Int, body: String, prefix: String): String? {
-        // 2xx 只认结构化 error/code 字段,成功体正文含风控/验证码不误停。
-        val low = if (status in 200..299) {
-            try {
-                val o = org.json.JSONObject(body)
-                val err = o.opt("error")
-                when {
-                    err is org.json.JSONObject -> (err.optString("code") + " " + err.optString("type") + " " + err.optString("status")).lowercase()
-                    err is String && err.isNotEmpty() -> err.lowercase()
-                    o.has("code") && o.opt("code").toString() !in setOf("0", "") ->
-                        (o.opt("code").toString() + " " + o.optString("error_code")).lowercase()
-                    else -> return null
+
+    // 原生/Dart 统一 200 body 停判:良性 status/code 白名单,
+    // 结构错误(error/errors/error_code/status_code/success:false/
+    // 数字码)一律停;2xx 非 JSON 协议停,不续撞下一 RPC。
+    private fun structuredStop(status: Int, body: String, prefix: String): String? {
+        val benign = setOf("ok","success","successful","active","assigned","pending","running","completed","complete","done","stopped","ready","idle","none","null","true","1","0","200","streaming","in_progress","queued","waiting","open","closed","resolved","approved","denied","dismissed","expired","cancelled","canceled","")
+        fun hintOf(o: org.json.JSONObject): String {
+            val parts = mutableListOf<String>()
+            var has = false
+            fun add(v: Any?, errCtx: Boolean) {
+                when (v) {
+                    null, org.json.JSONObject.NULL -> {}
+                    is org.json.JSONObject -> for (k in listOf("code","error_code","errorCode","err_code","ret_code","status_code","type","status","name","message","detail")) {
+                        if ((k=="message"||k=="detail") && !errCtx) continue
+                        add(v.opt(k), true)
+                    }
+                    is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx)
+                    is Boolean -> if (v && errCtx) has = true
+                    else -> {
+                        val t = v.toString().trim().lowercase()
+                        if (t !in benign) { has = true; parts.add(t) }
+                    }
                 }
-            } catch (e: Exception) { return null }
+            }
+            val succ = o.opt("success"); val okv = o.opt("ok")
+            if (succ == false || succ?.toString()?.lowercase() in setOf("false","0") ||
+                okv == false || okv?.toString()?.lowercase() in setOf("false","0")) has = true
+            add(o.opt("error"), true); add(o.opt("errors"), true)
+            for (k in listOf("error_code","errorCode","err_code","ret_code","status_code","status","code")) add(o.opt(k), k != "status")
+            val ty = o.optString("type").lowercase()
+            if (listOf("error","fail","rate","captcha","banned","quota","unauth").any { ty.contains(it) }) add(ty, true)
+            o.optJSONObject("data")?.let { val h = hintOf(it); if (h.isNotEmpty()) { has = true; parts.add(h) } }
+            return if (has) parts.joinToString(" ").ifEmpty { "protocol" } else ""
+        }
+        val low = if (status in 200..299) {
+            val o = try { org.json.JSONObject(body) } catch (e: Exception) {
+                return if (body.trim().isEmpty()) null else "PRE_${prefix}_PROTOCOL"
+            }
+            val h = hintOf(o)
+            if (h.isEmpty()) return null
+            h
         } else body.lowercase()
+        val num = Regex("(^|[^0-9])(401|403|426|429)([^0-9]|$)").find(low)?.groupValues?.get(2)?.toIntOrNull()
         return when {
-            status == 429 || low.contains("rate_limit") || low.contains("rate limited") || low.contains("请求过于频繁") -> "PRE_${prefix}_HTTP_429"
+            status == 429 || num == 429 || low.contains("rate_limit") || low.contains("rate limited") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") -> "PRE_${prefix}_HTTP_429"
             low.contains("captcha") || low.contains("验证码") || low.contains("人机验证") -> "PRE_${prefix}_CAPTCHA"
-            low.contains("account_disabled") || low.contains("banned") || low.contains("封禁") -> "PRE_${prefix}_BANNED"
-            low.contains("risk_control") || low.contains("风控") || low.contains("安全验证") -> "PRE_${prefix}_RISK_CONTROL"
-            status == 401 || status == 403 || low.contains("\"unauthenticated\"") || low.contains("\"permission_denied\"") || low.contains("登录失效") -> if (prefix == "QUOTA") "QUOTA_NEEDS_AUTH" else "CUE_NEEDS_AUTH"
+            low.contains("account_disabled") || low.contains("account disabled") || low.contains("banned") || low.contains("封禁") || low.contains("deactivated") -> "PRE_${prefix}_BANNED"
+            low.contains("quota") || low.contains("额度不足") -> "PRE_${prefix}_QUOTA_EXCEEDED"
+            low.contains("risk_control") || low.contains("risk control") || low.contains("风控") || low.contains("安全验证") || low.contains("suspended") -> "PRE_${prefix}_RISK_CONTROL"
+            status == 401 || status == 403 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission_denied") || low.contains("unauthorized") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
             status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
-            else -> null
+            else -> "PRE_${prefix}_PROTOCOL"
         }
     }
+
+    // Cue RPC 停判:非2xx/auth/风险 payload 一律停,绝不第二 RPC 续撞。
+    private fun cueRpcStop(status: Int, body: String, prefix: String): String? = structuredStop(status, body, prefix)
 
     private fun cueSend(call: MethodCall, result: MethodChannel.Result) {
         val profileId = call.argument<String>("profileId")
@@ -1510,9 +1543,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (authStatus == 403) {
                     throw IllegalStateException(if (museWafLike(authBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
                 }
+                structuredStop(authStatus, authBody, "MUSE")?.let {
+                    if (it != "MUSE_NEEDS_AUTH") throw IllegalStateException(it)
+                }
                 val authOk = try {
                     org.json.JSONObject(authBody).optBoolean("ok", false)
-                } catch (e: Exception) { false }
+                } catch (e: Exception) { throw IllegalStateException("PRE_MUSE_PROTOCOL") }
                 if (!authOk) throw IllegalStateException("MUSE_NEEDS_AUTH")
 
                 // 2) wake/lease-vm:50s 截止,每 3 轮 wake,standard/hatch_vm 轮换
@@ -1527,7 +1563,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (rem < 2000) break
                     if (round % 3 == 0) {
                         try {
-                            val (ws, _) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
+                            val (ws, wakeBody) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
+                            structuredStop(ws, wakeBody, "MUSE")?.let { throw IllegalStateException(it) }
                             if (ws !in 200..299) throw IllegalStateException(if (ws == 401 || ws == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ws")
                         } catch (e: Exception) { throw e }
                     }
@@ -1537,8 +1574,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val (st, body) = try {
                             musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent))
                         } catch (e: Exception) { throw e }
+                        structuredStop(st, body, "MUSE")?.let { throw IllegalStateException(it) }
                         if (st !in 200..299) throw IllegalStateException(if (st == 401 || st == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$st")
-                        val v = try { org.json.JSONObject(body) } catch (e: Exception) { continue }
+                        val v = try { org.json.JSONObject(body) } catch (e: Exception) { throw IllegalStateException("PRE_MUSE_PROTOCOL") }
                         val status = v.optString("status")
                         val gw = v.optString("gatewayUrl")
                         val name = v.optString("vmName")
@@ -1547,7 +1585,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             vmId = id; vmName = name.ifEmpty { id }; gatewayUrl = gw
                             break
                         }
-                        if (status.lowercase() in setOf("error", "failed", "disconnected", "suspended", "banned", "denied", "disabled")) {
+                        if (status.lowercase() in setOf("error", "failed", "disconnected", "suspended", "banned", "denied", "disabled", "rate_limited", "captcha", "quota_exceeded", "risk_control")) {
                             fatalStatus = status
                             break
                         }
@@ -1571,17 +1609,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (tokStatus == 403) {
                     throw IllegalStateException(if (museWafLike(tokBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
                 }
+                structuredStop(tokStatus, tokBody, "MUSE")?.let { throw IllegalStateException(it) }
                 if (tokStatus !in 200..299) throw IllegalStateException("PRE_TOKEN_HTTP_$tokStatus")
                 val tokJson = try { org.json.JSONObject(tokBody) } catch (e: Exception) {
                     throw IllegalStateException("PRE_TOKEN_JSON")
                 }
                 val authToken = tokJson.optString("token")
-                if (authToken.isEmpty()) throw IllegalStateException("PRE_TOKEN_MISSING")
+                if (authToken.isEmpty()) throw IllegalStateException("PRE_MUSE_PROTOCOL_TOKEN")
                 var notaryToken = tokJson.optString("notary_token").ifEmpty { null }
                 if (notaryToken == null) {
                     try {
                         val notaryBody = org.json.JSONObject().put("vmName", vmName).toString()
                         val (ns, nb) = musePost(cookie, "/api/hatch/noise-notary-token", notaryBody, 15000, userAgent)
+                        structuredStop(ns, nb, "MUSE")?.let { throw IllegalStateException(it) }
                         if (ns !in 200..299) throw IllegalStateException(if (ns == 401 || ns == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ns")
                         if (ns in 200..299) {
                             val nv = org.json.JSONObject(nb)
@@ -1848,10 +1888,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     )
                     if (st == 401 || st == 403) throw IllegalStateException("QUOTA_NEEDS_AUTH")
                     if (st !in 200..299) throw IllegalStateException("PRE_QUOTA_HTTP_$st")
+                    structuredStop(st, body, "QUOTA")?.let { throw IllegalStateException(it) }
                     val v = org.json.JSONObject(body)
-                    val code = v.optLong("code", -1)
+                    val code = maxOf(v.optLong("code"), v.optLong("status_code"))
                     if (code == 710012001L || code == 710012002L) throw IllegalStateException("QUOTA_NEEDS_AUTH")
-                    if (code != 0L) throw IllegalStateException("PRE_QUOTA_CODE_$code")
+                    if (code != 0L) throw IllegalStateException("PRE_QUOTA_PROTOCOL_$code")
                     body
                 }
                 android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(json) }
@@ -1968,9 +2009,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t);}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   return JSON.stringify({composer:!!first(comp),texts:texts.slice(-5),
-                    stopping:!!first(stop),captcha:/captcha|verify you are human|人机验证|验证码/i.test(body.slice(0,4000)),
-                    rateLimited:/rate limit|too many requests|请求过于频繁|稍后再试/i.test(body.slice(0,4000)),
-                    banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,4000)),
+                    stopping:!!first(stop),captcha:!!document.querySelector('iframe[src*="captcha"],iframe[src*="challenge"],[class*="captcha"],[id*="captcha"],[class*="turnstile"],[class*="hcaptcha"]'),
+                    rateLimited:!first(comp)&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000)),
+                    banned:!first(comp)&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000)),
                     loginWall:/log in|sign in|登录|登入/i.test(body.slice(0,2000)) && !first(comp)});
                 })()
             """.trimIndent()

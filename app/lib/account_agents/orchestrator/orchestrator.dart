@@ -189,6 +189,7 @@ final class ApprovalQueue {
   static final _decided = <String, ApprovalOutcome>{};
   static final _audit = <Map<String, Object?>>[];
   static var _corruptBlocked = false;
+  static var _loaded = false;
   static Future<void> _lock = Future<void>.value();
   static Future<void> _pendingPersist = Future<void>.value();
   Future<void> flushPersistence() => _pendingPersist;
@@ -249,15 +250,35 @@ final class ApprovalQueue {
       await _quarantine(prefs, _auditKey);
       _corruptBlocked = true;
     }
+    _loaded = true;
   }
 
   static const _corruptKey = 'account_agents.approval_corrupt_blocked.v1';
   Future<void> _quarantine(SharedPreferences prefs, String key) async {
-    final raw = prefs.getString(key);
-    if (raw != null) await prefs.setString('$key.corrupt', raw);
-    await prefs.remove(key);
+    String? raw;
+    try { raw = prefs.getString(key); } catch (_) { raw = null; }
+    if (raw != null && !await prefs.setString('$key.corrupt', raw)) {
+      throw StateError('APPROVAL_QUARANTINE_PERSIST_FAILED');
+    }
+    if (!await prefs.remove(key) && prefs.containsKey(key)) {
+      throw StateError('APPROVAL_QUARANTINE_REMOVE_FAILED');
+    }
     // 损坏隔离持久化:重启仍阻断,不重放已决/待批。
-    await prefs.setBool(_corruptKey, true);
+    if (!await prefs.setBool(_corruptKey, true) || prefs.getBool(_corruptKey) != true) {
+      throw StateError('APPROVAL_CORRUPT_FLAG_PERSIST_FAILED');
+    }
+  }
+  /// 人工恢复损坏隔离:核对后清标志,pending/audit 损坏件已隔离不重放。
+  Future<void> recoverCorrupt() {
+    final run = _lock.then((_) async {
+      final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+      if (!await prefs.setBool(_corruptKey, false) || prefs.getBool(_corruptKey) != false) {
+        throw StateError('APPROVAL_CORRUPT_RECOVER_FAILED');
+      }
+      _corruptBlocked = false;
+    });
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
   }
 
   Future<void> _loadPending(SharedPreferences prefs) async {
@@ -291,10 +312,12 @@ final class ApprovalQueue {
     for (final e in entries) {
       final id = e['id'];
       final outcome = ApprovalOutcome.values.where((o) => o.name == e['outcome']).firstOrNull;
-      if (id is String && outcome != null) {
-        _decided[id] = outcome;
-        _pending.remove(id);
+      if (id is! String || id.isEmpty || outcome == null ||
+          e['accountId'] is! String || e['toolId'] is! String || e['argsHash'] is! String) {
+        throw const FormatException('AUDIT_SCHEMA_INVALID');
       }
+      _decided[id] = outcome;
+      _pending.remove(id);
     }
   }
 
@@ -345,6 +368,7 @@ final class ApprovalQueue {
   /// 与 load/decide 不交错。
   Future<bool> enqueue(ApprovalRequest r) {
     final run = _lock.then((_) async {
+      if (!_loaded) await _loadAuditLocked(); // 先合并磁盘 pending/audit,不覆盖
       if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
       if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
       try {

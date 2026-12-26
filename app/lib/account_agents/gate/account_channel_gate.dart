@@ -205,7 +205,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         for (final k in legacyKeys) {
           await prefs.remove(k);
         }
-        final closed = AccountChannelSwitches(loaded: true, epoch: legacyEpoch + 1);
+        final closed = AccountChannelSwitches(loaded: true, epoch: [legacyEpoch, state.epoch, AccountChannelGate._memory?.epoch ?? 0].reduce((a,b)=>a>b?a:b) + 1);
         if (!await prefs.setString(_stateKey, _encode(closed)) ||
             prefs.getString(_stateKey) != _encode(closed) ||
             legacyKeys.any(prefs.containsKey)) {
@@ -251,14 +251,15 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       }
       AccountChannelGate._remember(state, authoritative: true);
     } catch (_) {
-      // 失败一律全关;尽力清旧键防下次启动复活。
+      // 失败一律全关并写全关墓碑核实,磁盘开态不得重启复活。
+      final closed = AccountChannelSwitches(loaded: true, epoch: [state.epoch, AccountChannelGate._memory?.epoch ?? 0].reduce((a,b)=>a>b?a:b) + 1);
       try {
         final prefs = await SharedPreferences.getInstance();
         for (final k in legacyKeys) {
           await prefs.remove(k);
         }
+        await prefs.setString(_stateKey, _encode(closed));
       } catch (_) {}
-      final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch);
       AccountChannelGate._remember(closed, authoritative: true);
       if (ref.mounted) state = closed;
     }
@@ -277,7 +278,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       disk = _decode(prefs.getString(_stateKey));
     } catch (_) {
       // 磁盘损坏:写全关墓碑并抛错,绝不用过期内存开态继续供数。
-      final closed = AccountChannelSwitches(loaded: true, epoch: state.epoch + 1);
+      final closed = AccountChannelSwitches(loaded: true, epoch: [state.epoch, AccountChannelGate._memory?.epoch ?? 0].reduce((a,b)=>a>b?a:b) + 1);
       try {
         await prefs.setString(_stateKey, _encode(closed));
       } catch (_) {}
@@ -362,7 +363,10 @@ abstract final class AccountChannelGate {
   /// 仅控制器可写内存态;代际单调合并,旧态不得覆盖新代际。
   static void _remember(AccountChannelSwitches s, {bool authoritative = false}) {
     if (authoritative) {
-      _memory = s;
+      final cur = _memory;
+      _memory = (cur != null && s.epoch < cur.epoch)
+          ? AccountChannelSwitches(master: s.master && cur.master, channels: s.channels.intersection(cur.channels), customOrigins: s.customOrigins.intersection(cur.customOrigins), loaded: s.loaded && cur.loaded, epoch: cur.epoch)
+          : s;
       return;
     }
     final cur = _memory;
@@ -399,4 +403,8 @@ abstract final class AccountChannelGate {
 
   /// 缓存条目是否仍有效:epoch 变了(开关翻过)或门关着,缓存不供数。
   static bool cacheUsable(AccountChannel channel, int entryEpoch) => allows(channel) && entryEpoch == epoch;
+  /// 发送捕获 epoch 后逐阶段复查:关门/翻转即停,不续下一阶段。
+  static void requireEpoch(AccountChannel channel, int capturedEpoch) {
+    if (!allows(channel) || epoch != capturedEpoch) throw AccountGateClosedException(channel);
+  }
 }

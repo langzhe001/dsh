@@ -39,6 +39,7 @@ abstract final class AntiBanPolicy {
   static const _quarantineKey = 'account_agents.quarantine.v1';
   static bool isQuarantined(AccountChannel c) => (_quarantinedChannels[c]?.isNotEmpty ?? false);
   static bool _quarantineLoaded = false;
+  static bool _transientQuarantine = false;
 
   static String _newToken() {
     final r = Random.secure();
@@ -126,14 +127,25 @@ abstract final class AntiBanPolicy {
     try {
       prefs = await SharedPreferences.getInstance();
     } catch (_) {
-      // 读失败 fail-closed 全渠道隔离且不置 loaded,下次可重试恢复。
+      // 瞬时读失败 fail-closed 全渠道隔离且不置 loaded;成功恢复后清瞬时标记,不永久砖。
+      _transientQuarantine = true;
       for (final c in AccountChannel.values) {
-        (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record');
+        (_quarantinedChannels[c] ??= {}).add('transient-quarantine-record');
       }
       rethrow;
     }
-    final raw = prefs.getString(_quarantineKey);
-    if (raw == null) { _quarantineLoaded = true; return; }
+    String? raw;
+    try { raw = prefs.getString(_quarantineKey); } catch (_) { raw = ''; }
+    if (raw == null) {
+      if (_transientQuarantine) {
+        _transientQuarantine = false;
+        for (final c in AccountChannel.values) {
+          _quarantinedChannels[c]?.remove('transient-quarantine-record');
+          if (_quarantinedChannels[c]?.isEmpty ?? false) _quarantinedChannels.remove(c);
+        }
+      }
+      _quarantineLoaded = true; return;
+    }
     if (raw.isEmpty) { for (final c in AccountChannel.values) { (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record'); } await _persistQuarantine(); _quarantineLoaded = true; return; }
     var corrupt = false;
     try {
@@ -162,8 +174,19 @@ abstract final class AntiBanPolicy {
       // 恢复态落盘:损坏原文被合法隔离记录替换,跨重启仍隔离。
       await _persistQuarantine();
     }
+    if (_transientQuarantine && !corrupt) {
+      _transientQuarantine = false;
+      for (final c in AccountChannel.values) {
+        _quarantinedChannels[c]?.remove('transient-quarantine-record');
+        if (_quarantinedChannels[c]?.isEmpty ?? false) _quarantinedChannels.remove(c);
+      }
+      await _persistQuarantine();
+    }
     _quarantineLoaded = true;
   }
+
+  /// 人工确认恢复:整渠道隔离清除(孤儿/损坏令牌出口)。
+  static Future<void> recoverQuarantine(AccountChannel c) => clearQuarantineChannel(c);
 
   static final _inFlightTokens = <String>{};
   static void beginInFlight(String token) => _inFlightTokens.add(token);

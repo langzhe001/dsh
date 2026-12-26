@@ -199,9 +199,14 @@ abstract final class DomSender {
       }
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
-      return await sendOnce(account, prompt, transport: transport);
+      final gateEpoch = AccountChannelGate.epoch;
+      final result = await sendOnce(account, prompt, transport: transport);
+      if (AccountChannelGate.epoch != gateEpoch) {
+        throw DomSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
+      }
+      return result;
     } on DomSendException catch (e) {
-      await ChannelFlow.persistStop(store, account, e.kind, originalError: e);
+      await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);
       rethrow;
     } finally {
       AntiBanPolicy.endInFlight(reservation.token);

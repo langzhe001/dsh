@@ -79,14 +79,19 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       final supported = await AccountProfileStoreBridge.isSupported();
       final consent = await EncryptedExport.exportConsent();
       final prefs = await SharedPreferences.getInstance();
-      final rawRounds = prefs.getString('account_agents.last_rounds.v1');
+      String? rawRounds;
+      try { rawRounds = prefs.getString('account_agents.last_rounds.v1'); } catch (_) { rawRounds = null; }
       final rounds = <String, String>{};
       if (rawRounds != null) {
         try {
           final v = jsonDecode(rawRounds);
           if (v is Map) {
-            for (final e in v.entries) {
-              if (e.value is String) rounds['${e.key}'] = e.value as String;
+            // 带 epoch:门翻转后旧摘要不供数(待审批停号由持久冷却接管)。
+            final ep = v['__epoch'];
+            if (ep is int && ep == AccountChannelGate.epoch) {
+              for (final e in v.entries) {
+                if (e.key != '__epoch' && e.value is String) rounds['${e.key}'] = e.value as String;
+              }
             }
           }
         } catch (_) {}
@@ -277,7 +282,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
           : '回复:${r.text}';
       final prefs = await SharedPreferences.getInstance();
       final next = {..._lastRounds, account.id: summary};
-      await prefs.setString('account_agents.last_rounds.v1', jsonEncode(next));
+      final encoded = jsonEncode({...next, '__epoch': AccountChannelGate.epoch});
+      if (!await prefs.setString('account_agents.last_rounds.v1', encoded) ||
+          prefs.getString('account_agents.last_rounds.v1') != encoded) {
+        _snack('最近一轮落盘失败:待审批/部分摘要重启可能丢失,账号已持久停号勿重发');
+      }
       if (mounted) setState(() => _lastRounds = next);
       _snack(summary);
     });
@@ -419,6 +428,21 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
             footer: Text('多个启用账号未设独立代理,共用本机出口 IP,平台可关联判定同人多号,封号风险显著上升。建议每账号独立代理/时区/UA;代理接线前配代理账号拒绝发送。'),
             children: [ListTile(title: Text('同出口多账号:关联风险'))],
           ),
+        for (final c in AccountChannel.values)
+          if (AntiBanPolicy.isQuarantined(c))
+            SettingsSection(
+              title: '渠道隔离:${_channelLabels[c]}',
+              footer: const Text('停号隔离持久保留防换号续打。人工核对账号状态/审批后才可恢复,恢复后仍须满足冷却/认证/额度门。'),
+              children: [
+                ListTile(
+                  title: const Text('人工确认恢复隔离'),
+                  onTap: () => unawaited(_guard(() async {
+                    await AntiBanPolicy.recoverQuarantine(c);
+                    _snack('隔离已人工恢复');
+                  })),
+                ),
+              ],
+            ),
         if (_error != null)
           SettingsSection(
             title: '错误',
@@ -517,7 +541,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
             ),
           ],
         ),
-        if (_lastRounds.isNotEmpty)
+        if (_lastRounds.isNotEmpty && switches.master)
           SettingsSection(
             title: '最近一轮(落盘,重启可恢复)',
             footer: const Text('部分回复/待审批常驻呈现;待审批去登录页网页端批,批后勿重发原消息防重复提交。'),
@@ -528,6 +552,14 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                     title: Text(a.label),
                     subtitle: SelectableText(_lastRounds[a.id]!),
                   ),
+              ListTile(
+                title: const Text('清除最近一轮摘要'),
+                onTap: () => unawaited(_guard(() async {
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.remove('account_agents.last_rounds.v1');
+                  if (mounted) setState(() => _lastRounds = const {});
+                })),
+              ),
             ],
           ),
         SettingsSection(

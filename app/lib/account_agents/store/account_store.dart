@@ -776,6 +776,7 @@ final class AccountStore {
       ),
       trustedTransition: true,
     );
+    try { await AntiBanPolicy.recoverQuarantine(stored.channel); } catch (_) {}
     return recovered;
   });
 
