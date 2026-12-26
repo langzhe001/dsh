@@ -25,7 +25,7 @@ internal object SafCredentialPaths {
      * Prefix matches cover atomic-write temp and lock siblings.
      */
     fun isCredentialPath(parts: List<String>): Boolean {
-        if (parts.size < 3 || parts[0] != "root") return false
+        if (parts.size < 2 || parts[0] != "root") return false
         val rest = parts.drop(1)
         fun named(index: Int, vararg names: String): Boolean =
             rest.getOrNull(index)?.let { segment -> names.any { segment == it || segment.startsWith("$it.") } } == true
