@@ -283,7 +283,7 @@ class _AccessWalkState extends ConsumerState<AccessWalk> {
       if (item.vendor && tries > 0)
         (l10n.accessOpenAgain, () => unawaited(_go(item)))
       else if (restricted != null)
-        (l10n.accessRestrictedHelp, () => _push(const RestrictedSettingsGuidePage()))
+        (l10n.accessRestrictedHelp, () => _push(const RestrictedSettingsGuidePage())),
       skip,
     ];
 

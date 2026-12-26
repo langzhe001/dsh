@@ -274,7 +274,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage> {
           focusNode: _focus,
           modifiers: _modifiers,
           cwd: cwd,
-          allowPluginToolbar: !root,
+          allowPluginToolbar: true,
         ),
       );
     }
