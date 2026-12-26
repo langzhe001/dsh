@@ -93,6 +93,26 @@ enum LoginSource {
   final String wire;
 }
 
+/// The only host an account authorization (or usage/top-up) URL may point
+/// at. The Host supplies these URLs; a compromised or spoofed Host must not
+/// be able to send the person to a look-alike login page, so anything that
+/// is not plain https on `platform.deepseek.com` (no credentials, no
+/// non-default port) is dropped at parse time and never opened or copied.
+bool isDeepSeekPlatformUrl(String? value) {
+  if (value == null) return false;
+  final uri = Uri.tryParse(value);
+  return uri != null &&
+      uri.scheme == 'https' &&
+      uri.host == 'platform.deepseek.com' &&
+      uri.userInfo.isEmpty &&
+      !uri.hasPort;
+}
+
+String? _platformUrl(Object? value) {
+  final text = _asString(value);
+  return isDeepSeekPlatformUrl(text) ? text : null;
+}
+
 class SignInAttempt {
   const SignInAttempt({required this.id, required this.phase, this.authorizeUrl, this.expiresAt, this.errorCode});
 
@@ -113,7 +133,7 @@ class SignInAttempt {
     return SignInAttempt(
       id: id,
       phase: phase,
-      authorizeUrl: _asString(map['authorizeUrl']),
+      authorizeUrl: _platformUrl(map['authorizeUrl']),
       expiresAt: expires is num ? DateTime.fromMillisecondsSinceEpoch(expires.toInt()) : null,
       errorCode: SignInErrorCode.fromWire(_asString(map['errorCode'])),
     );
@@ -129,8 +149,8 @@ class AccountLinks {
 
   static AccountLinks? fromJson(Object? json) {
     final map = _asMap(json);
-    final usage = _asString(map?['usageUrl']);
-    final topUp = _asString(map?['topUpUrl']);
+    final usage = _platformUrl(map?['usageUrl']);
+    final topUp = _platformUrl(map?['topUpUrl']);
     if (usage == null || topUp == null) return null;
     return AccountLinks(usageUrl: usage, topUpUrl: topUp);
   }

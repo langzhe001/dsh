@@ -6,21 +6,21 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: Version name (2.5.2)
+        description: Version name (2.5.3)
         required: true
-        default: '2.5.2'
+        default: '2.5.3'
         type: string
       release_tag:
-        description: Release tag (v2.5.2-lz)
+        description: Release tag (v2.5.3-lz)
         required: true
-        default: 'v2.5.2-lz'
+        default: 'v2.5.3-lz'
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk-${{ inputs.release_tag || 'v2.5.2-lz' }}
+  group: build-apk-${{ inputs.release_tag || 'v2.5.3-lz' }}
   cancel-in-progress: false
 
 env:
@@ -123,6 +123,17 @@ jobs:
       - name: Generate Gradle wrapper
         run: cd app/android && gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type all
 
+      # Dependency verification metadata (gradle/verification-metadata.xml)
+      # is NOT generated here and must not be hand-written/faked. Generate it
+      # once on a machine with Gradle + network, from official repos only
+      # (DSH_MAVEN_MIRRORS=0, the CI default), review the diff, then commit:
+      #   cd app/android
+      #   DSH_MAVEN_MIRRORS=0 gradle --write-verification-metadata sha256 \
+      #     :app:dependencies
+      # Regenerate the same way after any dependency/plugin version bump.
+      # Until that file is committed, Gradle resolves without checksum
+      # verification; once present, this workflow enforces it automatically.
+
       - name: Install pinned NDK
         run: |
           version=$(python3 -c 'import json; print(json.load(open("runtime/tawcroot/source.json"))["ndkVersion"])')
@@ -132,7 +143,7 @@ jobs:
 
       - name: Build signed arm64 APK
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.5.2' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.5.3' }}
         run: |
           set -o pipefail
           if ! tooling/build-apk.sh --no-companion --no-star --build-name "$VERSION_NAME" 2>&1 | tee /tmp/build.log; then
@@ -144,7 +155,8 @@ jobs:
       - name: Rename and checksum
         id: assets
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.5.2' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.5.3' }}
+          TAG: ${{ inputs.release_tag || 'v2.5.3-lz' }}
         run: |
           set -euo pipefail
           out=app/build/app/outputs/flutter-apk
@@ -152,6 +164,29 @@ jobs:
           apk="dsh-$VERSION_NAME-arm64.apk"
           mv "$out/app-arm64-release.apk" "$out/$apk"
           (cd "$out" && sha256sum "$apk" > SHA256SUMS && cat SHA256SUMS)
+          # In-app updater manifest (schema 1, app/lib/update/release.dart):
+          # served from releases/latest/download/update.json, SHA-256 pinned.
+          python3 - "$out" "$VERSION_NAME" "$TAG" "$apk" <<'PYEOF'
+          import hashlib, json, pathlib, sys
+          out, version, tag, apk = sys.argv[1:5]
+          data = pathlib.Path(out, apk).read_bytes()
+          manifest = {
+              "schema": 1,
+              "version": version,
+              "tag": tag,
+              "title": f"dsh {version}",
+              "notes": f"Android arm64 build {version}",
+              "page": f"https://github.com/langzhe001/dsh/releases/tag/{tag}",
+              "assets": {"arm64": {
+                  "name": apk,
+                  "url": f"https://github.com/langzhe001/dsh/releases/download/{tag}/{apk}",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }},
+          }
+          pathlib.Path(out, "update.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          PYEOF
           echo "apk=$apk" >> "$GITHUB_OUTPUT"
           echo "out=$out" >> "$GITHUB_OUTPUT"
 
@@ -172,25 +207,26 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-apk-${{ inputs.version_name || '2.5.2' }}
+          name: dsh-apk-${{ inputs.version_name || '2.5.3' }}
           path: |
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS
+            ${{ steps.assets.outputs.out }}/update.json
           retention-days: 14
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'v2.5.2-lz' }}
-          VERSION_NAME: ${{ inputs.version_name || '2.5.2' }}
+          TAG: ${{ inputs.release_tag || 'v2.5.3-lz' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.5.3' }}
           OUT: ${{ steps.assets.outputs.out }}
           APK: ${{ steps.assets.outputs.apk }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$OUT/$APK" "$OUT/SHA256SUMS" --clobber
+            gh release upload "$TAG" "$OUT/$APK" "$OUT/SHA256SUMS" "$OUT/update.json" --clobber
           else
-            gh release create "$TAG" "$OUT/$APK" "$OUT/SHA256SUMS" \
+            gh release create "$TAG" "$OUT/$APK" "$OUT/SHA256SUMS" "$OUT/update.json" \
               --title "dsh $VERSION_NAME" \
               --notes "Android arm64 build from $GITHUB_SHA"
           fi

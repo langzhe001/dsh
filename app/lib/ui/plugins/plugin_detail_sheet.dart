@@ -174,7 +174,7 @@ class MarketPluginSheet extends ConsumerWidget {
             padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
             children: [
               PluginHero(
-                avatar: PluginAvatar(name: plugin.name, title: title, icon: plugin.icon, size: 64),
+                avatar: PluginAvatar(name: plugin.name, title: title, icon: plugin.icon, size: 64, marketIcon: true),
                 title: title,
                 subtitle: [?plugin.author, ?entry.categoryTitleIn(locale)].join(' · '),
                 badges: [

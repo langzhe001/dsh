@@ -106,6 +106,11 @@ class WorkshopAccessController extends Notifier<WorkshopAccessState> {
         identical(previous.preferences, preferences) &&
         (_knownUserId == null || userId == null || _knownUserId == userId);
     _knownUserId = sameAccount ? userId ?? _knownUserId : userId;
+    if (!sameAccount) {
+      // Consent to hand the GitHub token to the Workshop is per account and
+      // per app session: a different account never inherits it.
+      _confirmedHere.clear();
+    }
     final context = _AccessContext(session: sameAccount ? previous.session : Object(),
       client: client, credential: auth.$1, signedIn: auth.$1 != null,
       restoring: auth.$2, preferences: preferences, userId: userId);
@@ -133,28 +138,19 @@ class WorkshopAccessController extends Notifier<WorkshopAccessState> {
     await _loaded;
   }
 
+  /// Records the person's agreement for this app session only. It is
+  /// deliberately not persisted: the GitHub token goes to the author's
+  /// Worker, so every launch asks again before anything is sent, and a
+  /// stored yes from long ago never silently authorizes a send.
   Future<void> confirmDisclosure(WorkshopDisclosure offered) async {
     final current = state;
-    final context = _context!;
     if (!identical(offered, current.disclosure) || current.loading || !current.signedIn) {
       state = state.copyWith(error: const WorkshopException('workshop_confirmation_stale'));
       return;
     }
-    if (state.savingDisclosure) return;
     _confirmedHere.add(_pair(offered.worker, offered.account));
     state = state.copyWith(disclosureAccepted: true, disclosureSaved: false,
-      savingDisclosure: true, clearPreferenceError: true, clearError: true);
-    try {
-      await context.preferences.acceptDisclosure(offered.worker, offered.account);
-      if (_current(context) && identical(state.disclosure, offered)) {
-        state = state.copyWith(disclosureSaved: true, savingDisclosure: false);
-      }
-    } on Object {
-      if (_current(context) && identical(state.disclosure, offered)) {
-        state = state.copyWith(savingDisclosure: false,
-          preferenceError: const WorkshopException('workshop_preferences'));
-      }
-    }
+      savingDisclosure: false, clearPreferenceError: true, clearError: true);
   }
 
   /// Sign-in/sign-out stay in workshopAccountProvider. Capture this once and
@@ -172,6 +168,11 @@ class WorkshopAccessController extends Notifier<WorkshopAccessState> {
     if (!current.disclosureAccepted) workshopInvalid('workshop_consent_required');
     final client = await context.client;
     if (!_current(context, load)) workshopInvalid('workshop_cancelled');
+    // Defense in depth: only a confirmation given this session, for this
+    // exact Worker/account pair, lets the token leave the phone.
+    if (!_confirmedHere.contains(_pair(client.origin, current.account!))) {
+      workshopInvalid('workshop_consent_required');
+    }
     final credential = WorkshopCredential.forConsentedWorker(worker: client.origin, account: current.account!,
       token: context.credential!.token, disclosureAccepted: true);
     final scope = context.userId == null ? null : jsonEncode([
@@ -191,20 +192,16 @@ class WorkshopAccessController extends Notifier<WorkshopAccessState> {
       // account system could not use its tokens.
       final account = githubWebOrigin;
       if (capabilities.account.origin != account) workshopInvalid('workshop_account_origin');
-      var saved = false;
-      WorkshopException? preferenceError;
-      try {
-        saved = await context.preferences.disclosureAccepted(client.origin, account);
-      } on Object {
-        preferenceError = const WorkshopException('workshop_preferences');
-      }
       if (!_current(context, load)) return;
+      // A disclosure accepted in an earlier session (persisted by older
+      // builds) no longer counts: consent is asked again each launch
+      // before the GitHub token is sent to the Worker.
       state = WorkshopAccessState(session: context.session, signedIn: context.signedIn,
         accountRestoring: context.restoring, worker: client.origin, account: account, accountId: context.userId,
         capabilities: capabilities,
         disclosure: context.signedIn ? WorkshopDisclosure._(client.origin, account) : null,
-        disclosureAccepted: saved || _confirmedHere.contains(_pair(client.origin, account)),
-        disclosureSaved: saved, preferenceError: preferenceError);
+        disclosureAccepted: _confirmedHere.contains(_pair(client.origin, account)),
+        disclosureSaved: false);
     } on Object catch (error) {
       if (_current(context, load)) {
         state = WorkshopAccessState(session: context.session, signedIn: context.signedIn,

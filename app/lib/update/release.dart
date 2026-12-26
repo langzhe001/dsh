@@ -34,11 +34,12 @@ bool allowedUpdateAssetUrl(Uri url) =>
       'dl.chimneys.ai',
     }.contains(url.host);
 
-/// File name of the APK for [version] and [flavor]: `dsh-go-1.2.0-arm64.apk`.
-/// No build number: GitHub rewrites `+` in asset names.
-String apkAssetName(AppVersion version, ApkFlavor flavor) => 'dsh-go-${version.name}-${flavor.name}.apk';
+/// File name of the APK for [version] and [flavor]: `dsh-1.2.0-arm64.apk`
+/// (this fork's release asset naming). No build number: GitHub rewrites
+/// `+` in asset names.
+String apkAssetName(AppVersion version, ApkFlavor flavor) => 'dsh-${version.name}-${flavor.name}.apk';
 
-final _apkAssetPattern = RegExp(r'^dsh-go-(.+)-(arm64|x64)\.apk$');
+final _apkAssetPattern = RegExp(r'^dsh-(.+)-(arm64|x64)\.apk$');
 
 /// What a manifest may name a file: it becomes a path in the download
 /// directory, so nothing that climbs out of it.
@@ -207,7 +208,10 @@ ReleaseInfo parseGithubRelease(Object? json) {
   if (json is! Map) throw const FormatException('release is not an object');
   if (json['draft'] == true) throw const FormatException('draft release');
   final tag = json['tag_name'];
-  final version = tag is String ? AppVersion.tryParse(tag) : null;
+  // This fork tags releases `v<version>-lz`; the suffix is not a semver
+  // pre-release (it would sort before the installed release), so strip it.
+  final versionTag = tag is String && tag.endsWith('-lz') ? tag.substring(0, tag.length - 3) : tag;
+  final version = versionTag is String ? AppVersion.tryParse(versionTag) : null;
   if (version == null) throw FormatException('unrecognised tag: $tag');
   final apks = <ApkFlavor, ReleaseAsset>{};
   Uri? checksums;
@@ -221,7 +225,9 @@ ReleaseInfo parseGithubRelease(Object? json) {
     }
     final match = _apkAssetPattern.firstMatch(name);
     final flavor = ApkFlavor.fromName(match?.group(2));
-    if (flavor == null) continue;
+    // The asset's version must be this release's (also drops upstream
+    // `dsh-go-…` names, whose captured version starts with `go-`).
+    if (flavor == null || match?.group(1) != version.name) continue;
     apks[flavor] = ReleaseAsset(
       name: name,
       url: url,
@@ -253,7 +259,7 @@ ReleaseInfo parseUpdateManifest(Object? json, {Uri? base}) {
   if (schema is num && schema.toInt() > 1) throw FormatException('unsupported manifest schema $schema');
   final version = AppVersion.tryParse(json['version'] as String?);
   if (version == null) throw FormatException('unrecognised version: ${json['version']}');
-  final tag = json['tag'] as String? ?? 'v${version.name}';
+  final tag = json['tag'] as String? ?? 'v${version.name}-lz';
   final apks = <ApkFlavor, ReleaseAsset>{};
   final assets = json['assets'];
   if (assets is Map) {

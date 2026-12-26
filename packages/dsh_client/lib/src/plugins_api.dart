@@ -789,8 +789,35 @@ class MarketInstallTarget {
   final String? registry;
 }
 
+/// Hosts an index may name as the npm registry for a plugin. Anything else
+/// (including plain http) is refused: a community index must not be able to
+/// point installs at an attacker-run registry serving trojaned tarballs.
+const marketRegistryHosts = {'registry.npmjs.org', 'registry.npmmirror.com'};
+
+/// Hosts an index may name as a plugin's Git source. The commit is pinned,
+/// but the host itself must still be a known public forge.
+const marketGitHosts = {'github.com', 'gitlab.com', 'gitee.com', 'codeberg.org', 'bitbucket.org'};
+
+/// Whether [registry] (as an index or an install request names it) is an
+/// https URL on a whitelisted registry host, with no credentials.
+bool isAllowedMarketRegistry(String registry) {
+  final uri = Uri.tryParse(registry);
+  return uri != null &&
+      uri.scheme == 'https' &&
+      marketRegistryHosts.contains(uri.host) &&
+      uri.userInfo.isEmpty &&
+      !uri.hasQuery &&
+      !uri.hasFragment;
+}
+
+/// Whether [url] is an https Git source on a whitelisted forge host.
+bool isAllowedMarketGitUrl(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null && uri.scheme == 'https' && marketGitHosts.contains(uri.host) && uri.userInfo.isEmpty;
+}
+
 class MarketVersion {
-  const MarketVersion({required this.version, required this.published, required this.source, this.enginesDsh});
+  const MarketVersion({required this.version, required this.published, required this.source, this.enginesDsh, this.integrity});
 
   /// Exact SemVer.
   final String version;
@@ -799,6 +826,11 @@ class MarketVersion {
 
   /// `engines.dsh` range, unvalidated.
   final String? enginesDsh;
+
+  /// npm `dist.integrity` the index pins for this version, when it carries
+  /// one (`integrity` on the version or its source). Checked against the
+  /// registry before installing; null when the index pins no hash.
+  final String? integrity;
 
   /// `name@version` for npm (with the source registry), or a commit-pinned
   /// `git+<url>.git#<commit>[&path:/<dir>]` for git (`marketInstallTarget`).
@@ -892,6 +924,7 @@ final RegExp _semver = RegExp(
   r'(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$',
 );
 final RegExp _commit = RegExp(r'^[0-9a-f]{40}$');
+final RegExp _integrity = RegExp(r'^sha(?:256|384|512)-[A-Za-z0-9+/]+={0,2}$');
 final RegExp _pathSegment = RegExp(r'^[A-Za-z0-9._@+-]+$');
 final RegExp _dataIcon = RegExp(
   r'^data:(?:image/svg\+xml|image/png|image/jpeg|image/webp);base64,([A-Za-z0-9+/]*={0,2})$',
@@ -1085,13 +1118,17 @@ MarketSource? _source(Object? value) {
   if (map == null) return null;
   switch (map['type']) {
     case 'npm':
-      final registry = map.containsKey('registry') ? _absoluteHttp(map['registry']) : null;
-      if (map.containsKey('registry') && (registry == null || registry.hasQuery || registry.hasFragment)) return null;
+      final registry = map.containsKey('registry') ? _absoluteHttp(map['registry'], httpsOnly: true) : null;
+      if (map.containsKey('registry') &&
+          (registry == null || !isAllowedMarketRegistry(registry.toString()))) {
+        return null;
+      }
       return MarketNpmSource(registry: registry?.toString());
     case 'git':
       final commit = asString(map['commit']);
       final url = _absoluteHttp(map['url'], httpsOnly: true);
       if (commit == null || !_commit.hasMatch(commit) || url == null) return null;
+      if (!isAllowedMarketGitUrl(url.toString())) return null;
       if (url.hasQuery || url.hasFragment || url.toString() != map['url']) return null;
       if (url.pathSegments.where((s) => s.isNotEmpty).length < 2) return null;
       if (RegExp(r'\.(?:tgz|tar\.gz)$', caseSensitive: false).hasMatch(url.path)) return null;
@@ -1112,6 +1149,16 @@ MarketVersion? _version(Object? value) {
   if (published == null || published < 0 || published >= 100000000000) return null;
   final source = _source(map['source']);
   if (source == null) return null;
+  // A pinned hash, when the index carries one, must be a well-formed npm
+  // integrity string; a malformed one drops the version rather than being
+  // silently ignored (fail closed, never install unverified by accident).
+  final sourceMap = asMap(map['source']);
+  final rawIntegrity = map['integrity'] ?? sourceMap?['integrity'];
+  String? integrity;
+  if (rawIntegrity != null) {
+    if (rawIntegrity is! String || !_integrity.hasMatch(rawIntegrity)) return null;
+    integrity = rawIntegrity;
+  }
   final engines = asMap(map['engines']);
   final range = _nonBlank(engines?['dsh']);
   return MarketVersion(
@@ -1119,6 +1166,7 @@ MarketVersion? _version(Object? value) {
     published: DateTime.fromMillisecondsSinceEpoch(published * 1000, isUtc: true),
     source: source,
     enginesDsh: range != null && !range.startsWith('workspace:') ? range : null,
+    integrity: integrity,
   );
 }
 

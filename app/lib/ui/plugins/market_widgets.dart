@@ -3,8 +3,10 @@
 // checks' flags in plain words, and the screenshots.
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/community_services_state.dart';
 import '../../state/plugins_state.dart';
 import '../common/display_image.dart';
 import '../common/list_page_row.dart';
@@ -206,7 +208,7 @@ class MarketBlockedBox extends StatelessWidget {
 
 /// The listing's screenshots side by side, phone-shaped (9:16) frames; one
 /// that doesn't load keeps its frame with a quiet mark.
-class MarketScreenshots extends StatelessWidget {
+class MarketScreenshots extends ConsumerWidget {
   const MarketScreenshots({super.key, required this.urls});
 
   final List<Uri> urls;
@@ -215,7 +217,10 @@ class MarketScreenshots extends StatelessWidget {
   static const width = height * 9 / 16;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Screenshot URLs come from the market index: fetch none of them while
+    // the market switch is off (a cached catalog must not phone out).
+    final allowed = ref.watch(communityServicesProvider).allows(CommunityService.market);
     final scheme = Theme.of(context).colorScheme;
     final colors = DshColors.of(context);
     final dpr = MediaQuery.devicePixelRatioOf(context);
@@ -235,7 +240,9 @@ class MarketScreenshots extends StatelessWidget {
           child: SizedBox(
             width: width,
             height: height,
-            child: Image(
+            child: !allowed
+                ? placeholder
+                : Image(
               image: imageForDisplay(NetworkImage(urls[i].toString()), width: width, height: height, pixelRatio: dpr),
               fit: BoxFit.cover,
               semanticLabel: context.l10n.marketScreenshot(i + 1),

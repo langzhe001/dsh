@@ -24,6 +24,7 @@ internal class SafHostPaths(rootfs: File) {
         if (path.startsWith(root)) {
             relative = root.relativize(path).map { it.toString() }.filter { it.isNotEmpty() }
             if (relative.firstOrNull() in HIDDEN) throw SecurityException("Hidden guest directory")
+            if (SafCredentialPaths.isCredentialPath(relative)) throw SecurityException("Credential file is not shared")
             pool = relative.take(2) == listOf("root", ".l2s")
             if (pool) {
                 val objectName = relative.size == 3 && relative[2].startsWith(".l2s.") && relative[2].length > 5

@@ -4,8 +4,10 @@ import 'dart:convert';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/community_services_state.dart';
 import '../../state/plugins_state.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
@@ -17,14 +19,19 @@ import '../common/fluid_bits.dart';
 /// a quarter of the side) holding a lazily loaded https image or an inline
 /// PNG/JPEG/WebP data URL; anything else (SVG, failures, while loading) shows
 /// the first letter on an identity-tinted square.
-class PluginAvatar extends StatelessWidget {
-  const PluginAvatar({super.key, required this.name, this.title, this.icon, this.size = 40});
+class PluginAvatar extends ConsumerWidget {
+  const PluginAvatar({super.key, required this.name, this.title, this.icon, this.size = 40, this.marketIcon = false});
 
   /// Package name: picks the tint, so a plugin keeps its colour.
   final String name;
   final String? title;
   final String? icon;
   final double size;
+
+  /// The icon URL came from a market index: only fetch it while the market
+  /// switch is on, so a cached catalog can't phone arbitrary icon hosts
+  /// with the switch off. Inline `data:` icons are unaffected.
+  final bool marketIcon;
 
   static final Map<String, Uint8List?> _decoded = {};
 
@@ -40,7 +47,7 @@ class PluginAvatar extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final colors = DshColors.of(context);
     final slot = DshColors.identityIndex(name);
     final shape = Squircle.border(size * 0.25);
@@ -74,7 +81,9 @@ class PluginAvatar extends StatelessWidget {
           errorBuilder: (_, _, _) => fallback,
         );
       }
-    } else if (source != null && source.startsWith('https://')) {
+    } else if (source != null &&
+        source.startsWith('https://') &&
+        (!marketIcon || ref.watch(communityServicesProvider).allows(CommunityService.market))) {
       image = Image(
         image: displayed(NetworkImage(source)),
         width: size,

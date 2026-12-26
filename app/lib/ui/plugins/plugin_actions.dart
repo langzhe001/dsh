@@ -81,8 +81,8 @@ Future<PluginInstallJob?> runPluginInstall(
   return job;
 }
 
-/// Installs [entry]'s pinned version on the active host. A medium or high
-/// risk asks first, listing what the checks found. Null when declined.
+/// Installs [entry]'s pinned version on the active host, always after the
+/// full-power confirmation ([confirmMarketRisk]). Null when declined.
 Future<PluginInstallJob?> installMarketEntry(BuildContext context, MarketEntry entry) async {
   final container = ProviderScope.containerOf(context, listen: false);
   final host = container.read(pluginHostProvider);
@@ -92,8 +92,8 @@ Future<PluginInstallJob?> installMarketEntry(BuildContext context, MarketEntry e
   return runPluginInstall(context, marketInstallRequest(entry), alreadyConfirmed: true);
 }
 
-/// Replaces the installed copy with [entry]'s pinned version: the risk first
-/// (when there is one to confirm), then what an update costs.
+/// Replaces the installed copy with [entry]'s pinned version: the
+/// full-power confirmation first, then what an update costs.
 Future<void> updateMarketEntry(BuildContext context, MarketEntry entry, {String? from}) async {
   final container = ProviderScope.containerOf(context, listen: false);
   final host = container.read(pluginHostProvider);
@@ -112,12 +112,16 @@ Future<void> updateMarketEntry(BuildContext context, MarketEntry entry, {String?
   }
 }
 
-/// 「安装前确认」 for a medium or high risk entry: each flag in plain words
-/// and the note that they are features, not a verdict. True straight away
-/// for everything else.
+/// 「安装前确认」, unconditional for every market install/update: the plugin
+/// runs with full power, so the person always confirms — with the source
+/// (registry/Git host, already whitelist-checked by the index parser and
+/// the install queue), the integrity state (a pinned hash that will be
+/// verified, a pinned Git commit, or no hash at all), and any risk flags
+/// the checks found. Community entries without a listing get the same
+/// warning as official ones; nothing installs straight from a tap.
 Future<bool> confirmMarketRisk(BuildContext context, MarketEntry entry) async {
   final listing = entry.listing;
-  if (listing == null || !listing.needsConfirm) return true;
+  final latest = entry.plugin.latest;
   final l10n = context.l10n;
   final colors = DshColors.of(context);
   final container = ProviderScope.containerOf(context, listen: false);
@@ -133,57 +137,91 @@ Future<bool> confirmMarketRisk(BuildContext context, MarketEntry entry) async {
   final connection = container.listen(pluginHostProvider, (_, next) {
     if (!identical(next, host)) current = false;
   });
+  final (sourceLine, integrityLine) = switch (latest.source) {
+    MarketNpmSource(:final registry) => (
+      registry == null
+          ? '来源：npm（主机默认注册表），${entry.name}@${latest.version}'
+          : '来源：npm 注册表 ${Uri.tryParse(registry)?.host ?? registry}，${entry.name}@${latest.version}',
+      (listing?.integrity ?? latest.integrity) != null
+          ? '完整性：已钉哈希，安装前会与注册表核对，不一致即停止。'
+          : '完整性：索引未提供哈希，无法核对包内容；仅来源域名经过白名单校验。',
+    ),
+    MarketGitSource(:final url, :final commit) => (
+      '来源：Git ${Uri.tryParse(url)?.host ?? url}（${Uri.tryParse(url)?.path ?? url}）',
+      '完整性：已钉提交 ${commit.substring(0, 12)}…，只安装该提交的内容。',
+    ),
+  };
   final ok =
       await showAppDialog<bool>(
         context: context,
         builder: (dialog) {
           final theme = Theme.of(dialog);
+          final body = theme.textTheme.bodyMedium?.copyWith(height: 1.55);
           return AlertDialog(
-            title: Text(l10n.marketRiskConfirmTitle(entry.title(Localizations.localeOf(context).languageCode))),
+            title: Text('安装插件「${entry.title(Localizations.localeOf(context).languageCode)}」？'),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final flag in listing.flags) ...[
-                    Text.rich(
-                      TextSpan(
-                        children: [
-                          TextSpan(
-                            text: '● ',
-                            style: TextStyle(color: marketFlagColor(dialog, flag)),
-                          ),
-                          TextSpan(
-                            text: marketFlagText(l10n, flag).$1,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ],
-                      ),
-                      style: theme.textTheme.bodyMedium,
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 16, top: 2, bottom: 10),
-                      child: Text(
-                        marketFlagText(l10n, flag).$2,
-                        style: theme.textTheme.bodySmall?.copyWith(height: 1.55),
-                      ),
+                  Text(
+                    '插件安装后以完整权限运行（可读写文件、联网、执行命令），没有沙箱隔离。'
+                    '仅安装你审查过、信任其开发者的插件。',
+                    style: body?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(sourceLine, style: body),
+                  const SizedBox(height: 6),
+                  Text(integrityLine, style: body),
+                  if (listing == null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '该条目来自社区目录，未经官方自动检查。',
+                      style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.55),
                     ),
                   ],
-                  Text(
-                    l10n.marketChecksNote,
-                    style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.55),
-                  ),
+                  if (listing != null && listing.flags.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    for (final flag in listing.flags) ...[
+                      Text.rich(
+                        TextSpan(
+                          children: [
+                            TextSpan(
+                              text: '● ',
+                              style: TextStyle(color: marketFlagColor(dialog, flag)),
+                            ),
+                            TextSpan(
+                              text: marketFlagText(l10n, flag).$1,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ],
+                        ),
+                        style: theme.textTheme.bodyMedium,
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 16, top: 2, bottom: 10),
+                        child: Text(
+                          marketFlagText(l10n, flag).$2,
+                          style: theme.textTheme.bodySmall?.copyWith(height: 1.55),
+                        ),
+                      ),
+                    ],
+                    Text(
+                      l10n.marketChecksNote,
+                      style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.55),
+                    ),
+                  ],
                 ],
               ),
             ),
             actions: [
               TextButton(onPressed: () => Navigator.pop(dialog, false), child: Text(l10n.commonCancel)),
               FilledButton(
-                style: listing.risk == MarketRisk.high
+                style: listing?.risk == MarketRisk.high
                     ? FilledButton.styleFrom(backgroundColor: colors.danger, foregroundColor: colors.onDanger)
                     : null,
                 onPressed: () => Navigator.pop(dialog, true),
-                child: Text(l10n.marketRiskConfirmAction),
+                child: const Text('确认安装'),
               ),
             ],
           );

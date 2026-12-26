@@ -163,13 +163,18 @@ abstract final class CommunityServicesGate {
   static bool isAuthorHost(String host) =>
       host == 'chimneys.ai' || host.endsWith('.chimneys.ai') || host == 'dshtui.com' || host.endsWith('.dshtui.com') || host == 'r2049.cn' || host.endsWith('.r2049.cn');
 
-  /// 第三方市场目录域名:非作者域名,但同样归市场开关管控。
+  /// 第三方市场目录域名:非作者域名,但同样归市场开关管控。含社区目录的
+  /// 全部镜像(jsDelivr 两条 + bruc3van.com),否则主站被拦时镜像仍会拉取。
   static bool isCatalogHost(String host) =>
       host == 'dsh-market-pro.com' ||
       host.endsWith('.dsh-market-pro.com') ||
       host == 'dshfind.com' ||
       host.endsWith('.dshfind.com') ||
-      host == 'ccch1mneyyy.github.io';
+      host == 'ccch1mneyyy.github.io' ||
+      host == 'fastly.jsdelivr.net' ||
+      host == 'cdn.jsdelivr.net' ||
+      host == 'bruc3van.com' ||
+      host.endsWith('.bruc3van.com');
 
   /// [url] 归 [service] 管控的域名:作者域名归各服务,第三方目录归市场。
   static bool gatedHost(CommunityService service, String host) =>

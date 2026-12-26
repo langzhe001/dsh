@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../performance/performance_state.dart';
+import '../secrets/mode_signature.dart';
 import '../secrets/secure_storage.dart';
 import 'provider_keys.dart';
 import 'read_list_epoch.dart';
@@ -145,6 +146,7 @@ class SettingsController extends Notifier<AppSettings> {
   static const _themeKey = 'theme_mode';
   static const _autoStartKey = 'auto_start_local';
   static const _autoApproveKey = 'auto_approve_commands';
+  static const _autoApproveSigKey = 'auto_approve_commands_sig';
   static const _automaticDiagnosticsKey = 'automatic_diagnostics';
   static const _phoneStorageKey = 'phone_storage';
   static const _webPhoneLayoutKey = 'web_phone_layout';
@@ -210,6 +212,12 @@ class SettingsController extends Notifier<AppSettings> {
     final creds = results[0]! as _Credentials;
     final prefs = results[1] as SharedPreferences?;
     final explicitAutoStart = prefs?.containsKey(_autoStartKey) ?? false;
+    // Auto-approve is a bypass: only the app's own signature (key in secure
+    // storage) turns a stored `true` back on. An edited or legacy unsigned
+    // value falls back to asking first.
+    final autoApprove = (prefs?.getBool(_autoApproveKey) ?? false) &&
+        await ModeSignature.verify('auto-approve', 'local', 'true', prefs?.getString(_autoApproveSigKey));
+    if (!ref.mounted) return;
     final scale = prefs?.get(_chatTextScaleKey);
     state = AppSettings(
       apiKey: creds.apiKey,
@@ -219,7 +227,7 @@ class SettingsController extends Notifier<AppSettings> {
       ),
       autoStartLocal: prefs?.getBool(_autoStartKey) ?? ref.read(performanceDefaultsProvider).autoStartLocal,
       autoStartLocalExplicit: explicitAutoStart,
-      autoApproveCommands: prefs?.getBool(_autoApproveKey) ?? false,
+      autoApproveCommands: autoApprove,
       automaticDiagnostics: prefs?.getBool(_automaticDiagnosticsKey) ?? false,
       phoneStorage: prefs?.getBool(_phoneStorageKey) ?? false,
       webPhoneLayout: prefs?.getBool(_webPhoneLayoutKey) ?? true,
@@ -287,6 +295,12 @@ class SettingsController extends Notifier<AppSettings> {
   Future<void> setAutoApproveCommands(bool value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_autoApproveKey, value);
+    if (value) {
+      final sig = await ModeSignature.sign('auto-approve', 'local', 'true');
+      if (sig != null) await prefs.setString(_autoApproveSigKey, sig);
+    } else {
+      await prefs.remove(_autoApproveSigKey);
+    }
     state = state.copyWith(autoApproveCommands: value);
   }
 

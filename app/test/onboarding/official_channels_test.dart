@@ -24,7 +24,7 @@ import 'local_optional_support.dart';
 import 'parallel_setup_support.dart';
 
 const _expectedLinks = [
-  ('official-channel-github', 'https://github.com/ccch1mneyyy/dsh-go'),
+  ('official-channel-github', 'https://github.com/langzhe001/dsh'),
   ('official-channel-website', 'https://go.chimneys.ai'),
   ('official-channel-bilibili', 'https://b23.tv/9WBns6Y'),
   ('official-channel-x', 'https://x.com/cccch1mneyyyy'),
@@ -259,7 +259,7 @@ void main() {
 
       expect(find.text('认准官方下载渠道'), findsOneWidget);
       expect(find.textContaining('盗版网站'), findsOneWidget);
-      expect(find.text('github.com/ccch1mneyyy/dsh-go'), findsOneWidget);
+      expect(find.text('github.com/langzhe001/dsh'), findsOneWidget);
       expect(find.text('go.chimneys.ai'), findsOneWidget);
       expect(find.text('ccchimneyyy'), findsOneWidget);
       expect(find.text('@cccch1mneyyyy'), findsOneWidget);

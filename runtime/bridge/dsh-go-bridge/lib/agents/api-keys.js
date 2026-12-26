@@ -12,7 +12,7 @@
 // live there under provider ids it owns (`dsh-go-<id>`), the rest of the file
 // is the user's. pi picks a model per session, so none is active.
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { AgentError } from './errors.js';
@@ -44,6 +44,9 @@ export function writeJson(file, data) {
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    // Credential-bearing files (pi models.json/auth.json, channel rows):
+    // pin 0600 explicitly so no umask or pre-existing mode widens it.
+    chmodSync(temporary, 0o600);
     renameSync(temporary, file);
   } catch {
     try { rmSync(temporary, { force: true }); } catch {}

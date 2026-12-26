@@ -38715,7 +38715,7 @@ class L10nZh extends L10n {
   String get workshopDisclosureUse => '仅在投稿、管理投稿和举报时附带，工坊只用来向 GitHub 核验身份，不会保存。';
 
   @override
-  String get workshopDisclosureKept => '凭据仅存于本机，同时记录你已同意上述两个地址；若任一地址变动会重新确认。';
+  String get workshopDisclosureKept => '凭据仅存于本机。同意只在本次运行内有效，下次打开会重新确认；任一地址变动也会重新确认。';
 
   @override
   String get workshopDisclosureStale => '地址刚刚有变化，请按现在显示的重新确认。';

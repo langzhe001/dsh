@@ -188,6 +188,20 @@ class PluginInstallsController extends Notifier<Map<String, PluginInstallJob>> {
       request: request,
       requestId: 'dsh-app-${DateTime.now().microsecondsSinceEpoch}-${_random.nextInt(1 << 32)}',
     );
+    // Defense in depth behind the index parser: a named registry must be
+    // https on a whitelisted host, and a git spec must point at a
+    // whitelisted forge, whoever built the request.
+    final registry = request.registry;
+    final gitSpec = request.spec.startsWith('git+') ? request.spec.substring(4).split('#').first : null;
+    if ((registry != null && !isAllowedMarketRegistry(registry)) ||
+        (gitSpec != null && !request.localArchive && !isAllowedMarketGitUrl(gitSpec))) {
+      final failed = job.copyWith(
+        phase: PluginInstallPhase.failed,
+        failure: const PluginFailure(PluginFailureKind.unsupported, '安装来源不在白名单', '该插件指定的注册表或 Git 来源域名不在允许列表内，已停止安装。'),
+      );
+      _put(failed);
+      return Future.value(failed);
+    }
     if (host == null || !host.canInstall || (request.localArchive && !host.isLocal)) {
       final failed = job.copyWith(
         phase: PluginInstallPhase.failed,

@@ -19,7 +19,9 @@
 library;
 
 /// GitHub repository the releases live in.
-const updateRepo = 'ccch1mneyyy/dsh-go';
+/// lz build: updates come from this fork's own releases
+/// (`v<version>-lz` tags, `dsh-<version>-arm64.apk` assets), not upstream.
+const updateRepo = 'langzhe001/dsh';
 
 /// `releases/latest` of the REST API: tag, notes, assets with sizes and
 /// SHA-256 digests. Unauthenticated: 60 requests per hour per IP.
@@ -130,7 +132,9 @@ class UpdateMirror {
           segments[4].startsWith('v') &&
           segments[4].length > 1;
       if (!tagged) return null;
-      return Uri.parse('$base${Uri.encodeComponent(segments[4].substring(1))}/${Uri.encodeComponent(segments[5])}');
+      var version = segments[4].substring(1);
+      if (version.endsWith('-lz')) version = version.substring(0, version.length - 3);
+      return Uri.parse('$base${Uri.encodeComponent(version)}/${Uri.encodeComponent(segments[5])}');
     }
     if (prefix == null) return url;
     return Uri.parse('$prefix$url');

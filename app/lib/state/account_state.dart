@@ -806,7 +806,14 @@ class AccountController extends Notifier<AccountState> {
   Future<void> _openBrowser(_Run run, String url) async {
     run.openedUrl = url;
     var uri = Uri.tryParse(url);
-    if (uri == null) return;
+    // Defense in depth behind the parse-time whitelist: never open an
+    // authorization page that is not https on platform.deepseek.com.
+    if (uri == null || !isDeepSeekPlatformUrl(url)) {
+      if (ref.mounted && identical(_run, run) && state.signingIn) {
+        _set(state.copyWith(browserHint: BrowserHint.notOpened));
+      }
+      return;
+    }
     if (_theme case final theme?) {
       // As DSH's own client does: Platform renders its login page in the app's palette.
       uri = uri.replace(

@@ -437,18 +437,41 @@ Future<void> _writeStatsCopy(_StatsCopy copy) async {
 }
 
 /// Fetches [url] with optional `If-None-Match` [etag].
+///
+/// Redirects are followed by hand (at most 5) with the market gate
+/// re-checked per hop; a gated market host may only redirect to https on
+/// another gated market host, never to an arbitrary host.
 Future<MarketStatsFile> fetchMarketStatsFile(Uri url, {String? etag}) async {
   if (await CommunityServicesGate.blocks(CommunityService.market, url)) {
     throw HttpException(communityGateMessage, uri: url);
   }
+  final gated = CommunityServicesGate.gatedHost(CommunityService.market, url.host);
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 10)
     ..userAgent = 'dsh-app';
   try {
-    final request = await client.getUrl(url);
-    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-    if (etag != null) request.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
-    final response = await request.close().timeout(const Duration(seconds: 15));
+    var current = url;
+    late HttpClientResponse response;
+    for (var hop = 0; ; hop++) {
+      final request = await client.getUrl(current);
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      if (etag != null && hop == 0) request.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
+      response = await request.close().timeout(const Duration(seconds: 15));
+      final location = response.headers.value(HttpHeaders.locationHeader);
+      if (!const {301, 302, 303, 307, 308}.contains(response.statusCode) || location == null) break;
+      await response.drain<void>();
+      if (hop >= 5) throw HttpException('too many redirects', uri: url);
+      final next = current.resolve(location);
+      if (await CommunityServicesGate.blocks(CommunityService.market, next)) {
+        throw HttpException(communityGateMessage, uri: next);
+      }
+      if (gated &&
+          (next.scheme != 'https' || !CommunityServicesGate.gatedHost(CommunityService.market, next.host))) {
+        throw HttpException('redirect outside market hosts', uri: next);
+      }
+      current = next;
+    }
     if (etag != null && response.statusCode == HttpStatus.notModified) {
       await response.drain<void>();
       return (text: null, etag: response.headers.value(HttpHeaders.etagHeader) ?? etag);

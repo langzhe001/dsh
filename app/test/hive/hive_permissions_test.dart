@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dsh_app/secrets/mode_signature.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hive_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
@@ -11,6 +12,7 @@ import 'package:dsh_app/state/settings_state.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_client/src/hive/node.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -140,11 +142,17 @@ void main() {
 
   test('defaults sync waits for loaded prefs (no empty wipe), includes dsh, and syncs per-host independently', () async {
     const pcHost = HostRef.ssh('pc');
+    // Bypass defaults persist only with the app's HMAC signature (key in
+    // secure storage); seed them the way the app itself writes them.
+    FlutterSecureStorage.setMockInitialValues({});
+    ModeSignature.resetForTest();
+    Future<String> signed(String key, String mode) async =>
+        jsonEncode({'mode': mode, 'modeSig': await ModeSignature.sign('agent-defaults', key, mode)});
     SharedPreferences.setMockInitialValues({
-      'agent_defaults.local.local.dsh': jsonEncode({'mode': 'bypassPermissions'}),
+      'agent_defaults.local.local.dsh': await signed('agent_defaults.local.local.dsh', 'bypassPermissions'),
       'agent_defaults.local.local.claude': jsonEncode({'mode': 'acceptEdits'}),
-      'agent_defaults.ssh.pc.claude': jsonEncode({'mode': 'bypassPermissions'}),
-      'agent_defaults.ssh.pc.codex': jsonEncode({'mode': 'full-access'}),
+      'agent_defaults.ssh.pc.claude': await signed('agent_defaults.ssh.pc.claude', 'bypassPermissions'),
+      'agent_defaults.ssh.pc.codex': await signed('agent_defaults.ssh.pc.codex', 'full-access'),
     });
 
     final phoneHost = _FakeHiveHost('phone', 'Phone', ['dsh', 'claude']);

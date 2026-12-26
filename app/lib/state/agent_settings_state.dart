@@ -15,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/l10n.dart';
+import '../secrets/mode_signature.dart';
 import 'agent_backend_state.dart';
 import 'hosts_state.dart';
 
@@ -198,9 +199,32 @@ String _defaultsKey(HostRef host, String backend) => 'agent_defaults.${host.kind
 /// session opening cannot wait for a provider to load).
 Future<AgentChatDefaults> readAgentChatDefaults(HostRef host, String backend) async {
   try {
-    final stored = (await SharedPreferences.getInstance()).getString(_defaultsKey(host, backend));
+    final key = _defaultsKey(host, backend);
+    final stored = (await SharedPreferences.getInstance()).getString(key);
     if (stored != null) {
-      final defaults = AgentChatDefaults.fromJson(jsonDecode(stored));
+      final decoded = jsonDecode(stored);
+      var defaults = AgentChatDefaults.fromJson(decoded);
+      // A bypass default is only honoured with the app's own signature
+      // (mode_signature.dart); unsigned or edited JSON asks again.
+      if (agentModeIsBypass(defaults.mode) &&
+          !await ModeSignature.verify(
+            'agent-defaults',
+            key,
+            defaults.mode!,
+            decoded is Map ? decoded['modeSig'] as String? : null,
+          )) {
+        defaults = AgentChatDefaults(
+          model: defaults.model,
+          effort: defaults.effort,
+          loaded: true,
+          learned: defaults.learned,
+          models: defaults.models,
+          modes: defaults.modes,
+          efforts: defaults.efforts,
+          images: defaults.images,
+          commands: defaults.commands,
+        );
+      }
       if (defaults.learned) return defaults;
       // A mode picked before any session keeps its place among the known ones.
       return AgentChatDefaults(mode: defaults.mode, modes: agentKnownModes(backend), loaded: true);
@@ -281,10 +305,13 @@ class AgentHostDefaultsController extends Notifier<AgentChatDefaults> {
   Future<void> _update(AgentChatDefaults Function(AgentChatDefaults) change) async {
     final next = change(await readAgentChatDefaults(_arg.host, _arg.backend));
     try {
-      await (await SharedPreferences.getInstance()).setString(
-        _defaultsKey(_arg.host, _arg.backend),
-        jsonEncode(next.toJson()),
-      );
+      final key = _defaultsKey(_arg.host, _arg.backend);
+      final json = next.toJson();
+      if (next.mode != null) {
+        final sig = await ModeSignature.sign('agent-defaults', key, next.mode!);
+        if (sig != null) json['modeSig'] = sig;
+      }
+      await (await SharedPreferences.getInstance()).setString(key, jsonEncode(json));
     } catch (_) {}
     if (ref.mounted) state = next;
   }

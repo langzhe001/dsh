@@ -2005,6 +2005,9 @@ export class AgentHub {
     await this.#gateway?.close().catch(() => {});
     await this.#peerServer?.close();
     await this.#peers?.rooms.dispose();
+    // Isolated ACP configs can carry channel headers; they are recreated at
+    // spawn (acp-env.js), so do not leave them on disk between runs.
+    if (this.#dataRoot) for (const id of ['acp:gemini', 'acp:opencode']) cleanChannelHome(this.#dataRoot, id);
     for (const uploads of this.#uncleanedUploads) this.#disposeUploads(uploads);
     await Promise.all([...this.#uncleaned].map(staged => staged.dispose()));
     const loaded = await this.#module?.catch(() => undefined);

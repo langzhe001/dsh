@@ -649,7 +649,7 @@ class MarketCard extends ConsumerWidget {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              PluginAvatar(name: plugin.name, title: title, icon: plugin.icon),
+              PluginAvatar(name: plugin.name, title: title, icon: plugin.icon, marketIcon: true),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -695,7 +695,7 @@ class MarketCard extends ConsumerWidget {
     }
 
     return ListPageRow(
-      leading: PluginAvatar(name: plugin.name, title: title, icon: plugin.icon),
+      leading: PluginAvatar(name: plugin.name, title: title, icon: plugin.icon, marketIcon: true),
       leadingWidth: 40,
       title: title,
       titleStyle: pluginRowTitle(context),

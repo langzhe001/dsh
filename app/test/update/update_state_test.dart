@@ -17,24 +17,24 @@ import 'support.dart';
 
 const _m1 = UpdateMirror(id: 'm1', label: 'mirror-one.example', prefix: 'https://mirror-one.example/');
 const _sources = UpdateSources(mirrors: [UpdateMirror.github, _m1]);
-const _api = 'https://api.github.com/repos/ccch1mneyyy/dsh-go/releases/latest';
-const _manifest = 'https://github.com/ccch1mneyyy/dsh-go/releases/latest/download/update.json';
-const _apkUrl = 'https://github.com/ccch1mneyyy/dsh-go/releases/download/v1.2.0/dsh-go-1.2.0-arm64.apk';
+const _api = 'https://api.github.com/repos/langzhe001/dsh/releases/latest';
+const _manifest = 'https://github.com/langzhe001/dsh/releases/latest/download/update.json';
+const _apkUrl = 'https://github.com/langzhe001/dsh/releases/download/v1.2.0-lz/dsh-1.2.0-arm64.apk';
 
 final _apk = utf8.encode('PK pretend this is DSH 1.2.0 for arm64');
 
 Map<String, Object?> _release({String version = '1.2.0', List<int>? apk, String? sha}) => {
   'schema': 1,
   'version': version,
-  'tag': 'v1.2.0',
+  'tag': 'v1.2.0-lz',
   'notes': '- 应用内更新',
   'assets': {
     'arm64': {
-      'name': 'dsh-go-1.2.0-arm64.apk',
+      'name': 'dsh-1.2.0-arm64.apk',
       'size': (apk ?? _apk).length,
       'sha256': sha ?? sha256.convert(apk ?? _apk).toString(),
     },
-    'x64': {'name': 'dsh-go-1.2.0-x64.apk', 'size': 99, 'sha256': '0' * 64},
+    'x64': {'name': 'dsh-1.2.0-x64.apk', 'size': 99, 'sha256': '0' * 64},
   },
 };
 
@@ -138,7 +138,7 @@ void main() {
       final state = c.read(appUpdateProvider);
       expect(state.check, UpdateCheckPhase.available);
       expect(state.latest!.version.name, '1.2.0');
-      expect(state.asset!.name, 'dsh-go-1.2.0-arm64.apk');
+      expect(state.asset!.name, 'dsh-1.2.0-arm64.apk');
       expect(http.urls, [_manifest, _api, m1]);
 
       now = now.add(const Duration(hours: 5));
@@ -282,7 +282,7 @@ void main() {
 
       await controller.startDownload();
       expect(c.read(appUpdateProvider).task, UpdateTaskPhase.ready);
-      expect(File('${dir.path}/dsh-go-1.2.0-arm64.apk').readAsBytesSync(), _apk);
+      expect(File('${dir.path}/dsh-1.2.0-arm64.apk').readAsBytesSync(), _apk);
 
       await controller.install();
       expect(c.read(appUpdateProvider).task, UpdateTaskPhase.needsPermission);

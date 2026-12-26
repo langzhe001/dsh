@@ -179,11 +179,92 @@ class _ProviderExtrasPageState extends ConsumerState<ProviderExtrasPage> {
       ),
     );
     if (ok != true || !mounted) return;
-    final channels = parseBatchImport(pasted.text);
-    if (channels.isEmpty) {
+    final parsed = parseBatchImport(pasted.text);
+    if (parsed.isEmpty) {
       setState(() => _batchReport = '没识别出渠道，请检查格式');
       return;
     }
+    // Destination preview before anything is saved or any key is sent:
+    // pasted import text can point a key at an arbitrary host, so every
+    // destination is listed in full and confirmed as a whole. Entries with
+    // an invalid Base URL (or embedded credentials) are shown and skipped.
+    bool validDestination(BatchChannel c) {
+      final uri = Uri.tryParse(c.baseUrl.trim());
+      return baseUrlError(c.baseUrl) == null && uri != null && uri.userInfo.isEmpty && c.key.trim().isNotEmpty;
+    }
+
+    final channels = [for (final c in parsed) if (validDestination(c)) c];
+    final skipped = [for (final c in parsed) if (!validDestination(c)) c];
+    if (channels.isEmpty) {
+      setState(() => _batchReport = '没有可导入的渠道：Base URL 无效或 Key 为空');
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('确认导入目的地'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '以下渠道将保存到本机；模型留空的会把对应 Key 发送到该域名拉取模型列表，'
+                '之后对话内容与 Key 也会发送到这些域名。请逐条核对域名是否为你信任的服务商。',
+              ),
+              const SizedBox(height: 12),
+              for (final channel in channels) ...[
+                Builder(
+                  builder: (context) {
+                    final uri = Uri.parse(channel.baseUrl.trim());
+                    final preset = presetOfBaseUrl(channel.baseUrl);
+                    final loopback = const {'127.0.0.1', 'localhost', '::1'}.contains(uri.host);
+                    final warnings = [
+                      if (uri.scheme != 'https' && !loopback) '明文 HTTP：Key 与对话内容不加密传输',
+                      if (preset == null && !loopback) '非已知服务商域名，请确认来源可信',
+                    ];
+                    final key = channel.key.trim();
+                    final masked = key.length <= 8
+                        ? '••••'
+                        : '${key.substring(0, 4)}••••${key.substring(key.length - 4)}';
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            channel.name.isEmpty ? (preset?.name ?? uri.host) : channel.name,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          SelectableText(channel.baseUrl.trim()),
+                          Text(
+                            '域名 ${uri.host} · Key $masked · '
+                            '${channel.models.isEmpty ? '模型自动拉取（Key 将发送到该域名）' : '模型 ${channel.models.join('、')}'}',
+                          ),
+                          for (final warning in warnings)
+                            Text(warning, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
+              if (skipped.isNotEmpty)
+                Text(
+                  '将跳过 ${skipped.length} 条无效条目（Base URL 无效、含凭据或 Key 为空）：'
+                  '${skipped.map((c) => c.name.isEmpty ? c.baseUrl : c.name).join('、')}',
+                  style: TextStyle(color: Theme.of(dialog).colorScheme.error),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(dialog, true), child: Text('确认导入 ${channels.length} 个')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
     var done = 0;
     final failed = <String>[];
     for (final channel in channels) {

@@ -15,6 +15,42 @@ data class SafResolved(
     val poolObject: Boolean = false,
 )
 
+/** Shared by the SAF resolver and the native host-path adapter. */
+internal object SafCredentialPaths {
+    /**
+     * Plaintext credential material inside the rootfs never crosses SAF, even
+     * in rootfs maintenance mode: that mode repairs system libraries and
+     * config, while keys and tokens are re-entered in the app instead of
+     * being readable by every file manager the user once authorized.
+     * Prefix matches cover atomic-write temp and lock siblings.
+     */
+    fun isCredentialPath(parts: List<String>): Boolean {
+        if (parts.size < 3 || parts[0] != "root") return false
+        val rest = parts.drop(1)
+        fun named(index: Int, vararg names: String): Boolean =
+            rest.getOrNull(index)?.let { segment -> names.any { segment == it || segment.startsWith("$it.") } } == true
+        // The engine's own credential store.
+        if (rest[0] == ".dsh" && named(1, ".credentials.yaml")) return true
+        // CLI sign-in / key files the agents keep under the guest home.
+        if (rest[0] == ".pi" && rest.getOrNull(1) == "agent" && named(2, "models.json", "auth.json")) return true
+        if (rest[0] == ".claude" && named(1, ".credentials.json")) return true
+        if (rest[0] == ".codex" && named(1, "auth.json")) return true
+        // The agent host's data root: signing key, signed permission modes,
+        // channel rows (headers/extra env), host token, isolated channel
+        // homes, gateway/remote/peer identities.
+        if (rest.size > 3 && rest.subList(0, 3) == listOf(".dsh", "dsh-go", "agents")) {
+            val tail = rest.drop(3)
+            if (tail[0] in setOf("channel-homes", "gateway", "remote", "peers")) return true
+            fun tailNamed(index: Int, vararg names: String): Boolean =
+                tail.getOrNull(index)?.let { segment -> names.any { segment == it || segment.startsWith("$it.") } } == true
+            if (tailNamed(0, ".mode-hmac-key", "session-modes.json", "model-channels.json", "host.json")) return true
+            if (tail[0] == "hive" && tailNamed(1, "defaults.json")) return true
+        }
+        return false
+    }
+
+}
+
 /** Interprets links in the guest namespace. Callers must pin directories before host I/O. */
 class SafPathResolver(
     rootfs: File,
@@ -237,7 +273,8 @@ class SafPathResolver(
     private fun guest(parts: List<String>): String = "/" + parts.joinToString("/")
     private fun guestSegments(path: String): List<String> = path.split('/').filter { it.isNotEmpty() }
     private fun isPoolPath(parts: List<String>): Boolean = parts.size >= 2 && parts[0] == "root" && parts[1] == ".l2s"
-    private fun blocked(parts: List<String>): Boolean = parts.firstOrNull() in HIDDEN_ROOTS || isPoolPath(parts)
+    private fun blocked(parts: List<String>): Boolean =
+        parts.firstOrNull() in HIDDEN_ROOTS || isPoolPath(parts) || SafCredentialPaths.isCredentialPath(parts)
 
     companion object {
         private val HIDDEN_ROOTS = setOf("proc", "sys", "dev", "sdcard", "storage")

@@ -126,18 +126,42 @@ typedef MarketFile = ({String? text, String? etag});
 typedef MarketFileFetcher = Future<MarketFile> Function(Uri url, {String? etag});
 
 /// GETs [url], with `If-None-Match: [etag]` when given.
+///
+/// Redirects are followed by hand (at most 5): a market host must not be
+/// able to bounce the request to an arbitrary host — when the first URL is
+/// a gated market host, every hop must stay https on a gated market host,
+/// and each hop re-checks the market switch.
 Future<MarketFile> fetchMarketFile(Uri url, {String? etag}) async {
   if (await CommunityServicesGate.blocks(CommunityService.market, url)) {
     throw const MarketFetchException(communityGateMessage);
   }
+  final gated = CommunityServicesGate.gatedHost(CommunityService.market, url.host);
   final http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
     ..userAgent = 'dsh-app';
   try {
-    final request = await http.getUrl(url);
-    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-    if (etag != null) request.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
-    final response = await request.close().timeout(const Duration(seconds: 30));
+    var current = url;
+    late HttpClientResponse response;
+    for (var hop = 0; ; hop++) {
+      final request = await http.getUrl(current);
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      if (etag != null && hop == 0) request.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
+      response = await request.close().timeout(const Duration(seconds: 30));
+      final location = response.headers.value(HttpHeaders.locationHeader);
+      if (!const {301, 302, 303, 307, 308}.contains(response.statusCode) || location == null) break;
+      await response.drain<void>();
+      if (hop >= 5) throw MarketFetchException(appL10n.stateMarketUnreachable);
+      final next = current.resolve(location);
+      if (await CommunityServicesGate.blocks(CommunityService.market, next)) {
+        throw const MarketFetchException(communityGateMessage);
+      }
+      if (gated &&
+          (next.scheme != 'https' || !CommunityServicesGate.gatedHost(CommunityService.market, next.host))) {
+        throw MarketFetchException(appL10n.stateMarketUnreachable);
+      }
+      current = next;
+    }
     if (etag != null && response.statusCode == HttpStatus.notModified) {
       await response.drain<void>();
       return (text: null, etag: etag);
@@ -760,7 +784,9 @@ PluginInstallRequest marketInstallRequest(MarketEntry entry, {bool replace = fal
   final plugin = entry.plugin;
   final latest = plugin.latest;
   final target = latest.installTarget(plugin.name);
-  final integrity = latest.source is MarketNpmSource ? entry.listing?.integrity : null;
+  // A pinned hash from either the official sidecar or the index itself is
+  // verified against the registry before anything is removed or installed.
+  final integrity = latest.source is MarketNpmSource ? (entry.listing?.integrity ?? latest.integrity) : null;
   return PluginInstallRequest(
     name: plugin.name,
     spec: target.spec,
