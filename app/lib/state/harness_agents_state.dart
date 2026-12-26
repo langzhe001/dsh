@@ -27,6 +27,18 @@ class HarnessAgent {
   final String diaryMemory;
   final String projectMemory;
 
+  /// Identity + memory as one instruction block for the engine; '' when empty.
+  String get promptBlock {
+    final parts = <String>[
+      if (instructions.trim().isNotEmpty) '【身份指令】\n${instructions.trim()}',
+      if (longTermMemory.trim().isNotEmpty) '【长期记忆】\n${longTermMemory.trim()}',
+      if (diaryMemory.trim().isNotEmpty) '【日记记忆】\n${diaryMemory.trim()}',
+      if (projectMemory.trim().isNotEmpty) '【项目指令】\n${projectMemory.trim()}',
+    ];
+    if (parts.isEmpty) return '';
+    return '以下是当前智能体「$name」的身份指令与记忆，以此为准（与此前注入冲突时以本块为准）：\n\n${parts.join('\n\n')}';
+  }
+
   HarnessAgent copyWith({
     String? name,
     String? instructions,
@@ -80,9 +92,12 @@ const _agentsKey = 'harness_agents';
 const _currentKey = 'harness_agent_current';
 
 class HarnessAgentsNotifier extends Notifier<HarnessAgents> {
+  Future<void>? _ready;
+  Future<void> get ready => _ready ??= Future.value();
+
   @override
   HarnessAgents build() {
-    _load();
+    _ready = _load();
     return const HarnessAgents(
       agents: [HarnessAgent(id: 'main', name: '主智能体')],
       currentId: 'main',

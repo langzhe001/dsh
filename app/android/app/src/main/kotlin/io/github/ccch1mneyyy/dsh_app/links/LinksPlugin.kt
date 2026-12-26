@@ -98,13 +98,22 @@ class LinksPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                 val data = intent.data ?: return false
                 when (data.scheme?.lowercase()) {
                     SCHEME, "https", "http" -> deliver(mapOf("uri" to data.toString()))
-                    "content", "file" -> copyThenDeliver(data)
+                    "content" -> if (readable(data)) copyThenDeliver(data) else return false
                     else -> return false
                 }
                 return true
             }
             else -> return false
         }
+    }
+
+    /** Another app's `content:` URI only; `file:` and our own providers are refused
+     *  so another app cannot make us copy private files into a draft. */
+    private fun readable(uri: Uri): Boolean {
+        if (uri.scheme?.lowercase() != "content") return false
+        val authority = uri.authority ?: return false
+        val own = context.packageName
+        return authority.split(';').none { it == own || it.startsWith("$own.") }
     }
 
     // Files

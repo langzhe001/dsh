@@ -64,7 +64,7 @@ function closeUdp(udp) {
   }
 }
 
-const refused = failure => failure instanceof GatewayError && ['unknown', 'expired', 'version'].includes(failure.code);
+const refused = failure => failure instanceof GatewayError && ['unknown', 'expired', 'version', 'pending-approval'].includes(failure.code);
 
 /**
  * The dialling side: `identity` {privateKey, publicKey}, the host's `hostKey` (public, Buffer), tried
@@ -194,6 +194,7 @@ export class Gateway extends EventEmitter {
   #devices = new Map(); // id -> { id, publicKey, name, platform, kind, lastSeen, addresses?, relay?, relayToken?, dial? }
   #connections = new Map(); // id -> { wire, dialed, path, iceServers }
   #pending = new Set();
+  #pendingPairings = new Map(); // id -> { device, expires } awaiting local approval
   #pairing = null;
   #pairTimer;
   #server;
@@ -321,6 +322,7 @@ export class Gateway extends EventEmitter {
       v: 1, id: this.id, name: this.name, listening: this.#server?.listening ?? false, port: this.#server?.address()?.port ?? null, addresses, firewall: this.#firewall,
       relay: this.#relayState(),
       pairing: pairing?.link && pairing.expires > Date.now() ? { link: this.#buildPairingLink(pairing.secret, addresses), expires: pairing.expires } : null,
+      pendingPairings: [...this.#pendingPairings.values()].filter(p => p.expires > Date.now()).map(({ device, expires }) => ({ id: device.id, name: device.name, platform: device.platform, kind: device.kind, expires })),
       devices: [...this.#devices.values()].map(({ id, name, platform, kind, lastSeen }) => {
         const connection = this.#connections.get(id);
         const online = connection !== undefined;
@@ -563,6 +565,20 @@ export class Gateway extends EventEmitter {
     this.#changedSoon();
   }
 
+  approvePairing(id) {
+    const pending = this.#pendingPairings.get(id);
+    if (!pending || pending.expires <= Date.now()) throw new GatewayError('not-found', 'no such pending pairing');
+    this.#pendingPairings.delete(id);
+    this.#add(pending.device);
+    return this.state();
+  }
+
+  rejectPairing(id) {
+    if (!this.#pendingPairings.delete(id)) throw new GatewayError('not-found', 'no such pending pairing');
+    this.#changedSoon();
+    return this.state();
+  }
+
   remove(id) {
     const device = this.#devices.get(id);
     if (!device) throw new GatewayError('not-found', 'no such device');
@@ -639,7 +655,10 @@ export class Gateway extends EventEmitter {
       if (hello.pair === undefined) return { body: { v: 1, error: 'unknown' } };
       if (!paired) return { body: { v: 1, error: 'expired' } };
       device = { id, publicKey: publicKey.toString('base64url'), name: text(hello.name, 64) || 'device', platform: text(hello.platform, 32), kind: hello.kind === 'computer' ? 'computer' : 'app', lastSeen: Date.now() };
-      this.#add(device);
+      // New device: secret alone is not enough; a person at this host must approve.
+      this.#pendingPairings.set(id, { device, expires: Date.now() + this.pairingMs });
+      this.#changedSoon();
+      return { body: { v: 1, error: 'pending-approval' } };
     }
     const body = { v: 1, name: this.name, id: this.id, platform: process.platform, version: this.version, token: this.token() };
     if (this.#p2pEnabled()) {
@@ -855,7 +874,10 @@ export class Gateway extends EventEmitter {
     const effectiveToken = relayToken !== undefined
       ? (typeof relayToken === 'string' && relayToken ? relayToken : undefined)
       : (relay && cfg.url === relay ? cfg.token ?? undefined : undefined);
-    const { wire, reply, path, iceServers } = await dialGateway({
+    let dialed;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        dialed = await dialGateway({
       addresses,
       relay,
       relayToken: effectiveToken,
@@ -866,8 +888,15 @@ export class Gateway extends EventEmitter {
       relayTimeoutMs: this.relayTimeoutMs,
       rtcFactory: this.#rtcFactory,
       env: this.#env,
-      hello: { name: this.name, platform: process.platform, kind: 'computer', pair: secret },
-    });
+          hello: { name: this.name, platform: process.platform, kind: 'computer', pair: attempt === 0 ? secret : undefined },
+        });
+        break;
+      } catch (failure) {
+        if (failure?.code !== 'pending-approval' || attempt >= 40) throw failure;
+        await new Promise(resolve => setTimeout(resolve, 3000));
+      }
+    }
+    const { wire, reply, path, iceServers } = dialed;
     const id = fingerprint(hostKey);
     const device = this.#devices.get(id) ?? { id, publicKey };
     Object.assign(device, {
@@ -1002,6 +1031,8 @@ export class Gateway extends EventEmitter {
       if (action === 'join') return send(res, 200, await this.join(link, { relayToken }));
       if (action === 'rename') return send(res, 200, this.rename(name));
       if (action === 'remove') return send(res, 200, this.remove(id));
+      if (action === 'approve-pairing') return send(res, 200, this.approvePairing(id));
+      if (action === 'reject-pairing') return send(res, 200, this.rejectPairing(id));
       if (action === 'firewall') return send(res, 200, await this.refreshFirewall());
       if (action === 'relay') return send(res, 200, this.configureRelay({ enabled, url: relayUrl, token }));
     } catch (failure) {

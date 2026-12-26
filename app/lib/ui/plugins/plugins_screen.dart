@@ -169,8 +169,10 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
       final job = await runPluginInstall(
         context,
         PluginInstallRequest(name: staged.name, spec: spec, localArchive: true),
+        alreadyConfirmed: true,
       );
       keep =
+          job != null &&
           job.request.spec == spec &&
           (job.result?.succeeded == true ||
               job.result?.bundle != null ||

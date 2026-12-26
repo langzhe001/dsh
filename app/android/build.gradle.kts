@@ -6,8 +6,12 @@ allprojects {
         }
         google()
         mavenCentral()
-        // libadb-android (不打扰模式 self-ADB path) is published on JitPack only.
-        maven { url = uri("https://jitpack.io") }
+        // libadb-android (self-ADB self-update path) is on JitPack only; keep
+        // JitPack exclusive to its group so nothing else resolves from there.
+        exclusiveContent {
+            forRepository { maven { url = uri("https://jitpack.io") } }
+            filter { includeGroup("com.github.MuntashirAkon") }
+        }
     }
 }
 

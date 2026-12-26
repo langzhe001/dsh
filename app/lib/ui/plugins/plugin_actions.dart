@@ -24,7 +24,26 @@ import '../common/undo_notice_window.dart';
 /// Queues [request] on the active host and reports the outcome: a toast for
 /// 「已安装」, a restart offer for `restart-required` or an update, the reason
 /// otherwise.
-Future<PluginInstallJob> runPluginInstall(BuildContext context, PluginInstallRequest request) async {
+Future<PluginInstallJob?> runPluginInstall(
+  BuildContext context,
+  PluginInstallRequest request, {
+  bool alreadyConfirmed = false,
+}) async {
+  if (!alreadyConfirmed) {
+    final name = request.title ?? request.name;
+    final ok = await showAppDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('安装插件？'),
+        content: Text('插件「$name」安装后以完整权限运行（可读写文件、联网、执行命令）。仅安装你审查过的插件。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('安装')),
+        ],
+      ),
+    );
+    if (ok != true || !context.mounted) return null;
+  }
   final l10n = context.l10n;
   final container = ProviderScope.containerOf(context, listen: false);
   final messenger = ScaffoldMessenger.maybeOf(context);
@@ -70,7 +89,7 @@ Future<PluginInstallJob?> installMarketEntry(BuildContext context, MarketEntry e
   if (marketNeedsApp(entry, container.read(appVersionProvider)) != null) return null;
   if (!await confirmMarketRisk(context, entry) || !context.mounted) return null;
   if (!identical(container.read(pluginHostProvider), host)) return null;
-  return runPluginInstall(context, marketInstallRequest(entry));
+  return runPluginInstall(context, marketInstallRequest(entry), alreadyConfirmed: true);
 }
 
 /// Replaces the installed copy with [entry]'s pinned version: the risk first
@@ -89,7 +108,7 @@ Future<void> updateMarketEntry(BuildContext context, MarketEntry entry, {String?
     to: entry.plugin.latest.version,
   );
   if (ok && context.mounted && identical(container.read(pluginHostProvider), host)) {
-    await runPluginInstall(context, marketInstallRequest(entry, replace: true));
+    await runPluginInstall(context, marketInstallRequest(entry, replace: true), alreadyConfirmed: true);
   }
 }
 
@@ -294,7 +313,7 @@ Future<void> approveBuildsAndRetry(BuildContext context, PluginInstallJob job) a
           container.read(pluginListViewProvider).readOnly)) {
     return;
   }
-  unawaited(runPluginInstall(context, job.request.withApprovedBuilds(builds)));
+  unawaited(runPluginInstall(context, job.request.withApprovedBuilds(builds), alreadyConfirmed: true));
 }
 
 /// Confirms an update (remove, then install): a failed install leaves the

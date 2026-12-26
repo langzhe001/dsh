@@ -113,7 +113,7 @@ class _OfficialConnectorsCardState extends ConsumerState<OfficialConnectorsCard>
     );
     try {
       final job = await runPluginInstall(context, request);
-      if (mounted && job.phase == PluginInstallPhase.succeeded && !job.needsRestart) {
+      if (mounted && job != null && job.phase == PluginInstallPhase.succeeded && !job.needsRestart) {
         unawaited(_offerConnect(connector.packageName));
       }
     } on StateError {

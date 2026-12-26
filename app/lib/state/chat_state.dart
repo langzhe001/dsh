@@ -14,6 +14,7 @@ import '../usage/usage_stats.dart';
 import 'attachments.dart';
 import 'chat_error_text.dart';
 import 'connection_state.dart';
+import 'harness_agents_state.dart';
 import 'hosts_state.dart';
 import 'models_state.dart';
 import 'notify_state.dart' show appForegroundProvider, callChatProvider, chatAlertsProvider;
@@ -522,6 +523,7 @@ class ChatController extends Notifier<ChatState> {
   int? _conversationContinuation;
   Object? _historyRead;
   List<PendingPrompt> _pending = const [];
+  String? _injectedAgentBlock;
 
   /// When this device first saw each inbox item it did not send: a waiting
   /// prompt keeps one time across publishes (and so stays equal).
@@ -1832,6 +1834,10 @@ class ChatController extends Notifier<ChatState> {
     bool Function()? deliveryAllowed,
   }) async {
     final client = operation.client;
+    await ref.read(harnessAgentsProvider.notifier).ready;
+    final agentBlock = ref.read(harnessAgentsProvider).current?.promptBlock ?? '';
+    final injectBlock = agentBlock.isNotEmpty && agentBlock != _injectedAgentBlock;
+    final wireText = injectBlock ? (text.isEmpty ? agentBlock : '$agentBlock\n\n---\n\n$text') : text;
     final images = [
       for (final a in attachments)
         if (a.isImage) PromptImage.fromBytes(a.bytes, mediaType: a.mediaType!, name: a.name),
@@ -1843,8 +1849,8 @@ class ChatController extends Notifier<ChatState> {
       }
       final paths = files.paths.map((path) => '- ${jsonEncode(path)}').join('\n');
       final content = paths.isEmpty
-          ? text
-          : [if (text.isNotEmpty) text, '${appL10n.stateWorkspaceFilesHint}\n$paths'].join('\n\n');
+          ? wireText
+          : [if (wireText.isNotEmpty) wireText, '${appL10n.stateWorkspaceFilesHint}\n$paths'].join('\n\n');
       return client.prompt(
         sessionId,
         content,
@@ -1859,6 +1865,7 @@ class ChatController extends Notifier<ChatState> {
 
     try {
       await prompt(images, staged);
+      if (injectBlock) _injectedAgentBlock = agentBlock;
       return null;
     } on DshRemoteException catch (e) {
       if (images.isEmpty || !_imagesRefused(e) || !client.supportsFileUpload) {
@@ -1870,6 +1877,7 @@ class ChatController extends Notifier<ChatState> {
         receipts: [...staged.receipts, ...uploaded.receipts],
         paths: [...staged.paths, ...uploaded.paths],
       ));
+      if (injectBlock) _injectedAgentBlock = agentBlock;
       return appL10n.stateChatTextOnlyModel;
     }
   }

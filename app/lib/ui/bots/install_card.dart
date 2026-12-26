@@ -38,7 +38,7 @@ class DsBotInstallCard extends ConsumerWidget {
       context,
       PluginInstallRequest(name: dsBotPackage, spec: dsBotPackage, title: 'DS Bot', replaceInstalled: _update),
     );
-    if (job.phase == PluginInstallPhase.succeeded && !job.needsRestart) hub.retry();
+    if (job != null && job.phase == PluginInstallPhase.succeeded && !job.needsRestart) hub.retry();
   }
 
   @override
