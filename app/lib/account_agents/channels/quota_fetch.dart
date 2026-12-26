@@ -137,9 +137,12 @@ abstract final class QuotaFetch {
   }) {
     final running = _inFlight[account.id];
     if (running != null) return running;
+    if (!AntiBanPolicy.beginQuotaFetch(account.id)) {
+      return Future.error(StateError('额度抓取同账号并发拒绝'));
+    }
     final future = _syncQuota(store, account, transport: transport, nowMs: nowMs);
     _inFlight[account.id] = future;
-    return future.whenComplete(() => _inFlight.remove(account.id));
+    return future.whenComplete(() { _inFlight.remove(account.id); AntiBanPolicy.endQuotaFetch(account.id); });
   }
 
   static Future<void> _clearQuota(AccountStore store, AccountRecord stored, int now) async {
@@ -203,11 +206,16 @@ abstract final class QuotaFetch {
       rethrow;
     }
     _lastFetchMs[stored.id] = now;
-    // 完成复查:门/auth/冷却/隔离中途变化则不落盘旧结果。
-    AccountChannelGate.require(stored.channel);
+    // 完成复查:门/auth/冷却/隔离中途变化则不落盘旧结果并清旧额度。
+    if (!AccountChannelGate.allows(stored.channel)) {
+      await _clearQuota(store, stored, now);
+      throw StateError('额度抓取期间渠道门关闭,结果丢弃已清额度');
+    }
     final fresh = (await store.list()).where((a) => a.id == stored.id).firstOrNull;
     if (fresh == null ||
-        fresh.needsAuth ||
+        fresh.needsAuth || !fresh.enabled || fresh.hasProxy ||
+        fresh.authSource != AuthSource.verified || !fresh.authCookieExact ||
+        fresh.busyUntilMs > DateTime.now().millisecondsSinceEpoch ||
         !fresh.authenticated ||
         fresh.cooldownUntilMs > DateTime.now().millisecondsSinceEpoch ||
         AntiBanPolicy.isQuarantined(stored.channel)) {

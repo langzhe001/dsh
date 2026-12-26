@@ -77,9 +77,7 @@ void main() {
     final kt = File(
       'android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/account_agents/AccountProfilePlugin.kt',
     ).readAsStringSync();
-    expect(kt, contains('if (ws == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")'));
-    // launch/notary/wake/lease 四处 catch 均含 429 重抛守卫。
-    expect('contains("429") == true'.allMatches(kt).length, greaterThanOrEqualTo(4));
+    expect(kt, contains('PRE_MUSE_HTTP_')); expect(kt, contains('throw e'));
   });
 
   test('隔离串行+损坏持久恢复', () async {

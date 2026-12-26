@@ -143,12 +143,11 @@ class MuseStreamAccumulator {
     }
     // payload 错误码字段(code/error_code/type)同样参与分类:
     // 事件名无 error 时 rate_limited/account_disabled 不得漏判。
+    final nested = payload['error'] is Map ? (payload['error'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
     final errCode = [
-      _str(payload['code']),
-      _str(payload['error_code']),
-      _str(payload['errorCode']),
-      _str(ev['code']),
-      _str(ev['error_code']),
+      _str(payload['code']), _str(payload['error_code']), _str(payload['errorCode']),
+      _str(ev['code']), _str(ev['error_code']), _str(nested['code']), _str(nested['message']),
+      _str(payload['message']), '${payload['status'] ?? ''}', '${nested['status'] ?? ''}',
     ].where((e) => e.isNotEmpty).join(' ');
     final errHint = '$low ${errCode.toLowerCase()}';
     if (errHint.contains('error') ||
@@ -273,6 +272,11 @@ abstract final class MuseSender {
       acc.pushLine(line);
     }
     final approvalId = acc.approvalId ?? firstMuseApprovalId(result.approvalJson);
+    if (acc.errorMsg != null && ChannelFlow.classifyNativeError(acc.errorMsg!) != ChannelErrorKind.network) {
+      throw MuseSendException(acc.errorMsg!, outcome: TurnOutcome.submitted,
+          kind: ChannelFlow.classifyNativeError(acc.errorMsg!), partialText: acc.text,
+          needsApproval: acc.approvalSignal || approvalId != null, approvalId: approvalId);
+    }
     if (acc.approvalSignal || approvalId != null) {
       // 审批 sentinel:已提交待人工审批,永不自动批准、不重发。
       throw MuseSendException(

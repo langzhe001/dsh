@@ -361,7 +361,10 @@ abstract final class ChannelFlow {
     Object? originalError,
   }) async {
     if (kind == ChannelErrorKind.network || kind == ChannelErrorKind.unknown) return;
-    final token = await AntiBanPolicy.quarantineChannel(account.channel);
+    String? token;
+    try { token = await AntiBanPolicy.quarantineChannel(account.channel); } catch (_) {
+      // 隔离落盘失败内存隔离已保留;仍尝试停号落盘,不掩盖原错误/partial。
+    }
     try {
       final now = DateTime.now().millisecondsSinceEpoch;
       await switch (kind) {
@@ -372,10 +375,12 @@ abstract final class ChannelFlow {
         ChannelErrorKind.riskControl => store.recordRiskHit(account, now),
         _ => Future.value(account),
       };
-    } catch (persistError) {
-      throw StateError('停号落盘失败(fail-closed,渠道已持久隔离):$persistError;原错误:$originalError');
+    } catch (_) {
+      return; // 隔离保留 fail-closed,原异常(含 partial/审批)由调用方重抛
     }
-    await AntiBanPolicy.clearQuarantine(account.channel, token);
+    if (token != null) {
+      try { await AntiBanPolicy.clearQuarantine(account.channel, token); } catch (_) {}
+    }
   }
 
   static bool shouldCooldown(ChannelErrorKind kind) =>

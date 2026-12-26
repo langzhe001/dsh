@@ -156,7 +156,7 @@ abstract final class HarkSender {
         // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
         if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) {
           throw HarkSendException(e.message, outcome: e.outcome, kind: e.kind,
-              partialText: e.partialText.isNotEmpty ? e.partialText : _replyText(messages, beforeIds, beforeText, responseId));
+              partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId));
         }
       }
       final text = _replyText(messages, beforeIds, beforeText, responseId);
@@ -169,7 +169,7 @@ abstract final class HarkSender {
       await Future<void>.delayed(pollInterval);
     }
     throw HarkSendException('Hark 回复轮询超时(已提交,不重发)',
-        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText);
+        outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network, partialText: lastText.isNotEmpty ? lastText : _partialText(messages, beforeIds, responseId));
   }
 
   static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
@@ -288,7 +288,10 @@ abstract final class HarkSender {
     final content = (prev != null && prev.content.startsWith(incoming) && prev.content.length > incoming.length)
         ? prev.content
         : incoming;
-    final msg = _Msg(m['role']?.toString() ?? prev?.role ?? '', content, m['isStreaming'] == true);
+    final stale = prev != null && prev.content.startsWith(incoming) && prev.content.length > incoming.length;
+    final roleIn = m['role']?.toString() ?? '';
+    final msg = _Msg(roleIn.isNotEmpty ? roleIn : (prev?.role ?? ''), content,
+        stale ? prev.streaming : (m['isStreaming'] == true));
     if (prev != null) {
       msg.lastDelta = prev.lastDelta;
       msg.seenPatches.addAll(prev.seenPatches);
@@ -349,6 +352,15 @@ abstract final class HarkSender {
           }
         }
     }
+  }
+
+  static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId) {
+    final d = messages[responseId];
+    if (d != null && d.content.trim().isNotEmpty) return d.content.trim();
+    for (final e in messages.entries) {
+      if (!beforeIds.contains(e.key) && e.value.content.trim().isNotEmpty) return e.value.content.trim();
+    }
+    return '';
   }
 
   static String _replyText(

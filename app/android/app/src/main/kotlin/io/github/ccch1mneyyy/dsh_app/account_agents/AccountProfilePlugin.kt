@@ -519,15 +519,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (botId.isEmpty()) {
             botId = try {
                 val (ls, lt) = xiaodouPost(cookie, "/alice/user/launch/core?aid=$XIAODOU_AID", "{}", "application/json", 15000)
-                if (ls == 429) throw IllegalStateException("PRE_XIAODOU_HTTP_429")
-                if (ls in 200..299) {
-                    org.json.JSONObject(lt).optJSONObject("data")?.optString("assistant_bot_id")?.trim()
-                        ?.takeIf { it.isNotEmpty() } ?: XIAODOU_DEFAULT_BOT_ID
-                } else XIAODOU_DEFAULT_BOT_ID
+                if (ls !in 200..299) throw IllegalStateException("PRE_XIAODOU_HTTP_$ls")
+                org.json.JSONObject(lt).optJSONObject("data")?.optString("assistant_bot_id")?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: XIAODOU_DEFAULT_BOT_ID
             } catch (e: Exception) {
                 // 429/登录失效不得吞掉冒充默认 bot 继续发送撞风控。
-                if (e.message?.contains("429") == true || e.message?.contains("NEEDS_AUTH") == true) throw e
-                XIAODOU_DEFAULT_BOT_ID
+                throw e // launch 失败停,不回退默认 bot 续发
             }
         }
         return org.json.JSONObject()
@@ -1502,6 +1499,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             try {
                 // 1) auth/check
                 val (authStatus, authBody) = musePost(cookie, "/api/auth/check", "{}", 15000, userAgent)
+                if (authStatus !in 200..299 && authStatus != 401 && authStatus != 403) throw IllegalStateException("PRE_MUSE_HTTP_$authStatus")
                 if (authStatus == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
                 if (authStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
                 if (authStatus == 403) {
@@ -1525,24 +1523,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (round % 3 == 0) {
                         try {
                             val (ws, _) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
-                            if (ws == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
-                            if (ws == 401 || ws == 403) throw IllegalStateException("MUSE_NEEDS_AUTH")
-                        } catch (e: Exception) {
-                            if (e.message?.contains("429") == true || e.message?.contains("NEEDS_AUTH") == true) throw e
-                        }
+                            if (ws !in 200..299) throw IllegalStateException(if (ws == 401 || ws == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ws")
+                        } catch (e: Exception) { throw e }
                     }
                     for (vmType in listOf("standard", "hatch_vm")) {
                         val stepRem = deadline - System.currentTimeMillis()
                         if (stepRem < 2000) break
                         val (st, body) = try {
                             musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent))
-                        } catch (e: Exception) {
-                            if (e.message?.contains("429") == true || e.message?.contains("NEEDS_AUTH") == true) throw e
-                            continue
-                        }
-                        if (st == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
-                        if (st == 401 || st == 403) throw IllegalStateException("MUSE_NEEDS_AUTH")
-                        if (st !in 200..299) continue
+                        } catch (e: Exception) { throw e }
+                        if (st !in 200..299) throw IllegalStateException(if (st == 401 || st == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$st")
                         val v = try { org.json.JSONObject(body) } catch (e: Exception) { continue }
                         val status = v.optString("status")
                         val gw = v.optString("gatewayUrl")
@@ -1587,15 +1577,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     try {
                         val notaryBody = org.json.JSONObject().put("vmName", vmName).toString()
                         val (ns, nb) = musePost(cookie, "/api/hatch/noise-notary-token", notaryBody, 15000, userAgent)
-                        if (ns == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
+                        if (ns !in 200..299) throw IllegalStateException(if (ns == 401 || ns == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ns")
                         if (ns in 200..299) {
                             val nv = org.json.JSONObject(nb)
                             notaryToken = nv.optString("notaryToken").ifEmpty { nv.optString("notary_token") }
                                 .ifEmpty { null }
                         }
-                    } catch (e: Exception) {
-                        if (e.message?.contains("429") == true) throw e
-                    }
+                    } catch (e: Exception) { throw e }
                 }
                 if (notaryToken?.startsWith("delegation.") == true) {
                     throw IllegalStateException("PRE_CVM_DELEGATION")
@@ -1915,12 +1903,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         handler.post {
             var done = false
             var submitted = false
+            var domPartial = ""
             val wv = WebView(appContext)
             fun finish(value: String?, error: String?) {
                 if (done) return
                 done = true
                 try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
-                if (error != null) result.error(error, error, null) else result.success(value ?: "")
+                if (error != null) result.error(error, error, domPartial.take(20000)) else result.success(value ?: "")
             }
             try {
                 WebViewCompat.setProfile(wv, profileId)
@@ -2056,7 +2045,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                         } else {
                             stable = 0
-                            lastText = fresh
+                            lastText = fresh; domPartial = fresh
                         }
                         handler.postDelayed({ tick() }, 900)
                     }

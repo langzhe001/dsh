@@ -662,7 +662,7 @@ final class AccountStore {
         all.any((a) => a.channel == stored.channel && (a.cooldownUntilMs > nowMs || a.needsAuth)) ||
         all.any((a) => a.id != stored.id && a.profileId == stored.profileId) ||
         !stored.enabled || stored.riskAcknowledgedMs <= 0 || !stored.authenticated || stored.needsAuth ||
-        stored.hasProxy || stored.busyUntilMs > nowMs ||
+        stored.hasProxy || stored.busyUntilMs > nowMs || AntiBanPolicy.isQuotaBusy(stored.id) ||
         stored.quotaUsedPercent == null || stored.quotaStale(nowMs) || stored.quotaUsedPercent! >= 100 ||
         (stored.channel == AccountChannel.muse && stored.quotaUsedPercent! >= 85) ||
         !AntiBanPolicy.validQuotaSource(stored) ||
@@ -716,7 +716,7 @@ final class AccountStore {
     if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     if (!stored.needsAuth) throw StateError('AUTH_RECOVERY_NOT_NEEDED');
     if (source == AuthSource.verified) await _requireCaptureMarker(stored);
-    return _upsert(
+    final recovered = await _upsert(
       stored.copyWith(
         enabled: false,
         authenticated: true,
@@ -733,6 +733,8 @@ final class AccountStore {
       ),
       trustedTransition: true,
     );
+    if (source == AuthSource.verified) await _deleteCaptureMarker(stored);
+    return recovered;
   });
 
   Future<void> _deleteCaptureMarker(AccountRecord stored) async {
@@ -789,7 +791,7 @@ final class AccountStore {
     }
     if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
     if (source == AuthSource.verified) await _requireCaptureMarker(stored);
-    return _upsert(
+    final confirmed = await _upsert(
       stored.copyWith(
         authenticated: true,
         authSource: source,
@@ -803,6 +805,8 @@ final class AccountStore {
       ),
       trustedTransition: true,
     );
+    if (source == AuthSource.verified) await _deleteCaptureMarker(stored);
+    return confirmed;
   });
 
   /// 启用生产者:启用须已认证+风险确认+门开;停用随时可。

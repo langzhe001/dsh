@@ -13,6 +13,8 @@
 // TurnOutcome 三态:composer 缺失/登录墙/验证码=notSubmitted,
 // 点击后超时=submitted,点击结果未知=unknown,一律不重发。
 // 诚实标注:未真机联调,实验性;站点改版选择器即断。
+import 'package:flutter/services.dart' show PlatformException;
+
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart' show MemberKind;
@@ -88,7 +90,7 @@ class DomSendException implements Exception {
 
 /// 原生错误码 -> 三态/分类:PRE_=未提交,POST_=已提交,
 /// DOM_NEEDS_AUTH=登录失效,PRE_RISK=验证码/风控停号。
-DomSendException mapDomNativeError(String code, String message) {
+DomSendException mapDomNativeError(String code, String message, {String partialText = ''}) {
   // 三态由阶段前缀定,停号分类由码/文案定:POST 验证码/限流
   // 已提交但仍须落盘冷却停号,不得映射 network 绕过持久停。
   // PlatformException 串形如 "PlatformException(POST_DOM_CAPTCHA, ...)":
@@ -104,7 +106,7 @@ DomSendException mapDomNativeError(String code, String message) {
     // 站点改版/选择器失效:协议变更停号待人工,不反复撞。
     kind = ChannelErrorKind.protocolChanged;
   }
-  return DomSendException(message, outcome: outcome, kind: kind);
+  return DomSendException(message, outcome: outcome, kind: kind, partialText: partialText);
 }
 
 abstract final class DomSender {
@@ -129,7 +131,7 @@ abstract final class DomSender {
     } catch (e) {
       // 原生 PlatformException 码在串内:映射三态/停号分类后抛,
       // sendWithAntiBan 据此落盘冷却/NeedsAuth(持久停)。
-      throw mapDomNativeError('$e', '$e');
+      throw mapDomNativeError('$e', '$e', partialText: e is PlatformException && e.details is String ? e.details as String : '');
     }
     if (text.trim().isEmpty) {
       throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);

@@ -96,7 +96,8 @@ abstract final class AntiBanPolicy {
     _quarantineLoaded = true;
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_quarantineKey);
-    if (raw == null || raw.isEmpty) return;
+    if (raw == null) return;
+    if (raw.isEmpty) { for (final c in AccountChannel.values) { (_quarantinedChannels[c] ??= {}).add('corrupt-quarantine-record'); } await _persistQuarantine(); return; }
     var corrupt = false;
     try {
       final decoded = jsonDecode(raw);
@@ -151,6 +152,10 @@ abstract final class AntiBanPolicy {
 
   static final _claimedTokens = <String>{};
   static bool isClaimed(String token) => _claimedTokens.contains(token);
+  static final _quotaBusy = <String>{};
+  static bool beginQuotaFetch(String id) => _quotaBusy.add(id);
+  static void endQuotaFetch(String id) => _quotaBusy.remove(id);
+  static bool isQuotaBusy(String id) => _quotaBusy.contains(id);
   static bool consumeClaimed(String token) => _claimedTokens.remove(token);
   static bool validQuotaSource(AccountRecord a) {
     if (a.quotaUsedPercent == null) return a.quotaSource == null;
@@ -355,7 +360,7 @@ abstract final class AntiBanPolicy {
     final a = matches.single;
     if (accounts.any((x) => x.id != a.id && x.profileId == a.profileId)) return null;
     if (channel == AccountChannel.custom && !AccountChannelGate.allowsCustomOrigin(a.customSiteOrigin)) return null;
-    if (a.authSource != AuthSource.verified || !a.authCookieExact || a.hasProxy || !validQuotaSource(a)) return null;
+    if (a.authSource != AuthSource.verified || !a.authCookieExact || a.hasProxy || !validQuotaSource(a) || isQuotaBusy(a.id)) return null;
     if (a.channel == AccountChannel.muse && (a.quotaUsedPercent ?? 100) >= quotaWarnPercent) return null;
     final h = health(a, nowMs);
     if (h != AccountHealth.ok && h != AccountHealth.warnQuota) return null; // busy 不豁免,与 sender 一致
