@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../account_agents/channels/channel_adapter.dart';
 import '../../account_agents/channels/cue_sender.dart';
 import '../../account_agents/channels/hark_sender.dart';
+import '../../account_agents/channels/xiaodou_sender.dart';
 import '../../account_agents/gate/account_channel_gate.dart';
 import '../../account_agents/store/account_store.dart';
 import '../../account_agents/store/quota_and_export.dart';
@@ -62,6 +63,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       final accounts = await _store.list();
       registerHarkExecutors(_store, accounts);
       registerCueExecutors(_store, accounts);
+      registerXiaodouExecutors(_store, accounts);
       final supported = await AccountProfileStoreBridge.isSupported();
       if (mounted) {
         setState(() {
@@ -284,8 +286,8 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('Hark/Cue 协议发送已接线(未真机联调,实验性,Cue 仅 cookie 核实账号);其余渠道仅登录/管理,启用不代表可发送。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
-          children: [ListTile(title: Text('Hark/Cue 发送实验性未联调;其余仅登录/管理'))],
+          footer: Text('Hark/Cue/小豆 协议发送已接线(未真机联调,实验性,仅 cookie 核实账号);其余渠道仅登录/管理,启用不代表可发送。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          children: [ListTile(title: Text('Hark/Cue/小豆 发送实验性未联调;其余仅登录/管理'))],
         ),
         if (_error != null)
           SettingsSection(
@@ -509,7 +511,7 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           : Column(
               children: [
                 const MaterialBanner(
-                  content: Text('Hark/Cue 发送实验性未联调;其余渠道仅登录管理,确认登录态不代表可发送。'),
+                  content: Text('Hark/Cue/小豆 发送实验性未联调;其余渠道仅登录管理,确认登录态不代表可发送。'),
                   actions: [SizedBox.shrink()],
                 ),
                 Expanded(

@@ -230,4 +230,50 @@ abstract final class AccountProfileStoreBridge {
       frames: ((r['frames'] as List?) ?? const []).map((e) => '$e').toList(),
     );
   }
+
+  /// 小豆协议一轮(cookie 安全路径):recent_conv+completion SSE
+  /// 全程原生,cookie 只在原生解密注入,Dart 只收 SSE 事件。
+  /// 原生错误码带阶段前缀(PRE_/POST_/XIAODOU_NEEDS_AUTH)供三态判定。
+  static Future<({String conversationId, List<(String, String)> events})> xiaodouSend(
+    AccountRecord account, {
+    required String prompt,
+    required bool clearContext,
+  }) async {
+    if (account.channel != AccountChannel.xiaodou) throw StateError('XIAODOU_ONLY');
+    _requireValidIds(account);
+    AccountChannelGate.require(AccountChannel.xiaodou);
+    final r = await _channel.invokeMapMethod<String, Object?>('xiaodouSend', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': 'xiaodou',
+      'prompt': prompt,
+      'clearContext': clearContext,
+    });
+    if (r == null) throw StateError('XIAODOU_NATIVE_NO_RESPONSE');
+    final events = <(String, String)>[];
+    for (final e in (r['events'] as List?) ?? const []) {
+      if (e is List && e.length >= 2) events.add(('${e[0]}', '${e[1]}'));
+    }
+    return (conversationId: (r['conversationId'] as String?) ?? '', events: events);
+  }
+
+  /// 小豆轮询回退:原生拉 recent_conv,Dart 只收消息 JSON 解析。
+  static Future<List<Map<String, dynamic>>> xiaodouRecent(
+    AccountRecord account, {
+    required int limit,
+  }) async {
+    if (account.channel != AccountChannel.xiaodou) throw StateError('XIAODOU_ONLY');
+    _requireValidIds(account);
+    AccountChannelGate.require(AccountChannel.xiaodou);
+    final r = await _channel.invokeListMethod<Object?>('xiaodouRecent', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': 'xiaodou',
+      'limit': limit,
+    });
+    return [
+      for (final e in r ?? const [])
+        if (e is Map) e.cast<String, dynamic>(),
+    ];
+  }
 }

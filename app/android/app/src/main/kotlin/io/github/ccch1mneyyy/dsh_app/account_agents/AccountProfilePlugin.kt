@@ -146,6 +146,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "isSupported" -> result.success(supported)
             "harkRequest" -> harkRequest(call, result)
             "cueSend" -> cueSend(call, result)
+            "xiaodouSend" -> xiaodouSend(call, result)
+            "xiaodouRecent" -> xiaodouRecent(call, result)
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
@@ -393,6 +395,311 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             } catch (e: Exception) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error("HARK_NETWORK", e.javaClass.simpleName, null)
+                }
+            }
+        }
+    }
+
+
+    // ---- 小豆/豆包协议(对照原版 protocol_xiaodou.rs,借方法不抄代码) ----
+    // cookie 只在此解密注入,永不回 Dart;只回 SSE 事件/会话消息。
+    // 错误码带阶段:PRE_=提交前,POST_=已提交,XIAODOU_NEEDS_AUTH=登录失效。
+
+    private fun xiaodouSessionPresent(cookie: String): Boolean {
+        for (target in listOf("sessionid", "sid_tt", "sessionid_ss")) {
+            for (part in cookie.split(";")) {
+                val kv = part.trim().split("=", limit = 2)
+                if (kv.size == 2 && kv[0].trim() == target && kv[1].trim().trim('"').isNotEmpty()) return true
+            }
+        }
+        return false
+    }
+
+    private fun xiaodouPost(cookie: String, path: String, body: String, accept: String, readTimeoutMs: Int): Pair<Int, String> {
+        val url = URL("https://api-normal.doubao.com$path")
+        val conn = url.openConnection() as HttpsURLConnection
+        conn.requestMethod = "POST"
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 15000
+        conn.readTimeout = readTimeoutMs
+        conn.doOutput = true
+        conn.setRequestProperty("Cookie", cookie)
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("Accept", accept)
+        conn.setRequestProperty("User-Agent", XIAODOU_UA)
+        conn.setRequestProperty("agw-js-conv", "str")
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val status = conn.responseCode
+        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.readBytes()?.take(4 * 1024 * 1024)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+        conn.disconnect()
+        return status to text
+    }
+
+    /** recent_conv(cmd 3200):返回 (conversationId, sectionId, botId, messages)。 */
+    private fun xiaodouPullRecent(cookie: String, limit: Int): org.json.JSONObject {
+        val body = org.json.JSONObject()
+            .put("cmd", 3200)
+            .put("sequence_id", java.util.UUID.randomUUID().toString())
+            .put("version", "1")
+            .put("channel", 1)
+            .put(
+                "uplink_body",
+                org.json.JSONObject().put(
+                    "pull_recent_conv_chain_uplink_body",
+                    org.json.JSONObject().put("limit", limit),
+                ),
+            )
+        val (status, text) = xiaodouPost(
+            cookie,
+            "/im/chain/recent_conv?aid=$XIAODOU_AID&device_platform=android&version_code=$XIAODOU_VERSION_CODE",
+            body.toString(), "application/json", 30000,
+        )
+        if (status == 401 || status == 403) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+        val valObj = try { org.json.JSONObject(text) } catch (e: Exception) {
+            throw IllegalStateException("PRE_XIAODOU_RECENT_PARSE")
+        }
+        val code = if (valObj.has("status_code")) valObj.optLong("status_code") else valObj.optLong("code")
+        if (code == 710012001L || code == 710012002L) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+        if (code != 0L) throw IllegalStateException("PRE_XIAODOU_RECENT_$code")
+        val messages = valObj.optJSONObject("downlink_body")
+            ?.optJSONObject("pull_recent_conv_chain_downlink_body")
+            ?.optJSONArray("messages") ?: org.json.JSONArray()
+        var convId = ""
+        var sectionId = ""
+        var botId = ""
+        for (i in 0 until messages.length()) {
+            val msg = messages.optJSONObject(i) ?: continue
+            if (convId.isEmpty()) {
+                val c = msg.optString("conversation_id").trim()
+                if (c.isNotEmpty() && c != "0") convId = c
+            }
+            if (sectionId.isEmpty()) {
+                val sec = msg.optString("section_id").trim()
+                if (sec.isNotEmpty() && sec != "0") sectionId = sec
+            }
+            if (botId.isEmpty() && msg.optInt("user_type", -1) == 2) {
+                val b = msg.optString("sender_id").trim()
+                if (b.isNotEmpty() && b != "0") botId = b
+            }
+        }
+        if (botId.isEmpty()) {
+            botId = try {
+                val (ls, lt) = xiaodouPost(cookie, "/alice/user/launch/core?aid=$XIAODOU_AID", "{}", "application/json", 15000)
+                if (ls in 200..299) {
+                    org.json.JSONObject(lt).optJSONObject("data")?.optString("assistant_bot_id")?.trim()
+                        ?.takeIf { it.isNotEmpty() } ?: XIAODOU_DEFAULT_BOT_ID
+                } else XIAODOU_DEFAULT_BOT_ID
+            } catch (e: Exception) {
+                XIAODOU_DEFAULT_BOT_ID
+            }
+        }
+        return org.json.JSONObject()
+            .put("conversationId", convId)
+            .put("sectionId", sectionId)
+            .put("botId", botId)
+            .put("messages", messages)
+    }
+
+    private fun xiaodouBoundCookie(call: MethodCall): Pair<String, String>? {
+        val profileId = call.argument<String>("profileId")
+        val accountId = call.argument<String>("accountId")
+        val bound = if (profileId == null) null else decodeBinding(bindings().getString(profileId, null))
+        if (!validId(profileId) || !validId(accountId) || bound == null ||
+            bound.accountId != accountId || bound.channel != "xiaodou" ||
+            bound.domains != listOf("www.doubao.com")
+        ) return null
+        val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
+        if (cookie.isNullOrEmpty() || !xiaodouSessionPresent(cookie)) {
+            throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+        }
+        return profileId to cookie
+    }
+
+    private fun xiaodouRecent(call: MethodCall, result: MethodChannel.Result) {
+        val limit = (call.argument<Number>("limit"))?.toInt() ?: 12
+        val bound = try { xiaodouBoundCookie(call) } catch (e: Exception) {
+            result.error("XIAODOU_NEEDS_AUTH", null, null); return
+        }
+        if (bound == null || limit !in 1..50) {
+            result.error("PRE_XIAODOU_REQUEST_REJECTED", null, null); return
+        }
+        thread {
+            try {
+                val snap = xiaodouPullRecent(bound.second, limit)
+                val messages = snap.getJSONArray("messages")
+                val out = mutableListOf<Map<String, Any?>>()
+                for (i in 0 until messages.length()) {
+                    val m = messages.optJSONObject(i) ?: continue
+                    out.add(jsonToMap(m))
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post { result.success(out) }
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.error(if (msg.contains("XIAODOU_NEEDS_AUTH")) "XIAODOU_NEEDS_AUTH" else "PRE_XIAODOU_RECENT_FAILED", msg, null)
+                }
+            }
+        }
+    }
+
+    private fun jsonToMap(obj: org.json.JSONObject): Map<String, Any?> {
+        val map = mutableMapOf<String, Any?>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            map[k] = jsonToAny(obj.opt(k))
+        }
+        return map
+    }
+
+    private fun jsonToAny(v: Any?): Any? = when (v) {
+        is org.json.JSONObject -> jsonToMap(v)
+        is org.json.JSONArray -> List(v.length()) { jsonToAny(v.opt(it)) }
+        org.json.JSONObject.NULL -> null
+        else -> v
+    }
+
+    /**
+     * 小豆协议一轮:recent_conv 选会话 -> completion SSE 全程原生。
+     * 深度思考显式关(need_deep_think=0),附件未接。未真机联调,实验性。
+     */
+    private fun xiaodouSend(call: MethodCall, result: MethodChannel.Result) {
+        val prompt = call.argument<String>("prompt")
+        val clearContext = call.argument<Boolean>("clearContext") ?: false
+        val bound = try { xiaodouBoundCookie(call) } catch (e: Exception) {
+            result.error("XIAODOU_NEEDS_AUTH", null, null); return
+        }
+        if (bound == null || prompt.isNullOrEmpty() || prompt.length > 65536) {
+            result.error("PRE_XIAODOU_REQUEST_REJECTED", null, null); return
+        }
+        val cookie = bound.second
+        thread {
+            var submitted = false
+            try {
+                val snap = xiaodouPullRecent(cookie, 10)
+                val convId = snap.optString("conversationId")
+                val sectionId = snap.optString("sectionId")
+                val botId = snap.optString("botId").ifEmpty { XIAODOU_DEFAULT_BOT_ID }
+                val nowMs = System.currentTimeMillis()
+                val localMsgId = java.util.UUID.randomUUID().toString().uppercase()
+                val blockId = java.util.UUID.randomUUID().toString()
+                val clientMeta = org.json.JSONObject()
+                    .put("local_conversation_id", "gateway_source_conversation:xiaodou_chat")
+                    .put("bot_id", botId)
+                if (convId.isNotEmpty()) clientMeta.put("conversation_id", convId)
+                if (sectionId.isNotEmpty()) {
+                    clientMeta.put("last_section_id", sectionId)
+                    clientMeta.put("section_id", sectionId)
+                }
+                val option = org.json.JSONObject()
+                    .put("send_message_scene", "keyboard")
+                    .put("create_time_ms", nowMs)
+                    .put("is_audio", false)
+                    .put("answer_with_suggest", false)
+                    .put("agent_mode", 1)
+                    .put("tts_switch", false)
+                    .put("need_deep_think", 0)
+                    .put("click_clear_context", clearContext)
+                    .put("from_suggest", false)
+                    .put("is_regen", false)
+                    .put("is_replace", false)
+                    .put("disable_sse_cache", false)
+                    .put("resend_for_regen", false)
+                    .put("scene_type", 0)
+                    .put("unique_key", localMsgId)
+                    .put("need_create_conversation", convId.isEmpty())
+                if (convId.isNotEmpty()) option.put("conversation_init_option", org.json.JSONObject())
+                val textBlock = org.json.JSONObject()
+                    .put("block_type", 10000)
+                    .put("content", org.json.JSONObject().put("text_block", org.json.JSONObject().put("text", prompt)))
+                    .put("block_id", blockId)
+                    .put("parent_id", "")
+                    .put("meta_info", org.json.JSONArray())
+                    .put("append_fields", org.json.JSONArray())
+                val body = org.json.JSONObject()
+                    .put("client_meta", clientMeta)
+                    .put(
+                        "messages",
+                        org.json.JSONArray().put(
+                            org.json.JSONObject()
+                                .put("local_message_id", localMsgId)
+                                .put("content_block", org.json.JSONArray().put(textBlock))
+                                .put("message_status", 0),
+                        ),
+                    )
+                    .put("option", option)
+                    .put("ext", org.json.JSONObject().put("client_report_scene", "gui"))
+                val url = URL(
+                    "https://api-normal.doubao.com/chat/completion?aid=$XIAODOU_AID" +
+                        "&device_platform=android&version_code=$XIAODOU_VERSION_CODE",
+                )
+                val conn = url.openConnection() as HttpsURLConnection
+                conn.requestMethod = "POST"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15000
+                conn.readTimeout = 120000
+                conn.doOutput = true
+                conn.setRequestProperty("Cookie", cookie)
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Accept", "text/event-stream")
+                conn.setRequestProperty("User-Agent", XIAODOU_UA)
+                conn.setRequestProperty("agw-js-conv", "str")
+                submitted = true
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val status = conn.responseCode
+                if (status == 401 || status == 403) {
+                    conn.disconnect()
+                    throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+                }
+                if (status >= 400) {
+                    val err = conn.errorStream?.readBytes()?.take(4096)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+                    conn.disconnect()
+                    if (err.contains("710012001")) throw IllegalStateException("XIAODOU_NEEDS_AUTH")
+                    // 4xx 服务端明确拒绝=未提交;5xx 结果未知按已提交。
+                    throw IllegalStateException(if (status < 500) "PRE_XIAODOU_HTTP_$status" else "POST_XIAODOU_HTTP_$status")
+                }
+                val events = mutableListOf<List<String>>()
+                var totalBytes = 0
+                var curEvent = ""
+                val curData = mutableListOf<String>()
+                fun flush() {
+                    if (curData.isEmpty() && curEvent.isEmpty()) return
+                    val data = curData.joinToString("\n")
+                    events.add(listOf(curEvent, data))
+                    totalBytes += data.length
+                    curEvent = ""
+                    curData.clear()
+                }
+                val deadline = System.currentTimeMillis() + 180000
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    while (System.currentTimeMillis() < deadline && totalBytes <= 8 * 1024 * 1024) {
+                        val line = reader.readLine() ?: break
+                        when {
+                            line.isEmpty() -> {
+                                flush()
+                                if (events.lastOrNull()?.firstOrNull() == "SSE_REPLY_END") break
+                            }
+                            line.startsWith("event:") -> curEvent = line.removePrefix("event:").trim()
+                            line.startsWith("data:") -> curData.add(line.removePrefix("data:").trimStart())
+                        }
+                    }
+                }
+                flush()
+                conn.disconnect()
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.success(mapOf("conversationId" to convId, "events" to events))
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                val code = when {
+                    msg.contains("XIAODOU_NEEDS_AUTH") -> "XIAODOU_NEEDS_AUTH"
+                    msg.startsWith("PRE_") || msg.startsWith("POST_") -> msg
+                    submitted -> "POST_XIAODOU_FAILED"
+                    else -> "PRE_XIAODOU_FAILED"
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.error(code, msg, null)
                 }
             }
         }
@@ -768,6 +1075,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         const val CHANNEL = "dsh/account_profiles"
         const val LOGIN_VIEW_TYPE = "dsh/account_login_webview"
         private const val COOKIE_KEY_ALIAS = "account_agents_cookie_key_v1"
+        private const val XIAODOU_AID = "1068172"
+        private const val XIAODOU_VERSION_CODE = "16000040"
+        private const val XIAODOU_DEFAULT_BOT_ID = "7234781073513644036"
+        private const val XIAODOU_UA = "com.larus.doubaom/16000040 (Linux; U; Android 14; zh_CN)"
         private const val CUE_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }

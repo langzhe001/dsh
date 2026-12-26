@@ -1,0 +1,443 @@
+// 小豆/豆包渠道协议发送(逐渠道第三项,手写对照原版
+// protocol_xiaodou.rs send_and_stream_reply_with_attachments_in_channel
+// 逻辑,借方法不抄代码):
+//   session cookie 核查 -> pull_recent_conv(cmd 3200)取
+//   conversation/section/bot_id(无 bot 则 launch/core,兜底默认 bot)
+//   -> POST api-normal.doubao.com/chat/completion(aid=1068172,
+//   冒充豆包安卓 App UA,content_block 文本块,need_deep_think=0)
+//   -> SSE 累加(SSE_ACK/FULL_MSG_NOTIFY/patch_op/content_block,
+//      SSE_REPLY_END 收尾) -> 空/未完则 recent_conv 轮询回退
+//      (reply_id=question_id 或 create_time 匹配)。
+// cookie 安全路径:全程只在原生侧解密注入
+// (AccountProfileStoreBridge.xiaodouSend/xiaodouRecent),Dart 只收
+// SSE 事件与会话消息 JSON,永不接触 cookie 真值。
+// 抗封:发送前 pickAndReserve 选号(冷却停轮/间隔/并发1/粘性),
+// markUsed 持预留 token 落盘,错误经生产者冷却/NeedsAuth/协议变更;
+// 代理未接线时配代理账号拒绝发送,绝不直连泄漏出口。
+// TurnOutcome 三态:提交前失败=notSubmitted,写出后断连=unknown,
+// 已提交无回复=submitted。小豆永不 DOM 回退(原版 group_execution
+// 同规,ChannelFlow.fallbackStep 恒 null),失败只抛不降级重发。
+// 诚实标注:未真机联调,实验性;附件(ImageX/VOD 上传)/媒体/额度未接。
+import 'dart:convert';
+
+import '../executors/member_executors.dart';
+import '../gate/account_channel_gate.dart';
+import '../registry/account_registry.dart' show MemberKind;
+import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
+import '../webview/account_profiles.dart';
+import 'channel_adapter.dart';
+
+/// 原生一轮结果:events 为 SSE (event,data) 原文(不含凭据)。
+typedef XiaodouNativeResult = ({String conversationId, List<(String, String)> events});
+
+typedef XiaodouTransport = Future<XiaodouNativeResult> Function(
+  AccountRecord account, {
+  required String prompt,
+  required bool clearContext,
+});
+
+/// 轮询回退:recent_conv 消息列表(原生拉取,Dart 只解析)。
+typedef XiaodouPollTransport = Future<List<Map<String, dynamic>>> Function(
+  AccountRecord account, {
+  required int limit,
+});
+
+class XiaodouSendException implements Exception {
+  XiaodouSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  final String message;
+  final TurnOutcome outcome;
+  final ChannelErrorKind kind;
+  @override
+  String toString() => 'XiaodouSendException($outcome,$kind): $message';
+}
+
+/// SSE 累加器(对照原版 XiaodouSseAccumulator 核心):
+/// 心跳/加载帧忽略,ACK 取 question/conversation,用户帧跳过,
+/// FULL_MSG_NOTIFY 全文覆盖,patch_op 增量(前缀替换/追加),
+/// content_block 文本/代码块按 block_id 累加。
+class XiaodouSseAccumulator {
+  String? questionId;
+  String? conversationId;
+  bool finished = false;
+  int? errorCode;
+  String? errorMsg;
+  String _fullText = '';
+  final _order = <String>[];
+  final _blocks = <String, ({String content, bool isCode, String language})>{};
+
+  String get combinedText {
+    final joined = StringBuffer();
+    for (final id in _order) {
+      final b = _blocks[id];
+      if (b == null || b.content.isEmpty) continue;
+      joined.write(b.isCode ? '\n```${b.language}\n${b.content}\n```\n' : b.content);
+    }
+    final blocks = joined.toString().trim();
+    final full = _fullText.trim();
+    if (blocks.length > full.length) return blocks;
+    return full.isNotEmpty ? full : blocks;
+  }
+
+  void _upsert(String blockId, String text, {required bool overwrite, required bool prefixReplace, bool isCode = false, String language = ''}) {
+    if (text.isEmpty && language.isEmpty) return;
+    final key = blockId.trim().isEmpty ? '__default__' : blockId.trim();
+    if (key != 'message' && key != 'root_blocks') {
+      _blocks.remove('message');
+      _blocks.remove('root_blocks');
+      _order.removeWhere((id) => id == 'message' || id == 'root_blocks');
+    }
+    if (!_order.contains(key)) _order.add(key);
+    final old = _blocks[key];
+    final oldContent = old?.content ?? '';
+    final String next;
+    if (overwrite || oldContent.isEmpty) {
+      next = text;
+    } else if (prefixReplace && oldContent.length >= 2 && text.startsWith(oldContent) && text.length >= oldContent.length) {
+      next = text;
+    } else {
+      next = oldContent + text;
+    }
+    _blocks[key] = (
+      content: next,
+      isCode: isCode || (old?.isCode ?? false),
+      language: language.isNotEmpty ? language : (old?.language ?? ''),
+    );
+  }
+
+  static String extractBlocksText(List<dynamic> blocks) {
+    final parts = StringBuffer();
+    for (final raw in blocks) {
+      if (raw is! Map) continue;
+      final b = raw.cast<String, dynamic>();
+      final content = b['content'];
+      if (content is Map) {
+        final cm = content.cast<String, dynamic>();
+        final txt = (cm['text_block'] as Map?)?['text']?.toString() ?? '';
+        if (txt.isNotEmpty) {
+          parts.write(txt);
+          continue;
+        }
+        final cb = cm['code_block'];
+        if (cb is Map && (cb['code']?.toString() ?? '').isNotEmpty) {
+          parts.write('\n```${cb['language'] ?? ''}\n${cb['code']}\n```\n');
+          continue;
+        }
+      }
+      if (b['block_type'] == 10000 && (b['text']?.toString() ?? '').isNotEmpty) {
+        parts.write(b['text']);
+      } else if (content is String && content.isNotEmpty) {
+        final trimmed = content.trim();
+        if (trimmed.startsWith('{')) {
+          try {
+            final inner = jsonDecode(trimmed);
+            if (inner is Map && (inner['text']?.toString() ?? '').isNotEmpty) {
+              parts.write(inner['text']);
+              continue;
+            }
+          } catch (_) {}
+        }
+        parts.write(content);
+      }
+    }
+    return parts.toString();
+  }
+
+  static String extractMessageText(Map<String, dynamic> msg) {
+    final blocks = msg['content_block'];
+    if (blocks is List) {
+      final txt = extractBlocksText(blocks);
+      if (txt.trim().isNotEmpty) return txt;
+    }
+    return msg['content']?.toString() ?? msg['text']?.toString() ?? '';
+  }
+
+  void _applyBlocks(List<dynamic> blocks, {required bool overwrite, required bool prefixReplace}) {
+    for (var i = 0; i < blocks.length; i++) {
+      final raw = blocks[i];
+      if (raw is! Map) continue;
+      final b = raw.cast<String, dynamic>();
+      final bid = (b['block_id']?.toString().isNotEmpty ?? false) ? b['block_id'].toString() : 'block_$i';
+      final existing = _blocks[bid]?.content.length ?? 0;
+      final content = b['content'];
+      final cb = (content is Map ? content['code_block'] : null) ?? b['code_block'];
+      if (cb is Map) {
+        final code = cb['code']?.toString() ?? '';
+        if (!overwrite || code.length >= existing) {
+          _upsert(bid, code, overwrite: overwrite, prefixReplace: prefixReplace, isCode: true, language: cb['language']?.toString() ?? '');
+        }
+        continue;
+      }
+      final txt = extractBlocksText([b]);
+      if (txt.isNotEmpty && (!overwrite || txt.length >= existing)) {
+        _upsert(bid, txt, overwrite: overwrite, prefixReplace: prefixReplace);
+      }
+    }
+  }
+
+  String _fallbackBlockId(String raw) {
+    if (raw.trim().isNotEmpty) return raw.trim();
+    for (final id in _order.reversed) {
+      if (id != 'message' && id != 'root_blocks') return id;
+    }
+    return '__default__';
+  }
+
+  void pushEvent(String eventName, String rawData) {
+    final ev = eventName.trim();
+    if (ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL') return;
+    if (ev == 'SSE_REPLY_END') {
+      finished = true;
+      return;
+    }
+    final data = rawData.trim();
+    if (data.isEmpty) return;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(data);
+    } catch (_) {
+      if (ev == 'STREAM_ERROR' || ev == 'gateway-error') {
+        errorMsg = data;
+        finished = true;
+      }
+      return;
+    }
+    if (decoded is! Map) return;
+    final val = decoded.cast<String, dynamic>();
+    if (ev == 'SSE_ACK') {
+      final q = (val['query_list'] as List?)?.firstOrNull;
+      final qid = q is Map ? q['question_id']?.toString().trim() : null;
+      if (qid != null && qid.isNotEmpty) questionId = qid;
+      final cid = (val['ack_client_meta'] as Map?)?['conversation_id']?.toString().trim();
+      if (cid != null && cid.isNotEmpty) conversationId = cid;
+      return;
+    }
+    if (ev == 'STREAM_ERROR' || ev == 'gateway-error') {
+      errorCode = (val['error_code'] as num?)?.toInt() ?? (val['code'] as num?)?.toInt();
+      errorMsg = [val['error_msg'], val['message'], val['error_message']]
+          .map((e) => e?.toString().trim() ?? '')
+          .firstWhere((s) => s.isNotEmpty, orElse: () => '小豆流式回复失败');
+      finished = true;
+      return;
+    }
+    final userType = ((val['message'] as Map?)?['user_type'] as num?)?.toInt() ?? (val['user_type'] as num?)?.toInt();
+    if (userType == 1) return;
+    if (ev == 'FULL_MSG_NOTIFY') {
+      final msg = (val['message'] as Map?)?.cast<String, dynamic>() ?? val;
+      if ((msg['user_type'] as num?)?.toInt() == 2 || userType == null) {
+        final txt = extractMessageText(msg);
+        if (txt.trim().isNotEmpty && txt.trim().length >= _fullText.trim().length) _fullText = txt;
+        final blocks = msg['content_block'];
+        if (blocks is List) _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+      }
+      return;
+    }
+    var handledPatch = false;
+    final patches = val['patch_op'];
+    if (patches is List) {
+      for (final raw in patches) {
+        if (raw is! Map) continue;
+        handledPatch = true;
+        final p = raw.cast<String, dynamic>();
+        final prefixReplace = (p['patch_type'] as num?)?.toInt() != 1;
+        final pv = (p['patch_value'] as Map?)?.cast<String, dynamic>() ?? const <String, dynamic>{};
+        final topId = _fallbackBlockId(p['patch_object']?.toString() ?? '');
+        final blocks = pv['content_block'];
+        if (blocks is List) _applyBlocks(blocks, overwrite: false, prefixReplace: prefixReplace);
+        final txt = (pv['text_block'] as Map?)?['text']?.toString() ?? '';
+        if (txt.isNotEmpty) _upsert(topId, txt, overwrite: false, prefixReplace: prefixReplace);
+        final cb = pv['code_block'];
+        if (cb is Map) {
+          _upsert(topId, cb['code']?.toString() ?? '',
+              overwrite: false, prefixReplace: prefixReplace, isCode: true, language: cb['language']?.toString() ?? '');
+        }
+        final contentVal = pv['content'];
+        if (contentVal is String && contentVal.isNotEmpty) {
+          _upsert(topId, contentVal, overwrite: false, prefixReplace: prefixReplace);
+        } else if (contentVal is Map) {
+          final t = (contentVal['text_block'] as Map?)?['text']?.toString() ?? contentVal['content']?.toString() ?? '';
+          if (t.isNotEmpty) _upsert(topId, t, overwrite: false, prefixReplace: prefixReplace);
+        }
+      }
+    }
+    if (!handledPatch) {
+      final msg = val['message'];
+      if (msg is Map && (msg['user_type'] as num?)?.toInt() != 1) {
+        final m = msg.cast<String, dynamic>();
+        final blocks = m['content_block'];
+        if (blocks is List) {
+          _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+        } else if (_blocks.isEmpty) {
+          final txt = extractMessageText(m);
+          if (txt.trim().isNotEmpty) _upsert('message', txt, overwrite: false, prefixReplace: true);
+        }
+      }
+      final blocks = val['content_block'];
+      if (blocks is List) _applyBlocks(blocks, overwrite: false, prefixReplace: false);
+    }
+  }
+}
+
+/// 轮询回退找回复(对照原版 find_assistant_reply_in_recent):
+/// user_type=2 且 reply_id=question_id 或 create_time>=started-2。
+String? findXiaodouReplyInRecent(
+  List<Map<String, dynamic>> messages, {
+  String? questionId,
+  String? conversationId,
+  required int startedSec,
+}) {
+  var merged = '';
+  for (final msg in messages) {
+    if ((msg['user_type'] as num?)?.toInt() != 2) continue;
+    final cid = msg['conversation_id']?.toString().trim() ?? '';
+    if (conversationId != null && conversationId.isNotEmpty && cid.isNotEmpty && cid != conversationId) continue;
+    final replyId = msg['reply_id']?.toString() ?? '';
+    final createTime = (msg['create_time'] as num?)?.toInt() ?? 0;
+    final matchesQid = questionId != null && questionId.isNotEmpty && replyId == questionId;
+    if (!matchesQid && createTime < startedSec - 2) continue;
+    final txt = XiaodouSseAccumulator.extractMessageText(msg).trim();
+    if (txt.isEmpty || merged.contains(txt)) continue;
+    merged = merged.isEmpty ? txt : (txt.contains(merged) ? txt : '$merged\n\n$txt');
+  }
+  return merged.isEmpty ? null : merged;
+}
+
+abstract final class XiaodouSender {
+  /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
+  static Future<String> sendOnce(
+    AccountRecord account,
+    String prompt, {
+    bool clearContext = false,
+    XiaodouTransport? transport,
+    XiaodouPollTransport? pollTransport,
+    Duration pollDelay = const Duration(milliseconds: 1500),
+    int? nowMs,
+  }) async {
+    final t = transport ?? AccountProfileStoreBridge.xiaodouSend;
+    final startedMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final XiaodouNativeResult result;
+    try {
+      result = await t(account, prompt: prompt, clearContext: clearContext);
+    } on XiaodouSendException {
+      rethrow;
+    } catch (e) {
+      // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
+      final s = '$e';
+      if (s.contains('XIAODOU_NEEDS_AUTH')) {
+        throw XiaodouSendException('小豆登录已失效', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+      }
+      if (s.contains('PRE_')) {
+        throw XiaodouSendException('小豆提交前失败: $s', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.network);
+      }
+      if (s.contains('POST_')) {
+        throw XiaodouSendException('小豆已提交未获回复: $s', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.network);
+      }
+      throw XiaodouSendException('小豆发送结果未知(不重发): $s', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.network);
+    }
+    final acc = XiaodouSseAccumulator();
+    for (final (ev, data) in result.events) {
+      acc.pushEvent(ev, data);
+    }
+    if (acc.errorCode == 710012001 || acc.errorCode == 710012002) {
+      throw XiaodouSendException('小豆登录态已失效 (${acc.errorCode})',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+    }
+    var text = acc.combinedText;
+    // 空/未完:recent_conv 轮询回退(原版 6 次×1.5s),不重发。
+    if (text.isEmpty || !acc.finished) {
+      final poll = pollTransport ?? AccountProfileStoreBridge.xiaodouRecent;
+      for (var i = 0; i < 6 && text.isEmpty; i++) {
+        if (pollDelay > Duration.zero) await Future<void>.delayed(pollDelay);
+        try {
+          final messages = await poll(account, limit: 12);
+          final found = findXiaodouReplyInRecent(
+            messages,
+            questionId: acc.questionId,
+            conversationId: acc.conversationId ?? result.conversationId,
+            startedSec: startedMs ~/ 1000,
+          );
+          if (found != null && found.length > text.length) text = found;
+        } catch (_) {
+          break; // 轮询失败不掩盖已提交事实
+        }
+      }
+    }
+    if (text.isEmpty) {
+      // 已提交但无有效回复:小豆永不 DOM 回退,只如实抛。
+      throw XiaodouSendException(
+        acc.errorMsg ?? '小豆未返回有效回复(已提交,不重发)',
+        outcome: TurnOutcome.submitted,
+        kind: ChannelFlow.classify(null, acc.errorMsg ?? ''),
+      );
+    }
+    return text;
+  }
+
+  /// 完整一轮:门/已验证/代理未接线拒绝 -> 抗封选号预留 ->
+  /// markUsed 落盘 -> 协议发送 -> 错误生产者落盘停号/冷却。
+  static Future<String> sendWithAntiBan(
+    AccountStore store,
+    String accountId,
+    String prompt, {
+    XiaodouTransport? transport,
+    XiaodouPollTransport? pollTransport,
+    int? nowMs,
+  }) async {
+    AccountChannelGate.require(AccountChannel.xiaodou);
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final accounts = await store.list();
+    final picked = AntiBanPolicy.pickAndReserve(
+      accounts,
+      now,
+      channel: AccountChannel.xiaodou,
+      stickyId: accountId,
+      eligibleIds: {accountId},
+    );
+    if (picked == null) {
+      throw XiaodouSendException('小豆账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
+    }
+    final (account, reservation) = picked;
+    try {
+      if (account.authSource != AuthSource.verified) {
+        throw XiaodouSendException('小豆登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
+      }
+      if (account.hasProxy) {
+        throw XiaodouSendException('代理尚未接线:拒绝直连发送防出口泄漏', outcome: TurnOutcome.notSubmitted);
+      }
+      final block = ChannelFlow.startBlock(account, now);
+      if (block != null) {
+        throw XiaodouSendException('小豆启动被拦:${block.name}', outcome: TurnOutcome.notSubmitted);
+      }
+      await store.markUsed(account, now, reservationToken: reservation.token);
+      return await sendOnce(account, prompt, transport: transport, pollTransport: pollTransport);
+    } on XiaodouSendException catch (e) {
+      final errNow = DateTime.now().millisecondsSinceEpoch;
+      await (switch (e.kind) {
+        ChannelErrorKind.banned || ChannelErrorKind.auth => store.markNeedsAuth(account, errNow),
+        ChannelErrorKind.protocolChanged => store.markProtocolChanged(account, errNow),
+        ChannelErrorKind.rateLimited ||
+        ChannelErrorKind.captcha ||
+        ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
+        _ => Future.value(account),
+      }).catchError((_) => account);
+      rethrow;
+    } finally {
+      AntiBanPolicy.releaseReservation(reservation.token);
+    }
+  }
+}
+
+/// 注册小豆账号执行器:只认 verified(cookie 核实)账号,
+/// 用户自证账号不注册、selectable 恒 false。未联调实验性。
+void registerXiaodouExecutors(AccountStore store, List<AccountRecord> accounts) {
+  for (final a in accounts) {
+    if (a.channel != AccountChannel.xiaodou || a.authSource != AuthSource.verified) continue;
+    MemberExecutorRegistry.register(
+      MemberExecutor(
+        id: a.id,
+        kind: MemberKind.accountChannel,
+        send: (prompt) => XiaodouSender.sendWithAntiBan(store, a.id, prompt),
+      ),
+    );
+  }
+}
