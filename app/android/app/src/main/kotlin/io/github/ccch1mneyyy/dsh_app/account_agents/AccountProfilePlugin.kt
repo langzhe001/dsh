@@ -148,6 +148,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "cueSend" -> cueSend(call, result)
             "xiaodouSend" -> xiaodouSend(call, result)
             "xiaodouRecent" -> xiaodouRecent(call, result)
+            "museSend" -> museSend(call, result)
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
                 if (!supported && call.method in setOf("createProfile", "captureCookies")) {
                     result.error("MULTI_PROFILE_UNSUPPORTED", "device webview lacks multi-profile", null)
@@ -1057,6 +1058,682 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     msg.startsWith("PRE_") -> msg
                     submitted -> "POST_CUE_FAILED"
                     else -> "PRE_CUE_FAILED"
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.error(code, msg, null)
+                }
+            }
+        }
+    }
+
+    // ---- Muse 协议(对照原版 protocol_muse.rs,借方法不抄代码) ----
+    // auth/check -> wake/lease-vm -> token/notary -> Noise XX WS ->
+    // /chat/subscribe + /chat/stream;审批 sentinel GET /approvals
+    // 只核实上报,永不自动批准。cookie/token 只在此解密注入,
+    // 永不回 Dart/不记日志;只回事件行与审批 JSON。
+    // 错误码带阶段:PRE_=提交前,PRE_CVM=CVM 机密实例(唯一回退),
+    // POST_=已提交,MUSE_NEEDS_AUTH=登录失效。未真机联调,实验性。
+
+    private fun musePost(cookie: String, path: String, body: String, timeoutMs: Int, userAgent: String? = null): Pair<Int, String> {
+        val conn = URL("https://muse.ai$path").openConnection() as HttpsURLConnection
+        conn.requestMethod = "POST"
+        conn.instanceFollowRedirects = false
+        conn.connectTimeout = 15000
+        conn.readTimeout = timeoutMs
+        conn.doOutput = true
+        conn.setRequestProperty("Cookie", cookie)
+        conn.setRequestProperty("Origin", "https://muse.ai")
+        conn.setRequestProperty("Referer", "https://muse.ai/")
+        conn.setRequestProperty("Accept", "application/json")
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("sec-fetch-site", "same-origin")
+        conn.setRequestProperty("sec-fetch-mode", "cors")
+        conn.setRequestProperty("sec-fetch-dest", "empty")
+        if (!userAgent.isNullOrEmpty()) conn.setRequestProperty("User-Agent", userAgent)
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val status = conn.responseCode
+        val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.readBytes()?.take(1024 * 1024)?.toByteArray()?.toString(Charsets.UTF_8) ?: ""
+        conn.disconnect()
+        return status to text
+    }
+
+    private fun museWafLike(body: String): Boolean {
+        val low = body.trimStart().lowercase()
+        return low.startsWith("<") || low.contains("cloudflare") || low.contains("captcha") ||
+            low.contains("just a moment") || low.contains("attention required") || low.contains("access denied")
+    }
+
+    // X25519 纯 Kotlin(BigInteger Montgomery ladder),minSdk 26 无
+    // 平台 XDH 保证;只用于 Noise 握手 DH,不存私钥。
+    private object MuseX25519 {
+        private val p: java.math.BigInteger =
+            java.math.BigInteger.TWO.pow(255).subtract(java.math.BigInteger.valueOf(19))
+        private val a24 = java.math.BigInteger.valueOf(121665)
+
+        private fun decodeLE(b: ByteArray): java.math.BigInteger {
+            val rev = ByteArray(b.size) { b[b.size - 1 - it] }
+            return java.math.BigInteger(1, rev)
+        }
+
+        private fun encodeLE(v: java.math.BigInteger): ByteArray {
+            val be = v.toByteArray()
+            val out = ByteArray(32)
+            for (i in 0 until minOf(32, be.size)) out[i] = be[be.size - 1 - i]
+            return out
+        }
+
+        fun keypair(random: java.security.SecureRandom): Pair<ByteArray, ByteArray> {
+            val priv = ByteArray(32).also { random.nextBytes(it) }
+            return priv to dh(priv, ByteArray(32).also { it[0] = 9 })
+        }
+
+        fun dh(priv: ByteArray, pub: ByteArray): ByteArray {
+            val k = priv.copyOf()
+            k[0] = (k[0].toInt() and 248).toByte()
+            k[31] = ((k[31].toInt() and 127) or 64).toByte()
+            val scalar = decodeLE(k)
+            val uBytes = pub.copyOf()
+            uBytes[31] = (uBytes[31].toInt() and 127).toByte()
+            val x1 = decodeLE(uBytes).mod(p)
+            var x2 = java.math.BigInteger.ONE
+            var z2 = java.math.BigInteger.ZERO
+            var x3 = x1
+            var z3 = java.math.BigInteger.ONE
+            var swap = 0
+            for (t in 254 downTo 0) {
+                val bit = if (scalar.testBit(t)) 1 else 0
+                swap = swap xor bit
+                if (swap == 1) {
+                    val tx = x2; x2 = x3; x3 = tx
+                    val tz = z2; z2 = z3; z3 = tz
+                }
+                swap = bit
+                val a = x2.add(z2).mod(p)
+                val aa = a.multiply(a).mod(p)
+                val b = x2.subtract(z2).mod(p)
+                val bb = b.multiply(b).mod(p)
+                val e = aa.subtract(bb).mod(p)
+                val c = x3.add(z3).mod(p)
+                val d = x3.subtract(z3).mod(p)
+                val da = d.multiply(a).mod(p)
+                val cb = c.multiply(b).mod(p)
+                x3 = da.add(cb).mod(p).let { it.multiply(it).mod(p) }
+                z3 = x1.multiply(da.subtract(cb).mod(p).let { it.multiply(it).mod(p) }).mod(p)
+                x2 = aa.multiply(bb).mod(p)
+                z2 = e.multiply(aa.add(a24.multiply(e)).mod(p)).mod(p)
+            }
+            if (swap == 1) {
+                val tx = x2; x2 = x3; x3 = tx
+                val tz = z2; z2 = z3; z3 = tz
+            }
+            val result = x2.multiply(z2.modPow(p.subtract(java.math.BigInteger.TWO), p)).mod(p)
+            return encodeLE(result)
+        }
+    }
+
+    // Noise_XX_25519_AESGCM_SHA256 手写(SymmetricState/CipherState)。
+    // AESGCM nonce:32 位零 + 64 位大端计数(Noise 规范 12.3)。
+    private class MuseNoise {
+        private var h: ByteArray
+        private var ck: ByteArray
+        private var k: ByteArray? = null
+        private var n = 0L
+
+        init {
+            val name = "Noise_XX_25519_AESGCM_SHA256".toByteArray(Charsets.UTF_8)
+            h = if (name.size <= 32) name + ByteArray(32 - name.size) else sha256(name)
+            ck = h.copyOf()
+            mixHash(ByteArray(0)) // 空 prologue
+        }
+
+        private fun sha256(data: ByteArray): ByteArray =
+            java.security.MessageDigest.getInstance("SHA-256").digest(data)
+
+        private fun hmac(key: ByteArray, data: ByteArray): ByteArray {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
+            return mac.doFinal(data)
+        }
+
+        private fun hkdf(salt: ByteArray, ikm: ByteArray, outputs: Int): List<ByteArray> {
+            val temp = hmac(salt, ikm)
+            val out = mutableListOf<ByteArray>()
+            var prev = ByteArray(0)
+            for (i in 1..outputs) {
+                prev = hmac(temp, prev + byteArrayOf(i.toByte()))
+                out.add(prev)
+            }
+            return out
+        }
+
+        fun mixHash(data: ByteArray) {
+            h = sha256(h + data)
+        }
+
+        fun mixKey(ikm: ByteArray) {
+            val parts = hkdf(ck, ikm, 2)
+            ck = parts[0]
+            k = parts[1]
+            n = 0
+        }
+
+        private fun aesGcm(key: ByteArray, nonce: Long, ad: ByteArray, data: ByteArray, encrypt: Boolean): ByteArray {
+            val iv = ByteArray(12)
+            for (i in 0 until 8) iv[4 + i] = (nonce shr (56 - 8 * i)).toByte()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(key, "AES"),
+                GCMParameterSpec(128, iv),
+            )
+            if (ad.isNotEmpty()) cipher.updateAAD(ad)
+            return cipher.doFinal(data)
+        }
+
+        fun encryptAndHash(plain: ByteArray): ByteArray {
+            val key = k
+            val ct = if (key == null) plain else aesGcm(key, n++, h, plain, true)
+            mixHash(ct)
+            return ct
+        }
+
+        fun decryptAndHash(ct: ByteArray): ByteArray {
+            val key = k
+            val plain = if (key == null) ct else aesGcm(key, n++, h, ct, false)
+            mixHash(ct)
+            return plain
+        }
+
+        fun split(): Pair<ByteArray, ByteArray> {
+            val parts = hkdf(ck, ByteArray(0), 2)
+            return parts[0] to parts[1]
+        }
+
+        fun transportEncrypt(key: ByteArray, nonce: Long, plain: ByteArray): ByteArray =
+            aesGcm(key, nonce, ByteArray(0), plain, true)
+
+        fun transportDecrypt(key: ByteArray, nonce: Long, ct: ByteArray): ByteArray =
+            aesGcm(key, nonce, ByteArray(0), ct, false)
+    }
+
+    private class MusePbWriter {
+        private val out = java.io.ByteArrayOutputStream()
+        private fun varint(v0: Long) {
+            var v = v0
+            while (v > 0x7f) {
+                out.write(((v and 0x7f) or 0x80).toInt())
+                v = v ushr 7
+            }
+            out.write(v.toInt())
+        }
+        fun uint(field: Int, v: Long): MusePbWriter {
+            varint((field shl 3).toLong()); varint(v); return this
+        }
+        fun bytes(field: Int, b: ByteArray): MusePbWriter {
+            varint(((field shl 3) or 2).toLong()); varint(b.size.toLong()); out.write(b); return this
+        }
+        fun string(field: Int, s: String): MusePbWriter = bytes(field, s.toByteArray(Charsets.UTF_8))
+        fun bool(field: Int, v: Boolean): MusePbWriter = uint(field, if (v) 1 else 0)
+        fun finish(): ByteArray = out.toByteArray()
+    }
+
+    private data class MusePbField(val field: Int, val int: Long?, val bytes: ByteArray?)
+
+    private fun musePbDecode(buf: ByteArray): List<MusePbField> {
+        val out = mutableListOf<MusePbField>()
+        var pos = 0
+        fun readVarint(): Long {
+            var res = 0L
+            var shift = 0
+            while (true) {
+                if (pos >= buf.size) throw IllegalStateException("pb truncated")
+                val b = buf[pos++].toInt() and 0xFF
+                res = res or ((b and 0x7f).toLong() shl shift)
+                if (b and 0x80 == 0) return res
+                shift += 7
+                if (shift > 63) throw IllegalStateException("pb overflow")
+            }
+        }
+        while (pos < buf.size) {
+            val key = readVarint()
+            val field = (key ushr 3).toInt()
+            when ((key and 7).toInt()) {
+                0 -> out.add(MusePbField(field, readVarint(), null))
+                2 -> {
+                    val len = readVarint().toInt()
+                    if (len < 0 || pos + len > buf.size) throw IllegalStateException("pb truncated bytes")
+                    out.add(MusePbField(field, null, buf.copyOfRange(pos, pos + len)))
+                    pos += len
+                }
+                1 -> pos = minOf(pos + 8, buf.size)
+                5 -> pos = minOf(pos + 4, buf.size)
+                else -> throw IllegalStateException("pb wire")
+            }
+        }
+        return out
+    }
+
+    /** 最小二进制 WS 客户端(SSLSocket 手写帧):只连网关白名单主机。 */
+    private class MuseWs(host: String, pathQuery: String) {
+        private val socket: javax.net.ssl.SSLSocket
+        private val input: java.io.BufferedInputStream
+        private val output: java.io.OutputStream
+        private val random = java.security.SecureRandom()
+
+        init {
+            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            socket = factory.createSocket() as javax.net.ssl.SSLSocket
+            socket.connect(java.net.InetSocketAddress(host, 443), 15000)
+            socket.soTimeout = 30000
+            socket.startHandshake()
+            input = java.io.BufferedInputStream(socket.inputStream)
+            output = socket.outputStream
+            val key = Base64.encodeToString(ByteArray(16).also { random.nextBytes(it) }, Base64.NO_WRAP)
+            val req = "GET $pathQuery HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\n" +
+                "Connection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            output.write(req.toByteArray(Charsets.UTF_8))
+            output.flush()
+            val head = StringBuilder()
+            val buf = ByteArray(1)
+            while (!head.endsWith("\r\n\r\n") && head.length < 16384) {
+                val n = input.read(buf)
+                if (n < 0) break
+                head.append(buf[0].toInt().toChar())
+            }
+            if (!head.contains(" 101")) throw IllegalStateException("PRE_WS_HANDSHAKE")
+        }
+
+        fun setTimeoutMs(ms: Int) {
+            socket.soTimeout = ms
+        }
+
+        fun sendBinary(payload: ByteArray) {
+            val mask = ByteArray(4).also { random.nextBytes(it) }
+            val head = java.io.ByteArrayOutputStream()
+            head.write(0x82)
+            when {
+                payload.size < 126 -> head.write(0x80 or payload.size)
+                payload.size <= 0xFFFF -> {
+                    head.write(0x80 or 126)
+                    head.write(payload.size shr 8)
+                    head.write(payload.size and 0xFF)
+                }
+                else -> {
+                    head.write(0x80 or 127)
+                    for (i in 7 downTo 0) head.write((payload.size.toLong() shr (8 * i)).toInt() and 0xFF)
+                }
+            }
+            head.write(mask)
+            val masked = ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
+            synchronized(output) {
+                output.write(head.toByteArray())
+                output.write(masked)
+                output.flush()
+            }
+        }
+
+        private fun sendPong(payload: ByteArray) {
+            val mask = ByteArray(4).also { random.nextBytes(it) }
+            val masked = ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
+            synchronized(output) {
+                output.write(0x8A)
+                output.write(0x80 or payload.size)
+                output.write(mask)
+                output.write(masked)
+                output.flush()
+            }
+        }
+
+        fun readBinary(): ByteArray? {
+            var assembled: java.io.ByteArrayOutputStream? = null
+            while (true) {
+                val b0 = input.read()
+                if (b0 < 0) return null
+                val b1 = input.read()
+                if (b1 < 0) return null
+                val fin = b0 and 0x80 != 0
+                val opcode = b0 and 0x0F
+                var len = (b1 and 0x7F).toLong()
+                if (len == 126L) len = ((input.read() shl 8) or input.read()).toLong()
+                else if (len == 127L) {
+                    len = 0
+                    repeat(8) { len = (len shl 8) or input.read().toLong() }
+                }
+                if (len < 0 || len > 8 * 1024 * 1024) throw IllegalStateException("WS_FRAME_TOO_LARGE")
+                val masked = b1 and 0x80 != 0
+                val mask = if (masked) ByteArray(4) { input.read().toByte() } else null
+                val payload = ByteArray(len.toInt())
+                var off = 0
+                while (off < payload.size) {
+                    val n = input.read(payload, off, payload.size - off)
+                    if (n < 0) return null
+                    off += n
+                }
+                if (mask != null) {
+                    for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                }
+                when (opcode) {
+                    9 -> sendPong(payload)
+                    8 -> return null
+                    2, 0 -> {
+                        if (fin && assembled == null) return payload
+                        if (assembled == null) assembled = java.io.ByteArrayOutputStream()
+                        assembled.write(payload)
+                        if (fin) return assembled.toByteArray()
+                    }
+                    else -> continue
+                }
+            }
+        }
+
+        fun close() {
+            try { socket.close() } catch (_: Exception) { }
+        }
+    }
+
+    private fun museSend(call: MethodCall, result: MethodChannel.Result) {
+        val profileId = call.argument<String>("profileId")
+        val accountId = call.argument<String>("accountId")
+        val prompt = call.argument<String>("prompt")
+        val nodeId = call.argument<String>("nodeId")
+        val userAgent = call.argument<String>("userAgent")?.takeIf { it.length <= 512 && !it.contains("\r") && !it.contains("\n") }
+        val bound = if (profileId == null) null else decodeBinding(bindings().getString(profileId, null))
+        if (!validId(profileId) || !validId(accountId) || bound == null ||
+            bound.accountId != accountId || bound.channel != "muse" ||
+            bound.domains != listOf("muse.ai") ||
+            prompt.isNullOrEmpty() || prompt.length > 65536 || nodeId.isNullOrEmpty() || nodeId.length > 128
+        ) {
+            result.error("PRE_MUSE_REQUEST_REJECTED", null, null)
+            return
+        }
+        val cookie = try { decryptCookie(profileId!!) } catch (e: Exception) { null }
+        if (cookie.isNullOrEmpty()) {
+            result.error("MUSE_NEEDS_AUTH", null, null)
+            return
+        }
+        thread {
+            var ws: MuseWs? = null
+            var submitted = false
+            try {
+                // 1) auth/check
+                val (authStatus, authBody) = musePost(cookie, "/api/auth/check", "{}", 15000, userAgent)
+                if (authStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
+                if (authStatus == 403) {
+                    throw IllegalStateException(if (museWafLike(authBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
+                }
+                val authOk = try {
+                    org.json.JSONObject(authBody).optBoolean("ok", false)
+                } catch (e: Exception) { false }
+                if (!authOk) throw IllegalStateException("MUSE_NEEDS_AUTH")
+
+                // 2) wake/lease-vm:50s 截止,每 3 轮 wake,standard/hatch_vm 轮换
+                var vmId = ""
+                var vmName = ""
+                var gatewayUrl = ""
+                var fatalStatus: String? = null
+                val deadline = System.currentTimeMillis() + 50_000
+                var round = 0
+                while (round < 14 && vmId.isEmpty()) {
+                    val rem = deadline - System.currentTimeMillis()
+                    if (rem < 2000) break
+                    if (round % 3 == 0) {
+                        try {
+                            musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent))
+                        } catch (_: Exception) { }
+                    }
+                    for (vmType in listOf("standard", "hatch_vm")) {
+                        val stepRem = deadline - System.currentTimeMillis()
+                        if (stepRem < 2000) break
+                        val (st, body) = try {
+                            musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent))
+                        } catch (e: Exception) { continue }
+                        if (st == 401 || st == 403) throw IllegalStateException("MUSE_NEEDS_AUTH")
+                        if (st !in 200..299) continue
+                        val v = try { org.json.JSONObject(body) } catch (e: Exception) { continue }
+                        val status = v.optString("status")
+                        val gw = v.optString("gatewayUrl")
+                        val name = v.optString("vmName")
+                        val id = v.optString("vmId").ifEmpty { name }
+                        if (status == "assigned" && gw.isNotEmpty() && id.isNotEmpty()) {
+                            vmId = id; vmName = name.ifEmpty { id }; gatewayUrl = gw
+                            break
+                        }
+                        if (status.lowercase() in setOf("error", "failed", "disconnected", "suspended", "banned", "denied", "disabled")) {
+                            fatalStatus = status
+                            break
+                        }
+                    }
+                    if (fatalStatus != null) break
+                    round++
+                    if (vmId.isEmpty() && round < 14) Thread.sleep(1800 + java.security.SecureRandom().nextInt(1200).toLong()) // 抖动防固定节奏
+                }
+                if (vmId.isEmpty()) {
+                    throw IllegalStateException(
+                        if (fatalStatus in setOf("banned", "denied", "disabled", "suspended")) "PRE_BANNED_$fatalStatus"
+                        else "PRE_LEASE_FAILED",
+                    )
+                }
+
+                // 3) token + noise-notary-token(delegation.=CVM)
+                val tokenBody = org.json.JSONObject().put("vmAddress", gatewayUrl).put("vmName", vmName).toString()
+                val (tokStatus, tokBody) = musePost(cookie, "/api/hatch/token", tokenBody, 30000, userAgent)
+                if (tokStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
+                if (tokStatus == 403) {
+                    throw IllegalStateException(if (museWafLike(tokBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
+                }
+                if (tokStatus !in 200..299) throw IllegalStateException("PRE_TOKEN_HTTP_$tokStatus")
+                val tokJson = try { org.json.JSONObject(tokBody) } catch (e: Exception) {
+                    throw IllegalStateException("PRE_TOKEN_JSON")
+                }
+                val authToken = tokJson.optString("token")
+                if (authToken.isEmpty()) throw IllegalStateException("PRE_TOKEN_MISSING")
+                var notaryToken = tokJson.optString("notary_token").ifEmpty { null }
+                if (notaryToken == null) {
+                    try {
+                        val notaryBody = org.json.JSONObject().put("vmName", vmName).toString()
+                        val (ns, nb) = musePost(cookie, "/api/hatch/noise-notary-token", notaryBody, 15000, userAgent)
+                        if (ns in 200..299) {
+                            val nv = org.json.JSONObject(nb)
+                            notaryToken = nv.optString("notaryToken").ifEmpty { nv.optString("notary_token") }
+                                .ifEmpty { null }
+                        }
+                    } catch (_: Exception) { }
+                }
+                if (notaryToken?.startsWith("delegation.") == true) {
+                    throw IllegalStateException("PRE_CVM_DELEGATION")
+                }
+
+                // 4) Noise WS:网关主机白名单,非白名单回退默认网关
+                val gwHost = try {
+                    URI(if (gatewayUrl.contains("://")) gatewayUrl else "wss://$gatewayUrl").host?.lowercase()
+                } catch (e: Exception) { null }
+                val host = if (gwHost != null && (gwHost == "hatch.metaaivm.com" ||
+                        gwHost.endsWith(".metaaivm.com") || gwHost.endsWith(".muse.ai") ||
+                        gwHost.endsWith(".meta.ai"))
+                ) gwHost else "hatch.metaaivm.com"
+                val query = StringBuilder("/v1/noise?vm_id=").append(URLEncoder.encode(vmId, "UTF-8"))
+                    .append("&auth_token=").append(URLEncoder.encode(authToken, "UTF-8"))
+                if (notaryToken != null) {
+                    query.append("&notary_token=").append(URLEncoder.encode(notaryToken, "UTF-8"))
+                }
+                query.append("&app_id=hatch-web&request_id=").append(java.util.UUID.randomUUID())
+                val conn = MuseWs(host, query.toString())
+                ws = conn
+
+                // Noise XX 握手:-> e ; <- e, ee, s, es ; -> s, se
+                val random = java.security.SecureRandom()
+                val noise = MuseNoise()
+                val (ePriv, ePub) = MuseX25519.keypair(random)
+                val (sPriv, sPub) = MuseX25519.keypair(random)
+                noise.mixHash(ePub)
+                conn.sendBinary(ePub + noise.encryptAndHash(ByteArray(0)))
+                conn.setTimeoutMs(15000)
+                val msg2 = conn.readBinary() ?: throw IllegalStateException("PRE_NOISE_MSG2")
+                if (msg2.size < 32 + 48) throw IllegalStateException("PRE_NOISE_MSG2_SHORT")
+                val rePub = msg2.copyOfRange(0, 32)
+                noise.mixHash(rePub)
+                noise.mixKey(MuseX25519.dh(ePriv, rePub))
+                val rsPub = noise.decryptAndHash(msg2.copyOfRange(32, 80))
+                noise.mixKey(MuseX25519.dh(ePriv, rsPub))
+                val payload2 = noise.decryptAndHash(msg2.copyOfRange(80, msg2.size))
+                if (String(payload2, Charsets.UTF_8).contains("confidential")) {
+                    throw IllegalStateException("PRE_CVM_CONFIDENTIAL")
+                }
+                val encStatic = noise.encryptAndHash(sPub)
+                noise.mixKey(MuseX25519.dh(sPriv, rePub))
+                conn.sendBinary(encStatic + noise.encryptAndHash(ByteArray(0)))
+                val (sendKey, recvKey) = noise.split()
+                var sendNonce = 0L
+                var recvNonce = 0L
+                val assemblies = mutableMapOf<Long, MutableMap<Int, ByteArray>>()
+
+                fun sendRequest(streamId: Long, service: Long, verb: String, path: String, body: ByteArray) {
+                    var app = MusePbWriter().string(1, verb).string(2, path)
+                        .bytes(3, MusePbWriter().string(1, "Accept-Encoding").string(2, "identity").finish())
+                    if (verb != "GET" || body.isNotEmpty()) {
+                        app = app.bytes(3, MusePbWriter().string(1, "content-type").string(2, "application/json").finish())
+                    }
+                    if (body.isNotEmpty()) app = app.bytes(4, body)
+                    val appBytes = app.bool(5, true).finish()
+                    val serviceFrame = MusePbWriter().uint(1, streamId).bytes(2, appBytes).finish()
+                    var sr = MusePbWriter()
+                    if (service != 0L) sr = sr.uint(1, service)
+                    val serviceReq = sr.bytes(2, serviceFrame).finish()
+                    val total = maxOf(1, (serviceReq.size + 59999) / 60000)
+                    val chunkId = random.nextLong()
+                    for (i in 0 until total) {
+                        val part = serviceReq.copyOfRange(i * 60000, minOf((i + 1) * 60000, serviceReq.size))
+                        val plain = MusePbWriter().uint(1, chunkId).uint(2, i.toLong())
+                            .uint(3, total.toLong()).bytes(4, part).finish()
+                        conn.sendBinary(noise.transportEncrypt(sendKey, sendNonce++, plain))
+                    }
+                }
+
+                val lines = mutableListOf<String>()
+                val lineBuf = StringBuilder()
+                var approvalJson: String? = null
+                var approvalRequested = false
+                var approvalDeadline = 0L
+                var sawDone = false
+                var settleAt = 0L
+
+                fun pushBytes(bytes: ByteArray) {
+                    lineBuf.append(String(bytes, Charsets.UTF_8))
+                    while (true) {
+                        val idx = lineBuf.indexOf("\n")
+                        if (idx < 0) break
+                        val raw = lineBuf.substring(0, idx).trim()
+                        lineBuf.delete(0, idx + 1)
+                        val line = raw.removePrefix("data:").trim()
+                        if (line.isEmpty() || lines.size >= 2000) continue
+                        lines.add(line)
+                        val low = line.lowercase()
+                        if (low.contains("delta.message_done")) {
+                            sawDone = true
+                            if (settleAt == 0L) settleAt = System.currentTimeMillis() + 2500
+                        }
+                        if (!approvalRequested && submitted &&
+                            (low.contains("approval_request") || low.contains("approval.request") ||
+                                low.contains("sentinel.approval") || low.contains("permission_request") ||
+                                low.contains("requires_action") || low.contains("needs_review"))
+                        ) {
+                            // 审批 sentinel:核实待审批,只上报不决策
+                            approvalRequested = true
+                            approvalDeadline = System.currentTimeMillis() + 8000
+                            try {
+                                sendRequest(3, 1, "GET", "/approvals", ByteArray(0))
+                            } catch (_: Exception) { }
+                        }
+                    }
+                }
+
+                // 5) subscribe(delta_stream)后 stream(items+node_id)
+                sendRequest(1, 0, "POST", "/chat/subscribe", "{\"delta_stream\":true}".toByteArray(Charsets.UTF_8))
+                val chatBody = org.json.JSONObject()
+                    .put("items", org.json.JSONArray().put(
+                        org.json.JSONObject().put("type", "text").put("text", prompt),
+                    ))
+                    .put("node_id", nodeId)
+                    .put("capabilities", org.json.JSONArray().put("delta_stream"))
+                    .toString()
+                submitted = true
+                sendRequest(2, 0, "POST", "/chat/stream", chatBody.toByteArray(Charsets.UTF_8))
+
+                val hardDeadline = System.currentTimeMillis() + 180_000
+                var lastEventAt = System.currentTimeMillis()
+                while (System.currentTimeMillis() < hardDeadline) {
+                    if (settleAt > 0 && System.currentTimeMillis() >= settleAt) break
+                    if (approvalRequested && approvalJson != null) break
+                    if (approvalRequested && System.currentTimeMillis() > approvalDeadline) break
+                    if (System.currentTimeMillis() - lastEventAt > 90_000) break
+                    conn.setTimeoutMs(1000)
+                    val frame = try {
+                        conn.readBinary()
+                    } catch (e: java.net.SocketTimeoutException) {
+                        continue
+                    } ?: break
+                    lastEventAt = System.currentTimeMillis()
+                    val plain = noise.transportDecrypt(recvKey, recvNonce++, frame)
+                    val nf = musePbDecode(plain)
+                    val chunkId = nf.firstOrNull { it.field == 1 }?.int ?: 0L
+                    val idx = (nf.firstOrNull { it.field == 2 }?.int ?: 0L).toInt()
+                    val total = (nf.firstOrNull { it.field == 3 }?.int ?: 1L).toInt()
+                    val part = nf.firstOrNull { it.field == 4 }?.bytes ?: ByteArray(0)
+                    val whole: ByteArray = if (total <= 1) {
+                        part
+                    } else {
+                        val entry = assemblies.getOrPut(chunkId) { mutableMapOf() }
+                        entry[idx] = part
+                        if (entry.size < total) continue
+                        val joined = java.io.ByteArrayOutputStream()
+                        for (i in 0 until total) entry[i]?.let { joined.write(it) }
+                        assemblies.remove(chunkId)
+                        joined.toByteArray()
+                    }
+                    val sr = musePbDecode(whole)
+                    val sfBytes = sr.firstOrNull { it.field == 1 }?.bytes ?: continue
+                    val sf = musePbDecode(sfBytes)
+                    val streamId = sf.firstOrNull { it.field == 1 }?.int ?: 0L
+                    val respBytes = sf.firstOrNull { it.field == 3 }?.bytes
+                    val chunkBytes = sf.firstOrNull { it.field == 4 }?.bytes
+                    when {
+                        respBytes != null -> {
+                            val rf = musePbDecode(respBytes)
+                            val body = rf.firstOrNull { it.field == 3 }?.bytes ?: ByteArray(0)
+                            if (streamId == 3L) {
+                                approvalJson = String(body, Charsets.UTF_8)
+                            } else {
+                                pushBytes(body)
+                            }
+                        }
+                        chunkBytes != null -> {
+                            val bf = musePbDecode(chunkBytes)
+                            val data = bf.firstOrNull { it.field == 1 }?.bytes ?: ByteArray(0)
+                            if (streamId == 3L) {
+                                approvalJson = (approvalJson ?: "") + String(data, Charsets.UTF_8)
+                            } else {
+                                pushBytes(data)
+                            }
+                        }
+                        else -> { /* reset/其他帧:不掩盖已提交事实 */ }
+                    }
+                }
+                if (lineBuf.isNotEmpty()) pushBytes("\n".toByteArray(Charsets.UTF_8))
+                conn.close()
+                val outLines = lines.toList()
+                val outApproval = approvalJson
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    result.success(mapOf("lines" to outLines, "approvalJson" to outApproval))
+                }
+            } catch (e: Exception) {
+                ws?.close()
+                val msg = e.message ?: e.javaClass.simpleName
+                val code = when {
+                    msg.contains("MUSE_NEEDS_AUTH") -> "MUSE_NEEDS_AUTH"
+                    msg.startsWith("PRE_") -> msg
+                    submitted -> "POST_MUSE_FAILED"
+                    else -> "PRE_MUSE_FAILED"
                 }
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     result.error(code, msg, null)

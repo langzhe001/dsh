@@ -257,6 +257,34 @@ abstract final class AccountProfileStoreBridge {
     return (conversationId: (r['conversationId'] as String?) ?? '', events: events);
   }
 
+  /// Muse 协议一轮(cookie/token 安全路径):auth/check ->
+  /// wake/lease-vm/token/notary -> Noise WS -> subscribe/stream
+  /// 全程原生,cookie/token 只在原生解密注入,Dart 只收事件行与
+  /// sentinel 审批 JSON。原生错误码带阶段前缀
+  /// (PRE_/PRE_CVM/POST_/MUSE_NEEDS_AUTH)供三态与 CVM 回退判定。
+  static Future<({List<String> lines, String? approvalJson})> museSend(
+    AccountRecord account, {
+    required String prompt,
+    required String nodeId,
+  }) async {
+    if (account.channel != AccountChannel.muse) throw StateError('MUSE_ONLY');
+    _requireValidIds(account);
+    AccountChannelGate.require(AccountChannel.muse);
+    final r = await _channel.invokeMapMethod<String, Object?>('museSend', {
+      'profileId': account.profileId,
+      'accountId': account.id,
+      'channel': 'muse',
+      'prompt': prompt,
+      'nodeId': nodeId,
+      'userAgent': account.userAgent,
+    });
+    if (r == null) throw StateError('MUSE_NATIVE_NO_RESPONSE');
+    return (
+      lines: ((r['lines'] as List?) ?? const []).map((e) => '$e').toList(),
+      approvalJson: r['approvalJson'] as String?,
+    );
+  }
+
   /// 小豆轮询回退:原生拉 recent_conv,Dart 只收消息 JSON 解析。
   static Future<List<Map<String, dynamic>>> xiaodouRecent(
     AccountRecord account, {

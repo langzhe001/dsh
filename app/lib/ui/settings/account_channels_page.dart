@@ -11,9 +11,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../account_agents/channels/channel_adapter.dart';
 import '../../account_agents/channels/cue_sender.dart';
 import '../../account_agents/channels/hark_sender.dart';
+import '../../account_agents/channels/muse_sender.dart';
 import '../../account_agents/channels/xiaodou_sender.dart';
 import '../../account_agents/gate/account_channel_gate.dart';
 import '../../account_agents/store/account_store.dart';
+import '../../account_agents/store/anti_ban_policy.dart';
 import '../../account_agents/store/quota_and_export.dart';
 import '../../account_agents/vault/account_vault.dart';
 import '../../account_agents/webview/account_profiles.dart';
@@ -64,6 +66,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       registerHarkExecutors(_store, accounts);
       registerCueExecutors(_store, accounts);
       registerXiaodouExecutors(_store, accounts);
+      registerMuseExecutors(_store, accounts);
       final supported = await AccountProfileStoreBridge.isSupported();
       if (mounted) {
         setState(() {
@@ -99,7 +102,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         content: Text(
           '账号「${account.label}」(${_channelLabels[account.channel]})将通过逆向/网页协议自动化。'
           '风险等级:${descriptor?.riskLevel ?? '未知'}。\n\n'
-          '请只用小号,主号不要进此工具。命中风控将停号冷却,不换号继续撞。确认后才可启用。',
+          '请只用小号,主号永不进此工具。隔离 profile 独占不共享;多账号同 IP 出口会被关联。额度 85% 警告、100% 停号;429/验证码/风控命中冷却 120 秒停号,不轮换其他账号续打;单账号并发 1、最小间隔带抖动、粘性选号。确认后才可启用。',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
@@ -286,9 +289,15 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('Hark/Cue/小豆 协议发送已接线(未真机联调,实验性,仅 cookie 核实账号);其余渠道仅登录/管理,启用不代表可发送。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
-          children: [ListTile(title: Text('Hark/Cue/小豆 发送实验性未联调;其余仅登录/管理'))],
+          footer: Text('Muse/Hark/Cue/小豆 协议发送已接线(未真机联调,实验性,仅 cookie 核实账号);其余渠道仅登录/管理,启用不代表可发送。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          children: [ListTile(title: Text('Muse/Hark/Cue/小豆 发送实验性未联调;其余仅登录/管理'))],
         ),
+        if (AntiBanPolicy.sharedEgressRisk(_accounts))
+          const SettingsSection(
+            title: '同 IP 关联警告',
+            footer: Text('多个启用账号未设独立代理,共用本机出口 IP,平台可关联判定同人多号,封号风险显著上升。建议每账号独立代理/时区/UA;代理接线前配代理账号拒绝发送。'),
+            children: [ListTile(title: Text('同出口多账号:关联风险'))],
+          ),
         if (_error != null)
           SettingsSection(
             title: '错误',
@@ -511,7 +520,7 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
           : Column(
               children: [
                 const MaterialBanner(
-                  content: Text('Hark/Cue/小豆 发送实验性未联调;其余渠道仅登录管理,确认登录态不代表可发送。'),
+                  content: Text('Muse/Hark/Cue/小豆 发送实验性未联调;主号永不进此工具,只用小号。其余渠道仅登录管理。'),
                   actions: [SizedBox.shrink()],
                 ),
                 Expanded(
