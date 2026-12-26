@@ -98,10 +98,12 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
   // PlatformException 串形如 "PlatformException(POST_DOM_CAPTCHA, ...)":
   // 先提取阶段码再判定,不靠整串前缀。
   final extracted = RegExp(r'(PRE|POST|DOM)_[A-Z0-9_]+').firstMatch(code)?.group(0) ?? code;
-  final outcome = extracted.startsWith('PRE_') || extracted.contains('NEEDS_AUTH')
-      ? TurnOutcome.notSubmitted
-      : extracted.startsWith('POST_')
+  // 相序优先:POST_ 即已提交,含 NEEDS_AUTH 也不得判未提交回退重发;
+  // 无前缀 DOM_NEEDS_AUTH 为发送前登录失效才未提交。未知相一律 unknown。
+  final outcome = extracted.startsWith('POST_')
       ? TurnOutcome.submitted
+      : extracted.startsWith('PRE_') || extracted == 'DOM_NEEDS_AUTH'
+      ? TurnOutcome.notSubmitted
       : TurnOutcome.unknown;
   var kind = ChannelFlow.classifyNativeError('$code $message');
   if (extracted.contains('NO_COMPOSER') || extracted.contains('COMPOSER_TIMEOUT') || extracted.contains('PROFILE_BIND')) {

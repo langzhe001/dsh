@@ -279,14 +279,15 @@ abstract final class ChannelFlow {
         hint.contains('请求过于频繁') || hint.contains('操作频繁') || hint.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
-    if (hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
+    if (hint.contains('just a moment') || hint.contains('cloudflare') || hint.contains('waf') ||
+        hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
     if (hint.contains('quota exceeded') || hint.contains('insufficient quota') || hint.contains('quota exhausted') ||
         hint.contains('额度不足') || hint.contains('用量已达上限') || hint.contains('额度已用尽')) {
       return ChannelErrorKind.quotaExhausted;
     }
-    if (hint.contains('unauthorized') || hint.contains('session expired') || hint.contains('forbidden') ||
+    if (hint.contains('unauthorized') || hint.contains('unauthenticated') || hint.contains('permission denied') || hint.contains('session expired') || hint.contains('forbidden') ||
         hint.contains('登录失效') || hint.contains('登录已过期') || hint.contains('未登录') || hint.contains('身份验证失败')) {
       return ChannelErrorKind.auth;
     }
@@ -337,7 +338,7 @@ abstract final class ChannelFlow {
         }
       }
     } catch (_) {}
-    final statusKind = classify(statusCode, bodyKind == null && statusCode != null && statusCode >= 400 ? body : '');
+    final statusKind = classify(statusCode, bodyKind == null && statusCode != null && statusCode >= 300 ? body : '');
     return bodyKind == null ? statusKind : mergeKind(bodyKind, statusKind);
   }
 

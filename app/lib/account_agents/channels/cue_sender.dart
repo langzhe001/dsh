@@ -97,6 +97,8 @@ class CueStreamAccumulator {
   }
 
   void pushFrame(Map<String, dynamic> obj, String sessionUid) {
+    // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态。
+    if (settled && errorMsg != null) { _noteStructured(obj); return; }
     final sid = obj['sessionId']?.toString() ?? '';
     if (sid.isNotEmpty && sid != sessionUid) return;
     _noteStructured(obj);

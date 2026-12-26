@@ -27,6 +27,7 @@ class ApprovalRequest {
     required this.summary,
     required this.expiryMs,
     this.autoApproveAllowed = false,
+    this.source = 'local',
   }) : toolId = canonicalToolId(toolId),
        args = _deepFreeze(args),
        argsHash = computeArgsHash(args),
@@ -41,6 +42,7 @@ class ApprovalRequest {
     required this.expiryMs,
     required this.argsHash,
     this.autoApproveAllowed = false,
+    this.source = 'local',
   }) : toolId = canonicalToolId(toolId),
        args = _deepFreeze(args),
        argsRedacted = true;
@@ -56,6 +58,8 @@ class ApprovalRequest {
   final String summary;
   final int expiryMs;
   final bool autoApproveAllowed;
+  /// 同源绑定:入队来源(host/session/channel),decide 须同源。
+  final String source;
 
   /// 重启恢复的 pending 参数已脱敏:哈希绑存储值,参数不可执行。
   final bool argsRedacted;
@@ -317,6 +321,7 @@ final class ApprovalQueue {
         expiryMs: m['expiryMs'] as int,
         argsHash: storedHash,
         autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
+        source: m['source'] as String? ?? 'local',
       );
       final prev = _pending[r.id];
       if (prev != null && (prev.argsHash != r.argsHash || prev.toolId != r.toolId || prev.accountId != r.accountId)) {
@@ -382,6 +387,7 @@ final class ApprovalQueue {
               .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***'),
           'expiryMs': r.expiryMs,
           'autoApproveAllowed': r.autoApproveAllowed,
+          'source': r.source,
         },
     ]);
     if (!await prefs.setString(_pendingKey, encoded) || prefs.getString(_pendingKey) != encoded) {
@@ -394,7 +400,7 @@ final class ApprovalQueue {
   Future<bool> enqueue(ApprovalRequest r) {
     final run = _lock.then((_) async {
       if (!_loaded) await _loadAuditLocked(); // 先合并磁盘 pending/audit,不覆盖
-      if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0) return false;
+      if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty || r.expiryMs <= 0 || r.source.trim().isEmpty) return false;
       if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
       try {
         jsonEncode(r.args);
@@ -425,10 +431,11 @@ final class ApprovalQueue {
     required String argsHash,
     required int nowMs,
     required bool approved,
+    String source = 'local',
   }) {
     final run = _lock.then(
       (_) =>
-          _decideLocked(id, accountId: accountId, toolId: toolId, argsHash: argsHash, nowMs: nowMs, approved: approved),
+          _decideLocked(id, accountId: accountId, toolId: toolId, argsHash: argsHash, nowMs: nowMs, approved: approved, source: source),
     );
     _lock = run.then((_) {}, onError: (_) {});
     _pendingPersist = run.then((_) {}, onError: (_) {});
@@ -442,6 +449,7 @@ final class ApprovalQueue {
     required String argsHash,
     required int nowMs,
     required bool approved,
+    String source = 'local',
   }) async {
     if (!_loaded) await _loadAuditLocked();
     // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
@@ -455,7 +463,7 @@ final class ApprovalQueue {
       await _persistPending();
       return ApprovalOutcome.invalid;
     }
-    if (r.accountId != accountId || r.toolId != ApprovalRequest.canonicalToolId(toolId) || r.argsHash != argsHash) {
+    if (r.accountId != accountId || r.toolId != ApprovalRequest.canonicalToolId(toolId) || r.argsHash != argsHash || r.source != source) {
       return ApprovalOutcome.invalid;
     }
     // 脱敏恢复的 pending 参数不可见:只许拒绝,批准 invalid 不消费。

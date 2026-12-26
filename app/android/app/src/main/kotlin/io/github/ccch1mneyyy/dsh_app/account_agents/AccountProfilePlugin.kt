@@ -801,7 +801,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     /** 最小 WS 客户端(SSLSocket 手写帧):只连 api.manus.im:443。 */
-    private class CueWs(cookie: String, timezone: String) {
+    private class CueWs(cookie: String, timezone: String, private val gateCheck: () -> Unit) {
         private val socket: javax.net.ssl.SSLSocket
         private val input: java.io.BufferedInputStream
         private val output: java.io.OutputStream
@@ -842,7 +842,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             socket.soTimeout = ms
         }
 
-        fun sendText(text: String) {
+        fun sendText(text: String) { gateCheck()
             val payload = text.toByteArray(Charsets.UTF_8)
             val mask = ByteArray(4).also { random.nextBytes(it) }
             val head = java.io.ByteArrayOutputStream()
@@ -868,7 +868,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        private fun sendPong(payload: ByteArray) {
+        private fun sendPong(payload: ByteArray) { gateCheck()
             val mask = ByteArray(4).also { random.nextBytes(it) }
             val masked = ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
             synchronized(output) {
@@ -881,7 +881,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
 
         /** 读一帧文本;ping 自动 pong,close/结束返回 null。 */
-        fun readText(): String? {
+        fun readText(): String? { gateCheck()
             var assembled: StringBuilder? = null
             while (true) {
                 val b0 = input.read()
@@ -1064,7 +1064,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 if (sessionUid.isNullOrEmpty()) throw IllegalStateException("PRE_CUE_NO_SESSION")
                 // 2) WS:open -> CONNECT{token} -> join_session。
-                ws = CueWs(cookie, timezone)
+                ws = CueWs(cookie, timezone) { requireGate() }
                 val openDeadline = System.currentTimeMillis() + 10000
                 while (true) {
                     if (System.currentTimeMillis() > openDeadline) throw IllegalStateException("PRE_CUE_WS_OPEN_TIMEOUT")
@@ -1426,7 +1426,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     /** 最小二进制 WS 客户端(SSLSocket 手写帧):只连网关白名单主机。 */
-    private class MuseWs(host: String, pathQuery: String) {
+    private class MuseWs(host: String, pathQuery: String, private val gateCheck: () -> Unit) {
         private val socket: javax.net.ssl.SSLSocket
         private val input: java.io.BufferedInputStream
         private val output: java.io.OutputStream
@@ -1460,7 +1460,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             socket.soTimeout = ms
         }
 
-        fun sendBinary(payload: ByteArray) {
+        fun sendBinary(payload: ByteArray) { gateCheck()
             val mask = ByteArray(4).also { random.nextBytes(it) }
             val head = java.io.ByteArrayOutputStream()
             head.write(0x82)
@@ -1485,7 +1485,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        private fun sendPong(payload: ByteArray) {
+        private fun sendPong(payload: ByteArray) { gateCheck()
             val mask = ByteArray(4).also { random.nextBytes(it) }
             val masked = ByteArray(payload.size) { (payload[it].toInt() xor mask[it % 4].toInt()).toByte() }
             synchronized(output) {
@@ -1497,7 +1497,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
-        fun readBinary(): ByteArray? {
+        fun readBinary(): ByteArray? { gateCheck()
             var assembled: java.io.ByteArrayOutputStream? = null
             while (true) {
                 val b0 = input.read()
@@ -1681,7 +1681,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     query.append("&notary_token=").append(URLEncoder.encode(notaryToken, "UTF-8"))
                 }
                 query.append("&app_id=hatch-web&request_id=").append(java.util.UUID.randomUUID())
-                val conn = MuseWs(host, query.toString())
+                val conn = MuseWs(host, query.toString()) { requireGate() }
                 ws = conn
 
                 // Noise XX 握手:-> e ; <- e, ee, s, es ; -> s, se
@@ -2014,7 +2014,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 javaScriptCanOpenWindowsAutomatically = false
                 safeBrowsingEnabled = true
             }
-            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
             wv.setDownloadListener { _, _, _, _, _ -> }
             fun allowed(url: String?): Boolean {
                 val u = try { URI(url ?: "") } catch (e: Exception) { return false }
@@ -2036,7 +2036,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val probeJs = """
                 (function(){
                   var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
-                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
+                  function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&f[i].offsetParent!==null)docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function vis(e){try{var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.offsetParent!==null;}catch(x){return false;}} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e&&vis(e))return e;}}return null;}
                   var texts=[];
                   var ds2=docs(document,[]);for(var i=0;i<asst.length;i++){var els=[];for(var q=0;q<ds2.length;q++){els=els.concat([].slice.call(ds2[q].querySelectorAll(asst[i])));}
                     for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t);}if(texts.length)break;}
@@ -2052,7 +2052,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 (function(){
                   var comp=${jsArray(composerSel)}, send=${jsArray(sendSel)};
                   var text=${org.json.JSONObject.quote(prompt)};
-                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
+                  function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&f[i].offsetParent!==null)docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<500;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;} function vis(e){try{var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.offsetParent!==null;}catch(x){return false;}} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e&&vis(e))return e;}}return null;}
                   var el=first(comp); if(!el) return 'no-composer';
                   el.focus();
                   if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){
@@ -2084,6 +2084,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     finish(null, if (submitted) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT")
                     return
                 }
+                try { requireGate(submitted) } catch (e: Exception) { finish(null, if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"); return }
                 wv.evaluateJavascript(probeJs) { raw ->
                     if (done) return@evaluateJavascript
                     val json = try {

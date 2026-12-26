@@ -512,8 +512,8 @@ abstract final class HarkSender {
       // 只认基线后新 id(基线消息内容变化可能是别端活动,不认);
       // 内容与旧回复相同不误杀——新 id 本身即本轮证据。
       if (!beforeIds.contains(e.key)) return m.content.trim();
-      // 基线占位/streaming 续写:内容较基线变化才认
-      if ((beforeText[e.key] ?? '').isEmpty && m.content.trim().isNotEmpty) return m.content.trim();
+      // 基线已有 id(含空/streaming)一律不认:可能是别端续写,
+      // 本轮只认 responseId 或基线后新 id,防旧回复冒充终态。
     }
     return '';
   }

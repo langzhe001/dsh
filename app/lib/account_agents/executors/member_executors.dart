@@ -21,6 +21,7 @@ class MemberExecutor {
 
 abstract final class MemberExecutorRegistry {
   static final _executors = <String, MemberExecutor>{};
+  static final _inFlight = <String>{};
 
   static String _key(String id, MemberKind kind) => '${kind.name}:$id';
 
@@ -53,6 +54,10 @@ abstract final class MemberExecutorRegistry {
     if (reservation != null && reservation.accountId != id) {
       throw StateError('RESERVATION_ACCOUNT_MISMATCH');
     }
-    return executor.send(prompt, reservation: reservation);
+    // dispatch 重复防护:同成员一轮在飞时二次派发直接拒,
+    // 防编排重试/双击造成重复提交撞风控。
+    final key = _key(id, kind);
+    if (!_inFlight.add(key)) throw StateError('DISPATCH_DUPLICATE_IN_FLIGHT:$id');
+    return executor.send(prompt, reservation: reservation).whenComplete(() => _inFlight.remove(key));
   }
 }
