@@ -138,7 +138,7 @@ abstract final class QuotaFetch {
     if (stored.authSource != account.authSource || stored.hasProxy != account.hasProxy) {
       throw StateError('额度抓取账号快照与落盘不一致,拒绝');
     }
-    if (stored.authSource != AuthSource.verified || !stored.authenticated || stored.needsAuth) {
+    if (stored.authSource != AuthSource.verified || !stored.authCookieExact || !stored.authenticated || stored.needsAuth) {
       throw StateError('额度抓取只认 cookie 核实且登录有效账号');
     }
     if (stored.hasProxy) {
@@ -164,7 +164,9 @@ abstract final class QuotaFetch {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(stored, now),
         _ => Future.value(stored),
-      }).catchError((_) => stored);
+      }).catchError((Object persistError) {
+        throw StateError('停号落盘失败(fail-closed):$persistError;原错误:$e');
+      });
       rethrow;
     }
     final used = parseUsedPercent(stored.channel, json);

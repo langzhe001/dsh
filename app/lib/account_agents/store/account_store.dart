@@ -41,6 +41,7 @@ class AccountRecord {
     this.enabled = false,
     bool authenticated = false,
     AuthSource authSource = AuthSource.none,
+    bool authCookieExact = false,
     this.needsAuth = false,
     this.busyUntilMs = 0,
     int? quotaUsedPercent,
@@ -50,7 +51,10 @@ class AccountRecord {
     required this.createdMs,
   }) : quotaUsedPercent = quotaUsedPercent?.clamp(0, 100),
        authenticated = needsAuth ? false : authenticated,
-       authSource = (needsAuth || !authenticated) ? AuthSource.none : authSource;
+       authSource = (needsAuth || !authenticated) ? AuthSource.none : authSource,
+       // verified 必须有精确会话 cookie 名核实标记;无标记的
+       // verified(旧版任意 cookie 捕获)构造即降自证,迁移不冒充。
+       authCookieExact = authSource == AuthSource.verified && authCookieExact && authenticated && !needsAuth;
 
   final String id;
   final AccountChannel channel;
@@ -74,6 +78,10 @@ class AccountRecord {
   /// 登录态是否已确认有效;未认证不得进入自动化流程。
   final bool authenticated;
   final AuthSource authSource;
+
+  /// 精确会话 cookie 名核实标记(2.6.20 起):verified 且此为 true
+  /// 才算核实;旧落盘 verified 无标记一律降 userAttested 须重登。
+  final bool authCookieExact;
 
   /// 封号/风控后置位:禁用且须重新登录确认,不得自动化(NeedsAuth)。
   final bool needsAuth;
@@ -102,6 +110,7 @@ class AccountRecord {
     bool? enabled,
     bool? authenticated,
     AuthSource? authSource,
+    bool? authCookieExact,
     bool? needsAuth,
     int? busyUntilMs,
     Object? quotaUsedPercent = _unset,
@@ -121,6 +130,7 @@ class AccountRecord {
     enabled: enabled ?? this.enabled,
     authenticated: (needsAuth ?? this.needsAuth) ? false : (authenticated ?? this.authenticated),
     authSource: authSource ?? this.authSource,
+    authCookieExact: authCookieExact ?? this.authCookieExact,
     needsAuth: needsAuth ?? this.needsAuth,
     busyUntilMs: busyUntilMs ?? this.busyUntilMs,
     quotaUsedPercent: identical(quotaUsedPercent, _unset) ? this.quotaUsedPercent : quotaUsedPercent as int?,
@@ -143,6 +153,7 @@ class AccountRecord {
     'enabled': enabled,
     'authenticated': authenticated,
     'authSource': authSource.name,
+    'authCookieExact': authCookieExact,
     'needsAuth': needsAuth,
     'busyUntilMs': busyUntilMs,
     'quotaUsedPercent': quotaUsedPercent,
@@ -165,9 +176,10 @@ class AccountRecord {
     enabled: j['enabled'] as bool? ?? false,
     authenticated: (j['needsAuth'] as bool? ?? false) ? false : (j['authenticated'] as bool? ?? false),
     // 旧记录无来源字段:已认证一律降 userAttested,不冒充已验证。
-    authSource:
-        AuthSource.values.where((e) => e.name == j['authSource']).firstOrNull ??
-        ((j['authenticated'] as bool? ?? false) ? AuthSource.userAttested : AuthSource.none),
+    // 迁移:verified 无精确 cookie 标记(2.6.20 前任意 cookie 捕获)
+    // 降 userAttested,须重新登录捕获精确会话 cookie 才恢复 verified。
+    authSource: _migratedAuthSource(j),
+    authCookieExact: j['authCookieExact'] == true && j['authSource'] == 'verified',
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
@@ -179,6 +191,14 @@ class AccountRecord {
 }
 
 int? _clampQuota(int? q) => q?.clamp(0, 100);
+
+AuthSource _migratedAuthSource(Map<String, dynamic> j) {
+  final raw = AuthSource.values.where((e) => e.name == j['authSource']).firstOrNull;
+  if (raw == AuthSource.verified && j['authCookieExact'] != true) {
+    return (j['authenticated'] as bool? ?? false) ? AuthSource.userAttested : AuthSource.none;
+  }
+  return raw ?? ((j['authenticated'] as bool? ?? false) ? AuthSource.userAttested : AuthSource.none);
+}
 
 final class AccountStore {
   AccountStore({SharedPreferences? prefs, AccountVault? vault})
@@ -233,6 +253,7 @@ final class AccountStore {
           optBool('enabled') &&
           optBool('authenticated') &&
           optBool('needsAuth') &&
+          optBool('authCookieExact') &&
           optInt('busyUntilMs') &&
           optInt('cooldownUntilMs') &&
           optInt('lastUsedMs') &&
@@ -571,6 +592,7 @@ final class AccountStore {
         enabled: false,
         authenticated: true,
         authSource: source,
+        authCookieExact: source == AuthSource.verified,
         needsAuth: false,
         busyUntilMs: 0,
         cooldownUntilMs: 0,
@@ -610,6 +632,7 @@ final class AccountStore {
       stored.copyWith(
         authenticated: true,
         authSource: source,
+        authCookieExact: source == AuthSource.verified,
         enabled: false,
         proxyUrl: null,
         hasProxy: stored.hasProxy,

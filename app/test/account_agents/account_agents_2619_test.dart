@@ -25,6 +25,7 @@ AccountRecord _rec(AccountChannel channel, {String id = 'acct-2619', int? quota}
   enabled: true,
   authenticated: true,
   authSource: AuthSource.verified,
+  authCookieExact: true,
   riskAcknowledgedMs: 1,
   quotaUsedPercent: quota,
   createdMs: 1,

@@ -50,6 +50,7 @@ AccountRecord rec(
   busyUntilMs: busy,
   cooldownUntilMs: cooldown,
   riskAcknowledgedMs: 1,
+  quotaUsedPercent: 10,
   createdMs: 0,
 );
 

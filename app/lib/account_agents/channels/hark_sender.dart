@@ -57,6 +57,7 @@ class _Msg {
   String content;
   bool streaming;
   String lastDelta = '';
+  final seenDeltas = <String>{};
 }
 
 abstract final class HarkSender {
@@ -142,8 +143,9 @@ abstract final class HarkSender {
       try {
         await _poll(t, account, cid, managerId, messages, submitted: true);
       } on HarkSendException catch (e) {
-        // 已提交阶段:auth 停号如实抛 submitted;网络抖动继续轮询到截止。
-        if (e.kind == ChannelErrorKind.auth) rethrow;
+        // 已提交阶段:auth/429/风控停号如实抛 submitted 落盘冷却,
+        // 不得吞掉继续轮询到超时变 network 绕过持久停;仅网络抖动续轮。
+        if (e.kind != ChannelErrorKind.network && e.kind != ChannelErrorKind.unknown) rethrow;
       }
       final text = _replyText(messages, beforeIds, beforeText, responseId);
       if (text.isNotEmpty && text == lastText) {
@@ -171,12 +173,14 @@ abstract final class HarkSender {
     }
   }
 
-  static Map<String, dynamic> _json(String body) {
+  static Map<String, dynamic> _json(String body) => _jsonOrNull(body) ?? {};
+
+  static Map<String, dynamic>? _jsonOrNull(String body) {
     try {
       final v = jsonDecode(body);
-      return v is Map ? v.cast<String, dynamic>() : {};
+      return v is Map ? v.cast<String, dynamic>() : null;
     } catch (_) {
-      return {};
+      return null;
     }
   }
 
@@ -208,12 +212,16 @@ abstract final class HarkSender {
           kind: ChannelErrorKind.rateLimited);
     }
     if (status < 200 || status >= 300) return false;
-    final frames = _json(body)['frames'];
-    if (frames is List) {
-      for (final fr in frames) {
-        final v = fr is String ? _json(fr) : (fr is Map ? fr.cast<String, dynamic>() : null);
-        if (v != null) _applyFrame(v, messages);
-      }
+    // 基线严格:2xx 但 body 非 JSON 对象/frames 非列表=畸形,
+    // 不算基线成功(假基线会把旧回复认成本轮)。空 frames 合法。
+    final decoded = _jsonOrNull(body);
+    if (decoded == null) return false;
+    final frames = decoded['frames'];
+    if (frames is! List) return false;
+    for (final fr in frames) {
+      final v = fr is String ? _jsonOrNull(fr) : (fr is Map ? fr.cast<String, dynamic>() : null);
+      if (v == null) return false;
+      _applyFrame(v, messages);
     }
     return true;
   }
@@ -261,7 +269,9 @@ abstract final class HarkSender {
                 if (fields['delta'] is String) {
                   final d = fields['delta'] as String;
                   // frames 重放同一 delta 不得重复拼接成假长回复。
-                  if (d.isNotEmpty && d != existing.lastDelta) {
+                  // 重放去重:同一 delta 文本在本消息内只拼一次
+                  // (frames 重放/乱序重发不得拼成假长回复)。
+                  if (d.isNotEmpty && existing.seenDeltas.add(d)) {
                     existing.content += d;
                     existing.lastDelta = d;
                   }
@@ -284,15 +294,12 @@ abstract final class HarkSender {
     if (direct != null && direct.content.trim().isNotEmpty && !direct.streaming) {
       return direct.content.trim();
     }
-    final beforeContents = beforeText.values.map((c) => c.trim()).toSet();
     for (final e in messages.entries) {
       final m = e.value;
       if (m.role != 'assistant' || m.streaming || m.content.trim().isEmpty) continue;
-      // 只认基线后新 id 且内容非基线旧回复;基线消息内容变化
-      // 可能是别端活动/旧回复续流,认了就是重复假回复。
-      if (!beforeIds.contains(e.key) && !beforeContents.contains(m.content.trim())) {
-        return m.content.trim();
-      }
+      // 只认基线后新 id(基线消息内容变化可能是别端活动,不认);
+      // 内容与旧回复相同不误杀——新 id 本身即本轮证据。
+      if (!beforeIds.contains(e.key)) return m.content.trim();
     }
     return '';
   }
@@ -325,7 +332,7 @@ abstract final class HarkSender {
     }
     final (account, reservation) = picked;
     try {
-      if (account.authSource != AuthSource.verified) {
+      if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw HarkSendException('Hark 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
       }
       if (account.hasProxy) {
@@ -347,7 +354,9 @@ abstract final class HarkSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
-      }).catchError((_) => account);
+      }).catchError((Object persistError) {
+        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+      });
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
@@ -359,7 +368,7 @@ abstract final class HarkSender {
 /// 未联调实验性:注册不等于已验证可达,发送失败三态如实抛。
 void registerHarkExecutors(AccountStore store, List<AccountRecord> accounts) {
   for (final a in accounts) {
-    if (a.channel != AccountChannel.hark) continue;
+    if (a.channel != AccountChannel.hark || a.authSource != AuthSource.verified || !a.authCookieExact || !a.authCookieExact) continue;
     MemberExecutorRegistry.register(
       MemberExecutor(
         id: a.id,

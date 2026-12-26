@@ -61,12 +61,15 @@ class RegistryMember {
             executorReady &&
             channel != null &&
             channel != AccountChannel.gemini &&
-            channel != AccountChannel.instinct &&
-            channel != AccountChannel.grok &&
             channel != AccountChannel.dot &&
             account != null &&
             account!.id == id &&
             account!.channel == channel &&
+            // Muse 额度未知/>=85 不可选(无抓取源,未知按50%估
+            // 放行派发后才拒是假安全);须人工确认额度后才可选。
+            (channel != AccountChannel.muse ||
+                (account!.quotaUsedPercent != null &&
+                    account!.quotaUsedPercent! < AntiBanPolicy.quotaWarnPercent)) &&
             (channel != AccountChannel.custom ||
                 (AccountStore.validCustomOrigin(account!.customSiteOrigin) &&
                     AccountChannelGate.allowsCustomOrigin(account!.customSiteOrigin))) &&

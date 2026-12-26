@@ -808,9 +808,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (n < 0) break
                 head.append(buf[0].toInt().toChar())
             }
-            if (!head.contains(" 101")) {
-                val status = Regex("HTTP/1\\.[01] (\\d+)").find(head)?.groupValues?.get(1) ?: "?"
-                throw IllegalStateException("WS_HANDSHAKE_$status")
+            try {
+                AccountProfilePlugin.verifyWs101(head.toString(), key)
+            } catch (e: Exception) {
+                try { socket.close() } catch (_: Exception) { }
+                throw e
             }
         }
 
@@ -949,6 +951,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     cookie, token, "agents.v1.AgentsService/ListAgentsV2",
                     """{"agentsOffset":0,"agentsLimit":100,"channelsOffset":0,"channelsLimit":1}""",
                 )
+                if (listStatus == 429) throw IllegalStateException("PRE_CUE_HTTP_429")
                 if (listStatus == 401 || listStatus == 403 ||
                     listBody.contains("\"unauthenticated\"") || listBody.contains("\"permission_denied\"")
                 ) {
@@ -975,6 +978,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val (initStatus, initBody) = cueRpc(
                         cookie, token, "agents.v1.AgentsService/InitManusAgent", "{}",
                     )
+                    if (initStatus == 429) throw IllegalStateException("PRE_CUE_HTTP_429")
                     if (initStatus == 401 || initStatus == 403) throw IllegalStateException("CUE_NEEDS_AUTH")
                     if (initStatus in 200..299) {
                         sessionUid = org.json.JSONObject(initBody).optJSONObject("agent")
@@ -1358,7 +1362,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (n < 0) break
                 head.append(buf[0].toInt().toChar())
             }
-            if (!head.contains(" 101")) throw IllegalStateException("PRE_WS_HANDSHAKE")
+            try {
+                AccountProfilePlugin.verifyWs101(head.toString(), key)
+            } catch (e: Exception) {
+                try { socket.close() } catch (_: Exception) { }
+                throw e
+            }
         }
 
         fun setTimeoutMs(ms: Int) {
@@ -1475,6 +1484,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             try {
                 // 1) auth/check
                 val (authStatus, authBody) = musePost(cookie, "/api/auth/check", "{}", 15000, userAgent)
+                if (authStatus == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
                 if (authStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
                 if (authStatus == 403) {
                     throw IllegalStateException(if (museWafLike(authBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
@@ -1505,6 +1515,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val (st, body) = try {
                             musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent))
                         } catch (e: Exception) { continue }
+                        if (st == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
                         if (st == 401 || st == 403) throw IllegalStateException("MUSE_NEEDS_AUTH")
                         if (st !in 200..299) continue
                         val v = try { org.json.JSONObject(body) } catch (e: Exception) { continue }
@@ -1535,6 +1546,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 // 3) token + noise-notary-token(delegation.=CVM)
                 val tokenBody = org.json.JSONObject().put("vmAddress", gatewayUrl).put("vmName", vmName).toString()
                 val (tokStatus, tokBody) = musePost(cookie, "/api/hatch/token", tokenBody, 30000, userAgent)
+                if (tokStatus == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
                 if (tokStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
                 if (tokStatus == 403) {
                     throw IllegalStateException(if (museWafLike(tokBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
@@ -2032,20 +2044,53 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
      *  证书(MITM)可冒充网关收 cookie/token。握手前设置。 */
     private fun verifiedTlsSocket(host: String): javax.net.ssl.SSLSocket {
         val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
-        val socket = factory.createSocket() as javax.net.ssl.SSLSocket
-        val params = socket.sslParameters
-        params.endpointIdentificationAlgorithm = "HTTPS"
-        params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
-        socket.sslParameters = params
-        socket.connect(java.net.InetSocketAddress(host, 443), 15000)
-        socket.soTimeout = 30000
-        socket.startHandshake()
-        // 双保险:会话主机与目标主机一致才继续。
-        if (!socket.session.isValid) {
-            socket.close()
-            throw IllegalStateException("PRE_TLS_SESSION_INVALID")
+        val plain = java.net.Socket()
+        try {
+            plain.connect(java.net.InetSocketAddress(host, 443), 15000)
+            // 分层套接字显式绑 peerHost,SNI+HTTPS endpoint identification,
+            // 握手后显式 HostnameVerifier 核验,发送凭据前 fail-closed。
+            val socket = factory.createSocket(plain, host, 443, true) as javax.net.ssl.SSLSocket
+            try {
+                val params = socket.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
+                socket.sslParameters = params
+                socket.soTimeout = 30000
+                socket.startHandshake()
+                if (!socket.session.isValid ||
+                    !javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, socket.session)
+                ) {
+                    throw IllegalStateException("PRE_TLS_HOSTNAME")
+                }
+                return socket
+            } catch (e: Exception) {
+                try { socket.close() } catch (_: Exception) { }
+                throw e
+            }
+        } catch (e: Exception) {
+            try { plain.close() } catch (_: Exception) { }
+            throw e
         }
-        return socket
+    }
+
+    /** WS 101 严格核验:状态行精确 101+头完整+Upgrade/Connection+
+     *  Sec-WebSocket-Accept 精确匹配;失败抛 PRE_WS_HANDSHAKE_<status>
+     *  保状态码(429/401 不丢,供 Dart 停号冷却分类)。 */
+    private fun verifyWs101(head: String, key: String) {
+        val status = Regex("^HTTP/1\\.[01] (\\d{3})( |$)").find(head)?.groupValues?.get(1)
+            ?: throw IllegalStateException("PRE_WS_HANDSHAKE_0")
+        if (status != "101" || !head.endsWith("\r\n\r\n")) {
+            throw IllegalStateException("PRE_WS_HANDSHAKE_$status")
+        }
+        val lower = head.lowercase()
+        val digest = java.security.MessageDigest.getInstance("SHA-1")
+            .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.UTF_8))
+        val expect = Base64.encodeToString(digest, Base64.NO_WRAP)
+        if (!lower.contains("upgrade: websocket") || !lower.contains("connection:") ||
+            !lower.contains("upgrade") || !head.contains("Sec-WebSocket-Accept: $expect", ignoreCase = true)
+        ) {
+            throw IllegalStateException("PRE_WS_HANDSHAKE_101")
+        }
     }
 
         const val CHANNEL = "dsh/account_profiles"

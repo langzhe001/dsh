@@ -17,6 +17,7 @@ AccountRecord _hark({AuthSource source = AuthSource.verified, bool hasProxy = fa
   enabled: true,
   authenticated: true,
   authSource: source,
+  authCookieExact: true,
   riskAcknowledgedMs: 1,
   createdMs: 1,
 );

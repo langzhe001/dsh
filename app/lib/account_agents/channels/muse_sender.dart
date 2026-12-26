@@ -291,7 +291,7 @@ abstract final class MuseSender {
     }
     final (account, reservation) = picked;
     try {
-      if (account.authSource != AuthSource.verified) {
+      if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw MuseSendException('Muse 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
       }
       if (account.hasProxy) {
@@ -330,7 +330,9 @@ abstract final class MuseSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
-      }).catchError((_) => account);
+      }).catchError((Object persistError) {
+        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+      });
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
@@ -343,7 +345,7 @@ abstract final class MuseSender {
 /// 主号永不进此工具,只用小号。
 void registerMuseExecutors(AccountStore store, List<AccountRecord> accounts) {
   for (final a in accounts) {
-    if (a.channel != AccountChannel.muse || a.authSource != AuthSource.verified) continue;
+    if (a.channel != AccountChannel.muse || a.authSource != AuthSource.verified || !a.authCookieExact) continue;
     MemberExecutorRegistry.register(
       MemberExecutor(
         id: a.id,

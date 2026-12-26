@@ -17,6 +17,7 @@ AccountRecord _cue({AuthSource source = AuthSource.verified, String id = 'acct-c
   enabled: true,
   authenticated: true,
   authSource: source,
+  authCookieExact: true,
   riskAcknowledgedMs: 1,
   createdMs: 1,
 );

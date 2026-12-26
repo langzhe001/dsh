@@ -343,6 +343,17 @@ abstract final class XiaodouSender {
       throw XiaodouSendException('小豆登录态已失效 (${acc.errorCode})',
           outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
     }
+    // 部分文本+429/风控错误码:先抛停号类,不当成功掩盖冷却。
+    if (acc.errorCode == 429 ||
+        (acc.errorMsg != null &&
+            ChannelFlow.classifyNativeError(acc.errorMsg!) != ChannelErrorKind.network &&
+            ChannelFlow.classifyNativeError(acc.errorMsg!) != ChannelErrorKind.unknown)) {
+      throw XiaodouSendException(
+        acc.errorMsg ?? '小豆限流 429',
+        outcome: TurnOutcome.submitted,
+        kind: acc.errorCode == 429 ? ChannelErrorKind.rateLimited : ChannelFlow.classifyNativeError(acc.errorMsg!),
+      );
+    }
     var text = acc.combinedText;
     // 空/未完:recent_conv 轮询回退(原版 6 次×1.5s),不重发。
     if (text.isEmpty || !acc.finished) {
@@ -403,7 +414,7 @@ abstract final class XiaodouSender {
     }
     final (account, reservation) = picked;
     try {
-      if (account.authSource != AuthSource.verified) {
+      if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw XiaodouSendException('小豆登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
       }
       if (account.hasProxy) {
@@ -424,7 +435,9 @@ abstract final class XiaodouSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
-      }).catchError((_) => account);
+      }).catchError((Object persistError) {
+        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+      });
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
@@ -436,7 +449,7 @@ abstract final class XiaodouSender {
 /// 用户自证账号不注册、selectable 恒 false。未联调实验性。
 void registerXiaodouExecutors(AccountStore store, List<AccountRecord> accounts) {
   for (final a in accounts) {
-    if (a.channel != AccountChannel.xiaodou || a.authSource != AuthSource.verified) continue;
+    if (a.channel != AccountChannel.xiaodou || a.authSource != AuthSource.verified || !a.authCookieExact) continue;
     MemberExecutorRegistry.register(
       MemberExecutor(
         id: a.id,

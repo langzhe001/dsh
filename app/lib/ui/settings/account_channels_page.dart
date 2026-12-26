@@ -35,8 +35,8 @@ const _channelLabels = <AccountChannel, String>{
   AccountChannel.dot: 'Dot / ChatGPT(手动)',
   AccountChannel.custom: '自定义站点',
   AccountChannel.gemini: 'Gemini(仅手动浏览)',
-  AccountChannel.instinct: 'Instinct(实验)',
-  AccountChannel.grok: 'Grok(实验)',
+  AccountChannel.instinct: 'Instinct(实验·通用DOM未联调)',
+  AccountChannel.grok: 'Grok(实验·通用DOM未联调)',
 };
 
 String _newId(String prefix) {
@@ -228,20 +228,59 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       registerXiaodouExecutors(_store, accounts);
       registerMuseExecutors(_store, accounts);
       registerDomExecutors(_store, accounts);
-      final members = AccountRegistry.fromAccounts(accounts);
+      // 停轮不绕:同渠道全部账号进选号(任一冷却/NeedsAuth 整轮停),
+      // 只过滤目标账号会把停轮检查范围滤掉、变相轮换续打。
+      final members = AccountRegistry.fromAccounts(accounts)
+          .where((m) => m.channel == account.channel)
+          .toList();
       final now = DateTime.now().millisecondsSinceEpoch;
       final report = Orchestrator.resolveTargetsReport(
-        members.where((m) => m.id == account.id).toList(),
+        members,
         now,
         stickyByChannel: {account.channel: account.id},
       );
-      if (report.targets.isEmpty) {
-        _snack('不可发送:门关/未启用/未核实登录/冷却/忙/间隔/额度/执行器未就绪');
+      final mine = report.targets.where((t) => t.id == account.id).toList();
+      if (mine.isEmpty) {
+        for (final t in report.targets) {
+          t.release();
+        }
+        _snack('不可发送:门关/未启用/未核实登录/同渠道冷却停轮/忙/间隔/额度/执行器未就绪');
         return;
       }
-      final results = await Orchestrator.dispatchTargets(report.targets, prompt.trim());
+      final results = await Orchestrator.dispatchTargets(mine, prompt.trim());
       final r = results.first;
       _snack(r.error != null ? '发送失败:${r.error}' : '回复:${r.text}');
+    });
+  }
+
+  /// Muse 额度源:无抓取接口,人工确认已用百分比后落盘;
+  /// 未录入=未知拒发,不冒充缓存额度。
+  Future<void> _manualQuota(AccountRecord account) async {
+    final controller = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('人工确认 Muse 额度'),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(labelText: '已用百分比 0-100(人工确认,无抓取源)'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('确认')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final v = int.tryParse(controller.text.trim());
+    if (v == null || v < 0 || v > 100) {
+      _snack('额度须为 0-100 整数');
+      return;
+    }
+    await _guard(() async {
+      await _store.recordQuota(account, v);
+      _snack('Muse 额度已人工确认:已用 $v%');
     });
   }
 
@@ -341,7 +380,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('发送尚未通电到主聊天/群编排:仅本页「测试发送」走实验派发路径(未真机联调,仅 cookie 会话核实账号,Muse 额度未知拒发)。Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          footer: Text('发送尚未通电到主聊天/群编排:仅本页「测试发送」走实验派发路径(未真机联调,仅 cookie 会话核实账号)。Muse 无额度抓取源:须在额度板人工确认已用百分比后才可发送,未知/>=85% 拒发保号。Instinct/Grok 为通用 DOM 选择器未联调。Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
           children: [ListTile(title: Text('主聊天发送未通电;仅本页实验测试发送'))],
         ),
         if (AntiBanPolicy.sharedEgressRisk(_accounts))
@@ -442,7 +481,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         ),
         SettingsSection(
           title: '额度板',
-          footer: const Text('Cue/小豆可抓取刷新(未联调,60 秒限频);其余本地缓存百分比。门关不供数。85% 警告、100% 停号、未知按 50% 估。'),
+          footer: const Text('Cue/小豆可抓取刷新(未联调,60 秒限频);Muse 无抓取源,人工确认录入(来源=人工,过期请重录);其余本地缓存。门关不供数。85% 警告、100% 停号、未知按 50% 估(Muse 未知直接拒发)。'),
           children: [
             for (var i = 0; i < _accounts.length; i++)
               ListTile(
@@ -451,6 +490,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(quota[i] == null ? '—' : '${quota[i]!.usedPercent}%'),
+                    if (_accounts[i].channel == AccountChannel.muse)
+                      TextButton(
+                        onPressed: () => unawaited(_manualQuota(_accounts[i])),
+                        child: const Text('人工确认额度'),
+                      ),
                     if (QuotaFetch.supports(_accounts[i].channel))
                       TextButton(
                         onPressed: () => unawaited(

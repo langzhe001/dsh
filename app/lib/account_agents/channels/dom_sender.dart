@@ -171,7 +171,7 @@ abstract final class DomSender {
     }
     final (account, reservation) = picked;
     try {
-      if (account.authSource != AuthSource.verified) {
+      if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw DomSendException('登录未经 cookie 核实(用户自证),拒绝 DOM 发送', outcome: TurnOutcome.notSubmitted);
       }
       if (account.hasProxy) {
@@ -192,7 +192,9 @@ abstract final class DomSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
-      }).catchError((_) => account);
+      }).catchError((Object persistError) {
+        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+      });
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
@@ -205,7 +207,7 @@ abstract final class DomSender {
 /// 未联调实验性:注册不等于已验证可达。
 void registerDomExecutors(AccountStore store, List<AccountRecord> accounts) {
   for (final a in accounts) {
-    if (domAdapterFor(a.channel) == null || a.authSource != AuthSource.verified) continue;
+    if (domAdapterFor(a.channel) == null || a.authSource != AuthSource.verified || !a.authCookieExact) continue;
     MemberExecutorRegistry.register(
       MemberExecutor(
         id: a.id,

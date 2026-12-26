@@ -40,6 +40,7 @@ AccountRecord rec(
   authenticated: !needsAuth,
   needsAuth: needsAuth,
   riskAcknowledgedMs: 1,
+  quotaUsedPercent: 10,
   createdMs: 0,
 );
 

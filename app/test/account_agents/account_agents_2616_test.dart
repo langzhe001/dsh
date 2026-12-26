@@ -17,6 +17,7 @@ AccountRecord _xd({AuthSource source = AuthSource.verified, String id = 'acct-xd
   enabled: true,
   authenticated: true,
   authSource: source,
+  authCookieExact: true,
   riskAcknowledgedMs: 1,
   createdMs: 1,
 );

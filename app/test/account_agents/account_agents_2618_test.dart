@@ -24,6 +24,7 @@ AccountRecord _rec(
   enabled: true,
   authenticated: true,
   authSource: source,
+  authCookieExact: true,
   riskAcknowledgedMs: 1,
   createdMs: 1,
 );

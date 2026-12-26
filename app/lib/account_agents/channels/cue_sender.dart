@@ -227,6 +227,12 @@ abstract final class CueSender {
       acc.pushTextFrame(frame, result.sessionUid);
     }
     final text = acc.combinedText;
+    // 部分文本+错误帧(429/风控/封禁):不得当成功掩盖停号,
+    // 抛错带部分文本,生产者落盘冷却。
+    final errKind = ChannelFlow.classifyNativeError(acc.errorMsg ?? '');
+    if (acc.errorMsg != null && errKind != ChannelErrorKind.network && errKind != ChannelErrorKind.unknown) {
+      throw CueSendException(acc.errorMsg!, outcome: TurnOutcome.submitted, kind: errKind);
+    }
     if (text.isEmpty) {
       // 已提交但无有效回复:cue 永不 DOM 回退,只如实抛。
       throw CueSendException(
@@ -266,7 +272,7 @@ abstract final class CueSender {
     }
     final (account, reservation) = picked;
     try {
-      if (account.authSource != AuthSource.verified) {
+      if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw CueSendException('Cue 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
       }
       if (account.hasProxy) {
@@ -287,7 +293,9 @@ abstract final class CueSender {
         ChannelErrorKind.captcha ||
         ChannelErrorKind.riskControl => store.recordRiskHit(account, errNow),
         _ => Future.value(account),
-      }).catchError((_) => account);
+      }).catchError((Object persistError) {
+        throw StateError('停号落盘失败(fail-closed,须人工停号):$persistError;原错误:$e');
+      });
       rethrow;
     } finally {
       if (existingReservation == null) AntiBanPolicy.releaseReservation(reservation.token);
@@ -299,7 +307,7 @@ abstract final class CueSender {
 /// 用户自证账号不注册、selectable 恒 false。未联调实验性。
 void registerCueExecutors(AccountStore store, List<AccountRecord> accounts) {
   for (final a in accounts) {
-    if (a.channel != AccountChannel.cue || a.authSource != AuthSource.verified) continue;
+    if (a.channel != AccountChannel.cue || a.authSource != AuthSource.verified || !a.authCookieExact) continue;
     MemberExecutorRegistry.register(
       MemberExecutor(
         id: a.id,
