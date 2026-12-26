@@ -18,6 +18,7 @@
 // 已提交无回复=submitted。小豆永不 DOM 回退(原版 group_execution
 // 同规,ChannelFlow.fallbackStep 恒 null),失败只抛不降级重发。
 // 诚实标注:未真机联调,实验性;附件(ImageX/VOD 上传)/媒体/额度未接。
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart' show PlatformException;
@@ -481,10 +482,11 @@ abstract final class XiaodouSender {
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       final gateEpoch = AccountChannelGate.epoch;
-      final result = await sendOnce(account, prompt, transport: transport, pollTransport: pollTransport);
+      final result = await runZoned(() => sendOnce(account, prompt, transport: transport, pollTransport: pollTransport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw XiaodouSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
+      try { await store.invalidateManualQuota(account); } catch (_) {}
       return result;
     } on XiaodouSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);

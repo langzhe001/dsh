@@ -69,6 +69,7 @@ void main() {
     await AntiBanPolicy.loadQuarantine();
     final tok = await AntiBanPolicy.quarantineChannelToken(AccountChannel.cue);
     expect(AntiBanPolicy.isQuarantined(AccountChannel.cue), isTrue);
+    AntiBanPolicy.deactivateQuarantineToken(tok); // 在飞结束成孤儿后人工恢复
     await AntiBanPolicy.recoverQuarantine(AccountChannel.cue);
     expect(AntiBanPolicy.isQuarantined(AccountChannel.cue), isFalse);
     expect(tok, isNotEmpty);

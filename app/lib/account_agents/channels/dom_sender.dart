@@ -13,6 +13,7 @@
 // TurnOutcome 三态:composer 缺失/登录墙/验证码=notSubmitted,
 // 点击后超时=submitted,点击结果未知=unknown,一律不重发。
 // 诚实标注:未真机联调,实验性;站点改版选择器即断。
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/services.dart' show PlatformException;
 
@@ -200,10 +201,11 @@ abstract final class DomSender {
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       final gateEpoch = AccountChannelGate.epoch;
-      final result = await sendOnce(account, prompt, transport: transport);
+      final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw DomSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
+      try { await store.invalidateManualQuota(account); } catch (_) {}
       return result;
     } on DomSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome);

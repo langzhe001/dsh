@@ -166,6 +166,7 @@ final class ApprovalQueue {
   static const _auditKey = 'account_agents.approval_audit.v1';
   static const _pendingKey = 'account_agents.approval_pending.v1';
   static const _consentKey = 'account_agents.approval_audit.opt_in';
+  static const _decidedKey = 'account_agents.approval_decided.v1';
   static Future<void> setAuditConsent(bool enabled) async {
     final p = await SharedPreferences.getInstance();
     if (!await p.setBool(_consentKey, enabled) || p.getBool(_consentKey) != enabled) {
@@ -197,7 +198,15 @@ final class ApprovalQueue {
   /// 审计条目深拷贝回出,调用方改返回 map 不污染内部别名。
   List<Map<String, Object?>> get audit => List.unmodifiable([for (final e in _audit) Map<String, Object?>.of(e)]);
 
+  Future<void> _persistDecided() async {
+    final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+    final encoded = jsonEncode({for (final e in _decided.entries) e.key: e.value.name});
+    if (!await prefs.setString(_decidedKey, encoded) || prefs.getString(_decidedKey) != encoded) {
+      throw StateError('APPROVAL_DECIDED_PERSIST_FAILED');
+    }
+  }
   Future<void> _persistAudit(ApprovalRequest r, ApprovalOutcome outcome, int nowMs) async {
+    await _persistDecided(); // 墓碑与审计同意解耦,重启不重放
     if (!await _consentOk()) { await _persistPending(); return; }
     final entry = {
       'id': r.id,
@@ -238,6 +247,17 @@ final class ApprovalQueue {
     // pending 持久呈现不依赖审计同意:重启恢复待批(脱敏落盘)。
     // 逐键隔离:一键损坏只隔离该键并阻断决策,另一键历史保留不重放。
     try {
+      final draw = prefs.getString(_decidedKey);
+      if (draw != null && draw.isNotEmpty) {
+        final dm = jsonDecode(draw);
+        if (dm is! Map) throw const FormatException('DECIDED_SCHEMA_INVALID');
+        for (final e in dm.entries) {
+          final o = ApprovalOutcome.values.where((x) => x.name == e.value).firstOrNull;
+          if (o == null || '${e.key}'.isEmpty) throw const FormatException('DECIDED_SCHEMA_INVALID');
+          if (_decided.containsKey('${e.key}') && _decided['${e.key}'] != o) throw const FormatException('DECIDED_CONFLICT');
+          _decided['${e.key}'] = o;
+        }
+      }
       await _loadPending(prefs);
     } catch (_) {
       await _quarantine(prefs, _pendingKey);
@@ -298,6 +318,10 @@ final class ApprovalQueue {
         argsHash: storedHash,
         autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
       );
+      final prev = _pending[r.id];
+      if (prev != null && (prev.argsHash != r.argsHash || prev.toolId != r.toolId || prev.accountId != r.accountId)) {
+        throw const FormatException('PENDING_DUPLICATE_CONFLICT');
+      }
       if (!_decided.containsKey(r.id)) _pending[r.id] = r;
     }
   }
@@ -316,6 +340,7 @@ final class ApprovalQueue {
           e['accountId'] is! String || e['toolId'] is! String || e['argsHash'] is! String) {
         throw const FormatException('AUDIT_SCHEMA_INVALID');
       }
+      if (_decided.containsKey(id) && _decided[id] != outcome) throw const FormatException('AUDIT_CONFLICT');
       _decided[id] = outcome;
       _pending.remove(id);
     }
@@ -418,6 +443,7 @@ final class ApprovalQueue {
     required int nowMs,
     required bool approved,
   }) async {
+    if (!_loaded) await _loadAuditLocked();
     // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
@@ -454,16 +480,17 @@ final class ApprovalQueue {
   }
 
   Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs}) async {
+    if (!_loaded) await _loadAuditLocked();
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
     if (_corruptBlocked) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
+    if (r.expiryMs <= nowMs) { _pending.remove(id); await _persistPending(); return ApprovalOutcome.invalid; }
     if (r.neverAutoApprove ||
         !r.autoApproveAllowed ||
         !_autoRegistered(r.toolId, nowMs) ||
-        r.argsRedacted ||
-        r.expiryMs <= nowMs) {
+        r.argsRedacted) {
       return ApprovalOutcome.invalid;
     }
     _decided[id] = ApprovalOutcome.approved;

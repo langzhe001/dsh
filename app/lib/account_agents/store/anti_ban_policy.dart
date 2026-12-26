@@ -36,6 +36,7 @@ abstract final class AntiBanPolicy {
   /// 停号落盘失败的渠道级内存隔离:落盘成功前整渠道停选,
   /// 防换号续打;落盘成功后移除由持久状态接管。
   static final _quarantinedChannels = <AccountChannel, Set<String>>{};
+  static final _activeQuarantineTokens = <String>{};
   static const _quarantineKey = 'account_agents.quarantine.v1';
   static bool isQuarantined(AccountChannel c) => (_quarantinedChannels[c]?.isNotEmpty ?? false);
   static bool _quarantineLoaded = false;
@@ -68,9 +69,9 @@ abstract final class AntiBanPolicy {
   static Future<String> quarantineChannel(AccountChannel c) => _serializedQuarantine(() async {
     await _loadQuarantineLocked(); // 先恢复磁盘隔离,未加载先写不得抹他渠道
     final token = _newToken();
+    _activeQuarantineTokens.add(token);
     (_quarantinedChannels[c] ??= {}).add(token);
-    // 落盘失败内存隔离保留(fail-closed),错误上抛不冒充已持久。
-    await _persistQuarantine();
+    try { await _persistQuarantine(); } catch (_) { _activeQuarantineTokens.remove(token); rethrow; }
     return token;
   });
 
@@ -78,6 +79,7 @@ abstract final class AntiBanPolicy {
   /// 落盘成功后只清自己令牌,不误清并发他人/无主/损坏令牌。
   static Future<String> quarantineChannelToken(AccountChannel c) => _serializedQuarantine(() async {
     final token = _newToken();
+    _activeQuarantineTokens.add(token); // 在飞登记:人工恢复不得清
     (_quarantinedChannels[c] ??= {}).add(token);
     try {
       await _loadQuarantineLocked();
@@ -89,8 +91,10 @@ abstract final class AntiBanPolicy {
     return token;
   });
 
+  static void deactivateQuarantineToken(String token) => _activeQuarantineTokens.remove(token);
   static Future<void> clearQuarantine(AccountChannel c, String token) => _serializedQuarantine(() async {
     await _loadQuarantineLocked();
+    _activeQuarantineTokens.remove(token);
     if (!(_quarantinedChannels[c]?.remove(token) ?? false)) return;
     if (_quarantinedChannels[c]!.isEmpty) _quarantinedChannels.remove(c);
     try {
@@ -98,6 +102,7 @@ abstract final class AntiBanPolicy {
     } catch (_) {
       // 落盘失败恢复内存隔离:磁盘仍隔离时内存不得先放行。
       (_quarantinedChannels[c] ??= {}).add(token);
+      _activeQuarantineTokens.add(token);
       rethrow;
     }
   });
@@ -106,12 +111,17 @@ abstract final class AntiBanPolicy {
   /// 停号已落盘的隔离使命完成,不得永久砖渠道)。
   static Future<void> clearQuarantineChannel(AccountChannel c) => _serializedQuarantine(() async {
     await _loadQuarantineLocked();
-    final removed = _quarantinedChannels.remove(c);
-    if (removed == null) return;
+    // 逐令牌:只清非在飞孤儿/损坏令牌,在飞停号令牌保留。
+    final all = _quarantinedChannels[c];
+    if (all == null) return;
+    final removed = all.where((t) => !_activeQuarantineTokens.contains(t)).toSet();
+    if (removed.isEmpty) return;
+    all.removeAll(removed);
+    if (all.isEmpty) _quarantinedChannels.remove(c);
     try {
       await _persistQuarantine();
     } catch (_) {
-      _quarantinedChannels[c] = removed;
+      (_quarantinedChannels[c] ??= {}).addAll(removed);
       rethrow;
     }
   });

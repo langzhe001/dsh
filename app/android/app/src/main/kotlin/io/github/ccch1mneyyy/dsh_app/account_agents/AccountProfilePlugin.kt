@@ -71,6 +71,29 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun bindings() = appContext.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
+    private val gateCtx = ThreadLocal<Pair<String, Long>>()
+    private fun setGateCtx(call: MethodCall, channel: String) {
+        val epoch = (call.argument<Number>("gateEpoch"))?.toLong() ?: -1L
+        gateCtx.set(channel to epoch)
+    }
+    // 门原生步:每网络步前读 Dart gate prefs 复查 master/channel/epoch。
+    private fun requireGate(submitted: Boolean = false) {
+        val ctx = gateCtx.get() ?: throw IllegalStateException(if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+        try {
+            val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val raw = prefs.getString("flutter.account_agents.gate.v2", null) ?: throw IllegalStateException("gate missing")
+            val o = org.json.JSONObject(raw)
+            val channels = o.optJSONArray("channels")
+            var open = o.optBoolean("master", false) && o.opt("confirmed") != false && o.optLong("epoch", -1) == ctx.second
+            if (open) {
+                open = false
+                if (channels != null) for (i in 0 until channels.length()) if (channels.optString(i) == ctx.first) open = true
+            }
+            if (!open) throw IllegalStateException(if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+        } catch (e: IllegalStateException) { throw e } catch (e: Exception) {
+            throw IllegalStateException(if (submitted) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+        }
+    }
     private fun cookieVault() = appContext.getSharedPreferences("account_cookie_vault", Context.MODE_PRIVATE)
 
     private data class Binding(val accountId: String, val channel: String, val domains: List<String>)
@@ -396,8 +419,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("HARK_NEEDS_AUTH", null, null)
             return
         }
-        thread {
-            try {
+        thread { setGateCtx(call, "hark"); try { requireGate(method == "POST");
                 val qs = query.entries.joinToString("&") { (k, v) ->
                     URLEncoder.encode(k, "UTF-8") + "=" + URLEncoder.encode(v, "UTF-8")
                 }
@@ -441,6 +463,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         hasSessionCookie("xiaodou", cookie)
 
     private fun xiaodouPost(cookie: String, path: String, body: String, accept: String, readTimeoutMs: Int): Pair<Int, String> {
+        requireGate()
         val url = URL("https://api-normal.doubao.com$path")
         val conn = url.openConnection() as HttpsURLConnection
         conn.requestMethod = "POST"
@@ -495,12 +518,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         var convId = ""
         var sectionId = ""
         var botId = ""
+        // 元组同会话:conv/section/bot 必须同 conversation_id,不跨会话拼
         for (i in 0 until messages.length()) {
             val msg = messages.optJSONObject(i) ?: continue
-            if (convId.isEmpty()) {
-                val c = msg.optString("conversation_id").trim()
-                if (c.isNotEmpty() && c != "0") convId = c
-            }
+            val c = msg.optString("conversation_id").trim()
+            if (c.isEmpty() || c == "0") continue
+            if (convId.isEmpty()) convId = c
+            if (c != convId) continue
             if (sectionId.isEmpty()) {
                 val sec = msg.optString("section_id").trim()
                 if (sec.isNotEmpty() && sec != "0") sectionId = sec
@@ -554,6 +578,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
         thread {
             try {
+                setGateCtx(call, "xiaodou"); requireGate()
                 val snap = xiaodouPullRecent(bound.second, limit)
                 val messages = snap.getJSONArray("messages")
                 val out = mutableListOf<Map<String, Any?>>()
@@ -602,7 +627,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("PRE_XIAODOU_REQUEST_REJECTED", null, null); return
         }
         val cookie = bound.second
-        thread {
+        thread { setGateCtx(call, "xiaodou");
             var submitted = false
             val events = mutableListOf<List<String>>()
             try {
@@ -663,6 +688,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     "https://api-normal.doubao.com/chat/completion?aid=$XIAODOU_AID" +
                         "&device_platform=android&version_code=$XIAODOU_VERSION_CODE",
                 )
+                requireGate()
                 val conn = url.openConnection() as HttpsURLConnection
                 conn.requestMethod = "POST"
                 conn.instanceFollowRedirects = false
@@ -749,7 +775,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return try { java.net.URLDecoder.decode(v, "UTF-8") } catch (e: Exception) { v }
     }
 
-    private fun cueRpc(cookie: String, token: String?, serviceMethod: String, body: String): Pair<Int, String> {
+    private fun cueRpc(cookie: String, token: String?, serviceMethod: String, body: String): Pair<Int, String> { requireGate()
         val url = URL("https://api.manus.im/$serviceMethod")
         val conn = url.openConnection() as HttpsURLConnection
         conn.requestMethod = "POST"
@@ -921,51 +947,60 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // 结构错误(error/errors/error_code/status_code/success:false/
     // 数字码)一律停;2xx 非 JSON 协议停,不续撞下一 RPC。
     private fun structuredStop(status: Int, body: String, prefix: String): String? {
-        val benign = setOf("ok","success","successful","active","assigned","pending","running","completed","complete","done","stopped","ready","idle","none","null","true","1","0","200","streaming","in_progress","queued","waiting","open","closed","resolved","approved","denied","dismissed","expired","cancelled","canceled","")
+        val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","denied","dismissed","expired","cancelled","canceled","terminated","aborted","")
+        fun norm(v: Any?): String = v.toString().trim().lowercase().replace(Regex("[_\\-]+"), " ").replace(Regex("\\s+"), " ")
+        fun benignValue(v: Any?): Boolean {
+            if (v == null || v == org.json.JSONObject.NULL) return true
+            if (v is Boolean) return v
+            if (v is Number) { val n=v.toInt(); return n==0||n==1||n in 200..299 }
+            val t=norm(v); val n=t.toIntOrNull()
+            if (n != null) return n==0||n==1||n in 200..299
+            return t in benign
+        }
         fun hintOf(o: org.json.JSONObject): String {
-            val parts = mutableListOf<String>()
-            var has = false
-            fun add(v: Any?, errCtx: Boolean) {
+            val parts = mutableListOf<String>(); var has = false
+            fun add(v: Any?, errCtx: Boolean, depth: Int) {
+                if (depth > 12) return
                 when (v) {
                     null, org.json.JSONObject.NULL -> {}
-                    is org.json.JSONObject -> for (k in listOf("code","error_code","errorCode","err_code","ret_code","status_code","type","status","name","message","detail")) {
-                        if ((k=="message"||k=="detail") && !errCtx) continue
-                        add(v.opt(k), true)
+                    is org.json.JSONObject -> {
+                        for (k in listOf("code","error_code","errorCode","err_code","ret_code","status_code","http_status","type","status","state","name","reason","message","detail")) {
+                            if ((k=="message"||k=="detail"||k=="reason"||k=="name") && !errCtx) continue
+                            if (k=="type") { val t=v.optString(k).lowercase(); if (listOf("error","fail","rate","captcha","banned","quota","unauth","risk","suspend").none { t.contains(it) }) continue }
+                            if (v.has(k)) add(v.opt(k), true, depth+1)
+                        }
+                        val succ=v.opt("success"); val okv=v.opt("ok")
+                        if (succ==false||succ?.toString()?.lowercase() in setOf("false","0","no")||okv==false||okv?.toString()?.lowercase() in setOf("false","0","no")) has=true
+                        for (k in listOf("error","errors","data","result","payload","response","body","detail","cause")) {
+                            if (v.has(k)) add(v.opt(k), errCtx||k=="error"||k=="errors"||k=="cause", depth+1)
+                        }
                     }
-                    is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx)
+                    is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx, depth+1)
                     is Boolean -> if (v && errCtx) has = true
-                    else -> {
-                        val t = v.toString().trim().lowercase()
-                        if (t !in benign) { has = true; parts.add(t) }
-                    }
+                    else -> if (!benignValue(v)) { has = true; parts.add(norm(v)) }
                 }
             }
-            val succ = o.opt("success"); val okv = o.opt("ok")
-            if (succ == false || succ?.toString()?.lowercase() in setOf("false","0") ||
-                okv == false || okv?.toString()?.lowercase() in setOf("false","0")) has = true
-            add(o.opt("error"), true); add(o.opt("errors"), true)
-            for (k in listOf("error_code","errorCode","err_code","ret_code","status_code","status","code")) add(o.opt(k), k != "status")
-            val ty = o.optString("type").lowercase()
-            if (listOf("error","fail","rate","captcha","banned","quota","unauth").any { ty.contains(it) }) add(ty, true)
-            o.optJSONObject("data")?.let { val h = hintOf(it); if (h.isNotEmpty()) { has = true; parts.add(h) } }
+            add(o, false, 0)
             return if (has) parts.joinToString(" ").ifEmpty { "protocol" } else ""
         }
-        val low = if (status in 200..299) {
-            val o = try { org.json.JSONObject(body) } catch (e: Exception) {
-                return if (body.trim().isEmpty()) null else "PRE_${prefix}_PROTOCOL"
-            }
-            val h = hintOf(o)
-            if (h.isEmpty()) return null
-            h
-        } else body.lowercase()
+        // body 优先:先结构递归,无结构错误才状态兜底;非2xx 也先 body。
+        val parsed = try { org.json.JSONObject(body) } catch (e: Exception) { null }
+        val hint = parsed?.let { hintOf(it) } ?: ""
+        if (status in 200..299) {
+            if (parsed == null) return if (body.trim().isEmpty()) null else "PRE_${prefix}_PROTOCOL"
+            if (hint.isEmpty()) return null
+        }
+        val low = (hint.ifEmpty { body.lowercase() }).replace(Regex("[_\\-]+"), " ")
         val num = Regex("(^|[^0-9])(401|403|426|429)([^0-9]|$)").find(low)?.groupValues?.get(2)?.toIntOrNull()
+        // 与 Dart 同优先级:封号>验证码>429>风控>额度>auth>协议。
         return when {
-            status == 429 || num == 429 || low.contains("rate_limit") || low.contains("rate limited") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") -> "PRE_${prefix}_HTTP_429"
-            low.contains("captcha") || low.contains("验证码") || low.contains("人机验证") -> "PRE_${prefix}_CAPTCHA"
-            low.contains("account_disabled") || low.contains("account disabled") || low.contains("banned") || low.contains("封禁") || low.contains("deactivated") -> "PRE_${prefix}_BANNED"
-            low.contains("quota") || low.contains("额度不足") -> "PRE_${prefix}_QUOTA_EXCEEDED"
-            low.contains("risk_control") || low.contains("risk control") || low.contains("风控") || low.contains("安全验证") || low.contains("suspended") -> "PRE_${prefix}_RISK_CONTROL"
-            status == 401 || status == 403 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission_denied") || low.contains("unauthorized") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
+            low.contains("account disabled") || low.contains("banned") || low.contains("封禁") || low.contains("deactivated") || low.contains("账号已禁用") || low.contains("账户已停用") -> "PRE_${prefix}_BANNED"
+            low.contains("captcha") || low.contains("verify you are human") || low.contains("验证码") || low.contains("人机验证") || low.contains("滑块验证") -> "PRE_${prefix}_CAPTCHA"
+            status == 429 || num == 429 || low.contains("rate limit") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") || low.contains("限流") || low.contains("稍后再试") -> "PRE_${prefix}_HTTP_429"
+            low.contains("risk") || low.contains("风控") || low.contains("风险控制") || low.contains("安全验证") || low.contains("suspended") || low.contains("异常访问") -> "PRE_${prefix}_RISK_CONTROL"
+            low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
+            status == 401 || status == 403 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("unauthorized") || low.contains("session expired") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("未登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
+            status == 426 || num == 426 || low.contains("protocol") || low.contains("unsupported version") || low.contains("upgrade required") -> "PRE_${prefix}_PROTOCOL"
             status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
             else -> "PRE_${prefix}_PROTOCOL"
         }
@@ -997,7 +1032,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("CUE_NEEDS_AUTH", "cookie missing", null)
             return
         }
-        thread {
+        thread { setGateCtx(call, "cue");
             var submitted = false
             val frames = mutableListOf<String>()
             var ws: CueWs? = null
@@ -1012,20 +1047,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 cueRpcStop(listStatus, listBody, "CUE")?.let { throw IllegalStateException(it) }
                 if (listStatus in 200..299) {
                     val agents = org.json.JSONObject(listBody).optJSONArray("agents")
-                    var fallback: String? = null
                     if (agents != null) {
                         for (i in 0 until agents.length()) {
                             val a = agents.optJSONObject(i) ?: continue
                             val uid = a.optString("sessionUid").trim()
-                            if (uid.isEmpty()) continue
-                            if (a.optBoolean("isManus")) {
-                                sessionUid = uid
-                                break
-                            }
-                            if (fallback == null) fallback = uid
+                            if (uid.isNotEmpty() && a.optBoolean("isManus")) { sessionUid = uid; break }
                         }
-                    }
-                    if (sessionUid == null) sessionUid = fallback
+                    } // 非 Manus 会话不 fallback 选错会话
                 }
                 if (sessionUid.isNullOrEmpty()) {
                     val (initStatus, initBody) = cueRpc(
@@ -1070,7 +1098,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             .put("version", 2)
                             .put("timestamp", System.currentTimeMillis()),
                     )
+                requireGate()
                 ws.sendText("42$join")
+                // join 确认:等含 sessionUid/join 的帧或 43 ack,未确认不提交
+                val joinDeadline = System.currentTimeMillis() + 10000
+                var joined = false
+                ws.setTimeoutMs(5000)
+                while (System.currentTimeMillis() < joinDeadline && !joined) {
+                    val t = try { ws.readText() } catch (e: java.net.SocketTimeoutException) { continue } ?: break
+                    if (t == "2") { ws.sendText("3"); continue }
+                    if (t.startsWith("44")) throw IllegalStateException("CUE_NEEDS_AUTH")
+                    if (t.startsWith("43") || (t.startsWith("42") && (t.contains(sessionUid!!) || t.contains("join")))) joined = true
+                    else if (t.startsWith("42")) frames.add(t)
+                }
+                if (!joined) throw IllegalStateException("PRE_CUE_JOIN_UNCONFIRMED")
                 // 3) user_message:写出即提交,此后失败一律 POST_。
                 val userMsg = org.json.JSONArray()
                     .put("message")
@@ -1085,6 +1126,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             .put("content", prompt),
                     )
                 submitted = true
+                requireGate()
                 ws.sendText("42$userMsg")
                 // 4) 收帧:settled 标记后 800ms 宽限;90s 无活动或 600s 上限收尾。
                 var totalBytes = 0
@@ -1151,7 +1193,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     // 错误码带阶段:PRE_=提交前,PRE_CVM=CVM 机密实例(唯一回退),
     // POST_=已提交,MUSE_NEEDS_AUTH=登录失效。未真机联调,实验性。
 
-    private fun musePost(cookie: String, path: String, body: String, timeoutMs: Int, userAgent: String? = null): Pair<Int, String> {
+    private fun musePost(cookie: String, path: String, body: String, timeoutMs: Int, userAgent: String? = null): Pair<Int, String> { requireGate()
         val conn = URL("https://muse.ai$path").openConnection() as HttpsURLConnection
         conn.requestMethod = "POST"
         conn.instanceFollowRedirects = false
@@ -1531,20 +1573,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             return
         }
         thread {
+            setGateCtx(call, "muse")
             var ws: MuseWs? = null
             var submitted = false
             val lines = mutableListOf<String>()
             try {
                 // 1) auth/check
                 val (authStatus, authBody) = musePost(cookie, "/api/auth/check", "{}", 15000, userAgent)
-                if (authStatus !in 200..299 && authStatus != 401 && authStatus != 403) throw IllegalStateException("PRE_MUSE_HTTP_$authStatus")
                 if (authStatus == 429) throw IllegalStateException("PRE_MUSE_HTTP_429")
+                structuredStop(authStatus, authBody, "MUSE")?.let { throw IllegalStateException(it) }
+                if (authStatus !in 200..299 && authStatus != 401 && authStatus != 403) throw IllegalStateException("PRE_MUSE_HTTP_$authStatus")
                 if (authStatus == 401) throw IllegalStateException("MUSE_NEEDS_AUTH")
                 if (authStatus == 403) {
                     throw IllegalStateException(if (museWafLike(authBody)) "PRE_RISK_WAF" else "MUSE_NEEDS_AUTH")
-                }
-                structuredStop(authStatus, authBody, "MUSE")?.let {
-                    if (it != "MUSE_NEEDS_AUTH") throw IllegalStateException(it)
                 }
                 val authOk = try {
                     org.json.JSONObject(authBody).optBoolean("ok", false)
@@ -1678,7 +1719,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 var recvNonce = 0L
                 val assemblies = mutableMapOf<Long, MutableMap<Int, ByteArray>>()
 
-                fun sendRequest(streamId: Long, service: Long, verb: String, path: String, body: ByteArray) {
+                fun sendRequest(streamId: Long, service: Long, verb: String, path: String, body: ByteArray) { requireGate(submitted)
                     var app = MusePbWriter().string(1, verb).string(2, path)
                         .bytes(3, MusePbWriter().string(1, "Accept-Encoding").string(2, "identity").finish())
                     if (verb != "GET" || body.isNotEmpty()) {
@@ -1715,17 +1756,17 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val raw = lineBuf.substring(0, idx).trim()
                         lineBuf.delete(0, idx + 1)
                         val line = raw.removePrefix("data:").trim()
-                        if (line.isEmpty() || lines.size >= 2000) continue
+                        if (line.isEmpty()) continue
+                        if (lines.size >= 2000) { lines.add("{\"event\":\"approval.malformed_overflow\"}"); continue }
                         lines.add(line)
                         val low = line.lowercase()
                         if (low.contains("delta.message_done")) {
                             sawDone = true
                             if (settleAt == 0L) settleAt = System.currentTimeMillis() + 2500
                         }
+                        val evName = try { org.json.JSONObject(line).optString("event").ifEmpty { org.json.JSONObject(line).optString("type") }.lowercase() } catch (e: Exception) { "" }
                         if (!approvalRequested && submitted &&
-                            (low.contains("approval_request") || low.contains("approval.request") ||
-                                low.contains("sentinel.approval") || low.contains("permission_request") ||
-                                low.contains("requires_action") || low.contains("needs_review"))
+                            (evName.contains("approval") || evName.contains("permission") || evName.contains("review") || evName.contains("requires_action") || evName.contains("needs_review"))
                         ) {
                             // 审批 sentinel:核实待审批,只上报不决策
                             approvalRequested = true
@@ -1753,7 +1794,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 var lastEventAt = System.currentTimeMillis()
                 while (System.currentTimeMillis() < hardDeadline) {
                     if (settleAt > 0 && System.currentTimeMillis() >= settleAt) break
-                    if (approvalRequested && approvalJson != null) break
+                    if (approvalRequested && approvalJson != null && try { org.json.JSONObject(approvalJson); true } catch (e: Exception) { try { org.json.JSONArray(approvalJson); true } catch (e2: Exception) { false } }) break
                     if (approvalRequested && System.currentTimeMillis() > approvalDeadline) break
                     if (System.currentTimeMillis() - lastEventAt > 90_000) break
                     conn.setTimeoutMs(1000)
@@ -1864,8 +1905,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (cookie.isNullOrEmpty() || !hasSessionCookie(binding.channel, cookie)) {
             result.error("QUOTA_NEEDS_AUTH", null, null); return
         }
-        thread {
-            try {
+        val gateChannel = binding.channel
+        thread { setGateCtx(call, gateChannel); try { requireGate();
                 val json = if (binding.channel == "cue") {
                     val token = cueToken(cookie)
                     val (st, body) = cueRpc(cookie, token, "user.v1.UserService/GetAvailableCredits", "{}")
@@ -1956,7 +1997,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             result.error("DOM_NEEDS_AUTH", null, null); return
         }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        handler.post {
+        handler.post { setGateCtx(call, bound.second.channel)
             var done = false
             var submitted = false
             var domPartial = ""
@@ -2003,9 +2044,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val probeJs = """
                 (function(){
                   var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
-                  function first(sels){for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(e)return e;}return null;}
+                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
                   var texts=[];
-                  for(var i=0;i<asst.length;i++){var els=document.querySelectorAll(asst[i]);
+                  var ds2=docs(document,[]);for(var i=0;i<asst.length;i++){var els=[];for(var q=0;q<ds2.length;q++){els=els.concat([].slice.call(ds2[q].querySelectorAll(asst[i])));}
                     for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t)texts.push(t);}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   return JSON.stringify({composer:!!first(comp),texts:texts.slice(-5),
@@ -2019,7 +2060,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 (function(){
                   var comp=${jsArray(composerSel)}, send=${jsArray(sendSel)};
                   var text=${org.json.JSONObject.quote(prompt)};
-                  function first(sels){for(var i=0;i<sels.length;i++){var e=document.querySelector(sels[i]);if(e)return e;}return null;}
+                  function docs(d,acc){acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length;i++){try{if(f[i].contentDocument)docs(f[i].contentDocument,acc);}catch(e){}}return acc;} function first(sels){var ds=docs(document,[]);for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var e=ds[j].querySelector(sels[i]);if(e)return e;}}return null;}
                   var el=first(comp); if(!el) return 'no-composer';
                   el.focus();
                   if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){
@@ -2037,6 +2078,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 })()
             """.trimIndent()
             var baseline = listOf<String>()
+            var baselineStable = 0
+            var lastBaseline = listOf<String>()
             var phase = 0 // 0 等 composer,1 等回复
             var stable = 0
             var lastText = ""
@@ -2078,6 +2121,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         baseline = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                         }
+                        // 基线竞态:页面未稳时旧回复未渲染,稳定 2 轮再填
+                        if (baseline == lastBaseline) baselineStable++ else { baselineStable = 0; lastBaseline = baseline }
+                        if (baselineStable < 1) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
+                        try { requireGate() } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
                             if (done) return@evaluateJavascript
                             val how = fillRaw?.trim('"') ?: ""
@@ -2107,6 +2154,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                 }
             }
+            try { requireGate() } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@post }
             wv.loadUrl(loginUrl)
             handler.postDelayed({ tick() }, 1500)
         }

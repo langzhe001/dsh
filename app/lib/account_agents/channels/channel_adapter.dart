@@ -4,6 +4,8 @@
 // 一律不重发(重复提交既刷风控又可能双扣额度)。
 // 协议细节逐渠道对照原项目实现,未联调渠道默认关、标实验性
 // (D-10/D-16),不得冒充接通。
+import 'dart:convert';
+
 import '../gate/account_channel_gate.dart';
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
@@ -306,30 +308,61 @@ abstract final class ChannelFlow {
   /// 不强转崩;未知结构错误一律 protocolChanged 停号,不落
   /// network/unknown 被 persistStop 放行。
   static int? _numCode(Object? v) => v is num ? v.toInt() : (v is String ? int.tryParse(v.trim()) : null);
-  static const _benign = {'ok','success','successful','active','assigned','pending','running','completed','complete','done','stopped','ready','idle','none','null','true','1','0','200','streaming','in_progress','in progress','queued','waiting','open','closed','resolved','approved','denied','dismissed','expired','cancelled','canceled'};
+  static String _normBenign(Object? v) => '$v'.trim().toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ').replaceAll(RegExp(r'\s+'), ' ');
+  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','denied','dismissed','expired','cancelled','canceled','terminated','aborted'};
   static bool _benignValue(Object? v) {
-    if (v == null || v == false) return true;
-    if (v is num) return v == 0 || v == 1 || v == 200;
-    final t = '$v'.trim().toLowerCase();
+    if (v == null) return true;
+    if (v is bool) return v;
+    if (v is num) return v == 0 || v == 1 || (v >= 200 && v < 300);
+    final t = _normBenign(v);
+    final n = int.tryParse(t);
+    if (n != null) return n == 0 || n == 1 || (n >= 200 && n < 300);
     return t.isEmpty || _benign.contains(t);
   }
   static bool _falseValue(Object? v) => v == false || v == 0 || (v is String && {'false','0','no'}.contains(v.trim().toLowerCase()));
+
+  /// 唯一响应分类器:body 结构优先(递归任意层 result/payload/
+  /// response/data/body 与列表),body 无结构错误才用 HTTP 状态兜底;
+  /// body 具体类与状态类合并只升不降(403+验证码不降 auth)。
+  static ChannelErrorKind classifyResponse(int? statusCode, String body) {
+    ChannelErrorKind? bodyKind;
+    try {
+      final v = jsonDecode(body);
+      if (v is Map) bodyKind = structuredErrorKind(v.cast<String, dynamic>());
+      if (v is List) {
+        for (final e in v) {
+          if (e is Map) {
+            final k = structuredErrorKind(e.cast<String, dynamic>());
+            if (k != null) bodyKind = bodyKind == null ? k : mergeKind(bodyKind, k);
+          }
+        }
+      }
+    } catch (_) {}
+    final statusKind = classify(statusCode, bodyKind == null && statusCode != null && statusCode >= 400 ? body : '');
+    return bodyKind == null ? statusKind : mergeKind(bodyKind, statusKind);
+  }
 
   static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
     final hints = <String>[];
     int? status;
     var hasError = false;
-    void addField(Object? v, {bool errorContext = false}) {
-      if (v == null) return;
+    void addField(Object? v, {bool errorContext = false, int depth = 0}) {
+      if (v == null || depth > 12) return;
       if (v is Map) {
-        for (final k in ['code','error_code','errorCode','err_code','ret_code','status_code','type','status','name','message','detail']) {
-          if ((k == 'message' || k == 'detail') && !errorContext) continue;
-          addField(v[k], errorContext: true);
+        // 任意嵌套层都查结构字段;message/detail 仅错误上下文。
+        for (final k in ['code','error_code','errorCode','err_code','ret_code','status_code','http_status','type','status','state','name','reason','message','detail']) {
+          if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name') && !errorContext) continue;
+          if (k == 'type') { final t = '${v[k] ?? ''}'.toLowerCase(); if (!['error','fail','rate','captcha','banned','quota','unauth','risk','suspend'].any(t.contains)) continue; }
+          if (v.containsKey(k)) addField(v[k], errorContext: true, depth: depth + 1);
+        }
+        if (_falseValue(v['success']) || _falseValue(v['ok'])) hasError = true;
+        for (final k in ['error','errors','data','result','payload','response','body','detail','cause']) {
+          if (v.containsKey(k)) addField(v[k], errorContext: errorContext || k == 'error' || k == 'errors' || k == 'cause', depth: depth + 1);
         }
         return;
       }
-      if (v is List) { for (final e in v) { addField(e, errorContext: errorContext); } return; }
-      if (v is bool) { if (v && errorContext) hasError = true; return; }
+      if (v is List) { for (final e in v) { addField(e, errorContext: errorContext, depth: depth + 1); } return; }
+      if (v is bool) { if (errorContext && v) hasError = true; return; }
       if (_benignValue(v)) return;
       final text = '$v'.trim();
       hasError = true;
@@ -338,22 +371,7 @@ abstract final class ChannelFlow {
       if (n != null && n >= 400) status ??= n;
       if (n != null && status == null && errorContext) status = n;
     }
-    if (_falseValue(body['success']) || _falseValue(body['ok'])) hasError = true;
-    addField(body['error'], errorContext: true);
-    addField(body['errors'], errorContext: true);
-    for (final k in ['error_code','errorCode','err_code','ret_code','status_code','status']) {
-      addField(body[k], errorContext: k != 'status');
-    }
-    final type = '${body['type'] ?? ''}'.trim().toLowerCase();
-    if (type.contains('error') || type.contains('fail') || type.contains('rate') || type.contains('captcha') || type.contains('banned') || type.contains('quota') || type.contains('unauth')) {
-      addField(body['type'], errorContext: true);
-    }
-    if (!_benignValue(body['code'])) addField(body['code'], errorContext: true);
-    final data = body['data'];
-    if (data is Map) {
-      final inner = structuredErrorKind(data.cast<String, dynamic>());
-      if (inner != null) return hasError ? mergeKind(inner, _kindFrom(hints, status)) : inner;
-    }
+    addField(body);
     if (!hasError) return null;
     return _kindFrom(hints, status);
   }
@@ -486,8 +504,11 @@ abstract final class ChannelFlow {
         _ => Future.value(account),
       };
     } catch (_) {
+      if (token != null) AntiBanPolicy.deactivateQuarantineToken(token);
+      try { await store.invalidateManualQuota(account); } catch (_) {}
       return; // 隔离保留 fail-closed,原异常(含 partial/审批)由调用方重抛
     }
+    try { await store.invalidateManualQuota(account); } catch (_) {}
     // 停号已落盘:只清自己令牌。并发他人/无主/损坏令牌保留,
     // 不得整渠道清除放行未落盘的停号(换号续打窗口)。
     if (token != null) {

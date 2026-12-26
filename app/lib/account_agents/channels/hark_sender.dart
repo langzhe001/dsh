@@ -90,6 +90,9 @@ abstract final class HarkSender {
     Duration pollInterval = const Duration(milliseconds: 450),
   }) async {
     ChannelFlow.requireVerifiedSend(account);
+    final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+    void gateStep() { if (Zone.current[#accountGateEpoch] != null) AccountChannelGate.requireEpoch(AccountChannel.hark, epoch0); }
+    gateStep();
     final t = transport ?? AccountProfileStoreBridge.harkRequest;
     final tz = (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone!;
     // 1) 主会话
@@ -99,7 +102,7 @@ abstract final class HarkSender {
       throw HarkSendException(
         'Hark 主会话 HTTP $mainStatus',
         outcome: TurnOutcome.notSubmitted,
-        kind: ChannelFlow.classify(mainStatus, mainBody),
+        kind: ChannelFlow.classifyResponse(mainStatus, mainBody),
       );
     }
     final mainJson = _json(mainBody);
@@ -118,7 +121,7 @@ abstract final class HarkSender {
     // 无基线时旧 assistant 回复会被误认本轮回复(假回复)。
     final seenFrames = <String>{};
     var baselineOk = false;
-    for (var i = 0; i < 2 && !baselineOk; i++) {
+    for (var i = 0; i < 2 && !baselineOk; i++) { gateStep();
       baselineOk = await _poll(t, account, cid, managerId, messages, seenFrames: seenFrames, requireSnapshot: true);
     }
     if (!baselineOk) {
@@ -136,6 +139,7 @@ abstract final class HarkSender {
       'idempotencyKey': _uuid(),
       'responseMessageId': responseId,
     });
+    gateStep();
     int sendStatus;
     String sendBody;
     try {
@@ -163,7 +167,7 @@ abstract final class HarkSender {
       throw HarkSendException(
         'Hark 发送 HTTP $sendStatus',
         outcome: definite ? TurnOutcome.notSubmitted : TurnOutcome.unknown,
-        kind: ChannelFlow.classify(sendStatus, sendBody),
+        kind: ChannelFlow.classifyResponse(sendStatus, sendBody),
       );
     }
     if (_jsonOrNull(sendBody) == null && sendBody.trim().isNotEmpty) {
@@ -177,7 +181,7 @@ abstract final class HarkSender {
     final deadline = DateTime.now().add(pollDeadline);
     var settled = 0;
     var lastText = '';
-    while (DateTime.now().isBefore(deadline)) {
+    while (DateTime.now().isBefore(deadline)) { gateStep();
       var pollOk = false;
       try {
         pollOk = await _poll(t, account, cid, managerId, messages, submitted: true, seenFrames: seenFrames);
@@ -219,7 +223,7 @@ abstract final class HarkSender {
   static void _throwIfAuth(int status, [String body = '']) {
     if (status == 401 || status == 403) {
       // 分类优先:403 带封号/验证码/风控文案按该类停号,不抢先 auth。
-      final kind = ChannelFlow.classify(status, body);
+      final kind = ChannelFlow.classifyResponse(status, body);
       throw HarkSendException('Hark 登录已过期或被风控拦截',
           outcome: TurnOutcome.notSubmitted,
           kind: kind == ChannelErrorKind.unknown ? ChannelErrorKind.auth : kind);
@@ -257,13 +261,13 @@ abstract final class HarkSender {
       'first': '1',
     });
     if (status == 401 || status == 403) {
-      final kind = ChannelFlow.classify(status, body);
+      final kind = ChannelFlow.classifyResponse(status, body);
       throw HarkSendException('Hark 登录已过期或被风控拦截',
           outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
           kind: kind == ChannelErrorKind.unknown ? ChannelErrorKind.auth : kind);
     }
     if (status < 200 || status >= 300) {
-      final kind = ChannelFlow.classify(status, body);
+      final kind = ChannelFlow.classifyResponse(status, body);
       if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
         throw HarkSendException('Hark 轮询 HTTP $status',
             outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: kind);
@@ -291,7 +295,7 @@ abstract final class HarkSender {
       if (v == null) return false;
       // frame 严格:未知 type/结构错误不算基线成功。
       final type = v['type'];
-      if (type == 'error' || ChannelFlow.structuredErrorKind(v) != null && (type != 'snapshot' && type != 'patches' || v.containsKey('error') || v.containsKey('error_code') || v['success'] == false)) {
+      if (type == 'error' || ChannelFlow.structuredErrorKind(v) != null) {
         // 帧级结构化错误统一停号,不当畸形帧吞成 network。
         throw HarkSendException('Hark 帧错误体',
             outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
@@ -548,10 +552,11 @@ abstract final class HarkSender {
       AntiBanPolicy.beginInFlight(reservation.token);
       await store.markUsed(account, now, reservationToken: reservation.token);
       final gateEpoch = AccountChannelGate.epoch;
-      final result = await sendOnce(account, prompt, transport: transport);
+      final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw HarkSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
+      try { await store.invalidateManualQuota(account); } catch (_) {}
       return result;
     } on HarkSendException catch (e) {
       // 错误生产者:auth/banned->NeedsAuth,429/风控->冷却,协议->停用。

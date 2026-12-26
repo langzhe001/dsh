@@ -318,7 +318,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       return;
     }
     await _guard(() async {
-      await _store.recordManualQuota(account, v);
+      await _store.recordManualQuota(account, v, expectedQuotaUpdatedMs: account.quotaUpdatedMs);
       _snack('额度已人工确认:已用 $v%(24 小时内有效)');
     });
   }

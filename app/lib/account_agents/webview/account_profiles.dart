@@ -7,6 +7,7 @@
 // cookie 无原始返回:原生侧 Keystore 加密落盘,只回 last-4 掩码;
 // Dart vault 只存捕获标记。绑定 profile->account+channel+域白名单
 // (描述符单源下发),收养无绑定既有 profile 一律拒绝。
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ import '../vault/account_vault.dart';
 enum ProfileExistence { bound, absent, unboundOrMismatch }
 
 abstract final class AccountProfileStoreBridge {
+  static int get _gateEpoch => Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
   static const _channel = MethodChannel('dsh/account_profiles');
 
   /// WebView 已绑定 profile、登录面已建成(原生 PlatformView)。
@@ -181,7 +183,7 @@ abstract final class AccountProfileStoreBridge {
         !inDomain) {
       throw StateError('COOKIE_URL_DOMAIN_MISMATCH');
     }
-    final mask = await _channel.invokeMethod<String>('captureCookies', {
+    final mask = await _channel.invokeMethod<String>('captureCookies', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'url': url,
       'channel': account.channel.name,
@@ -223,7 +225,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.hark);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('harkRequest', {
+    final r = await _channel.invokeMapMethod<String, Object?>('harkRequest', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'hark',
@@ -249,7 +251,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.cue);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('cueSend', {
+    final r = await _channel.invokeMapMethod<String, Object?>('cueSend', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'cue',
@@ -277,7 +279,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('xiaodouSend', {
+    final r = await _channel.invokeMapMethod<String, Object?>('xiaodouSend', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'xiaodou',
@@ -306,7 +308,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.muse);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('museSend', {
+    final r = await _channel.invokeMapMethod<String, Object?>('museSend', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'muse',
@@ -342,7 +344,7 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
     // 选择器单源在 dom_sender genericDomAdapter;此处内联同集避免循环 import。
-    final r = await _channel.invokeMethod<String>('domSend', {
+    final r = await _channel.invokeMethod<String>('domSend', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,
@@ -381,7 +383,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMethod<String>('quotaFetch', {
+    final r = await _channel.invokeMethod<String>('quotaFetch', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,
@@ -399,7 +401,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeListMethod<Object?>('xiaodouRecent', {
+    final r = await _channel.invokeListMethod<Object?>('xiaodouRecent', {'gateEpoch': _gateEpoch,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'xiaodou',

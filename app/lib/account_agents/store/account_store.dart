@@ -603,7 +603,7 @@ final class AccountStore {
 
   /// 手动额度守卫:仅无抓取源渠道、门开、已认证、非 needsAuth/
   /// 冷却/忙/隔离;抓取额度禁止手动覆盖;值域 0..100。
-  Future<AccountRecord> recordManualQuota(AccountRecord record, int usedPercent) => _serialized(() async {
+  Future<AccountRecord> recordManualQuota(AccountRecord record, int usedPercent, {int? expectedQuotaUpdatedMs}) => _serialized(() async {
     if (usedPercent < 0 || usedPercent > 100) throw StateError('QUOTA_VALUE_INVALID');
     final stored = await _bound(record);
     AccountChannelGate.require(stored.channel);
@@ -615,17 +615,27 @@ final class AccountStore {
       throw StateError('QUOTA_MANUAL_NOT_ALLOWED');
     }
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (!stored.authenticated ||
-        stored.needsAuth ||
-        stored.cooldownUntilMs > now ||
-        stored.busyUntilMs > now ||
-        AntiBanPolicy.isQuarantined(stored.channel)) {
+    final all = await _list();
+    if (!stored.enabled || stored.riskAcknowledgedMs <= 0 ||
+        !stored.authenticated || stored.authSource != AuthSource.verified || !stored.authCookieExact ||
+        stored.needsAuth || stored.hasProxy ||
+        stored.cooldownUntilMs > now || stored.busyUntilMs > now ||
+        AntiBanPolicy.isQuarantined(stored.channel) || AntiBanPolicy.isQuotaBusy(stored.id) ||
+        AntiBanPolicy.isReserved(stored.id, now) ||
+        all.any((a) => a.channel == stored.channel && a.id != stored.id && (a.needsAuth || a.cooldownUntilMs > now))) {
       throw StateError('QUOTA_MANUAL_GUARD');
     }
     if (stored.quotaSource == 'fetched' && !stored.quotaStale(now)) {
       throw StateError('QUOTA_FETCHED_NOT_MANUAL');
     }
-    return _recordQuota(stored, usedPercent, source: 'manual');
+    return _recordQuota(stored, usedPercent, source: 'manual', expectedQuotaUpdatedMs: expectedQuotaUpdatedMs);
+  });
+
+  /// 手动额度消费:一轮提交/未知/成功后失效,快照不得 24h 连发。
+  Future<void> invalidateManualQuota(AccountRecord record) => _serialized(() async {
+    final stored = await _bound(record);
+    if (stored.quotaSource != 'manual' || stored.quotaUsedPercent == null) return;
+    await _recordQuota(stored, null, source: null);
   });
 
   /// 抓取额度落盘(syncQuota 专用):CAS+抓取开始时刻打戳,
@@ -776,8 +786,7 @@ final class AccountStore {
       ),
       trustedTransition: true,
     );
-    try { await AntiBanPolicy.recoverQuarantine(stored.channel); } catch (_) {}
-    return recovered;
+    return recovered; // 不整清隔离:他号在飞令牌保留
   });
 
   Future<void> _deleteCaptureMarker(AccountRecord stored) async {

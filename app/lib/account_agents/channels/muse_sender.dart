@@ -21,6 +21,7 @@
 // 未提交时许 DOM 回退(ChannelFlow.fallbackStep 精确 CVM 词界),
 // 其余失败只抛不降级重发。
 // 诚实标注:未真机联调,实验性;附件上传/媒体/额度/旁聊未接。
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart' show PlatformException;
@@ -108,6 +109,7 @@ class MuseStreamAccumulator {
   ChannelErrorKind? structuredKind;
   bool malformedSentinel = false;
   final pendingApprovalIds = <String>{};
+  final decidedApprovalIds = <String>{};
   bool unknownApproval = false;
   bool get hasPendingApproval => unknownApproval || pendingApprovalIds.isNotEmpty || (approvalSignal && approvalId == null);
 
@@ -181,12 +183,21 @@ class MuseStreamAccumulator {
         (terminalStatus.contains(statusText) || (tokens.intersection(terminalStatus).isNotEmpty && !tokens.contains('not')));
     if (isTerminalApproval) {
       if (hint.isNotEmpty) {
+        decidedApprovalIds.add(hint); // 墓碑:乱序/重放 pending 不复活
         pendingApprovalIds.remove(hint);
-        if (approvalId == hint && pendingApprovalIds.isEmpty) { approvalId = null; approvalSignal = false; }
+      }
+      if (pendingApprovalIds.isEmpty) {
+        unknownApproval = false; approvalSignal = false; approvalId = null;
+      } else if (approvalId == hint || approvalId == null) {
+        approvalId = pendingApprovalIds.first;
       }
     } else if (isMuseApprovalEvent(low) || statusText == 'pending' && hint.isNotEmpty) {
-      approvalSignal = true;
-      if (hint.isNotEmpty) { pendingApprovalIds.add(hint); approvalId = hint; } else { unknownApproval = true; }
+      if (hint.isNotEmpty && decidedApprovalIds.contains(hint)) {
+        // 已决墓碑命中:忽略重放
+      } else {
+        approvalSignal = true;
+        if (hint.isNotEmpty) { pendingApprovalIds.add(hint); approvalId = hint; } else { unknownApproval = true; }
+      }
     }
     // payload 错误码字段(code/error_code/type)同样参与分类:
     // 事件名无 error 时 rate_limited/account_disabled 不得漏判。
@@ -457,10 +468,11 @@ abstract final class MuseSender {
       await store.markUsed(account, now, reservationToken: reservation.token);
       final nodeId = 'node-${now.toRadixString(16)}-${account.id.hashCode.abs().toRadixString(16)}';
       final gateEpoch = AccountChannelGate.epoch;
-      final result = await sendOnce(account, prompt, nodeId: nodeId, transport: transport);
+      final result = await runZoned(() => sendOnce(account, prompt, nodeId: nodeId, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw MuseSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
+      try { await store.invalidateManualQuota(account); } catch (_) {}
       return result;
     } on MuseSendException catch (e) {
       await ChannelFlow.persistStop(store, account, e.kind, originalError: e, outcome: e.outcome, needsApproval: e.needsApproval);
