@@ -22,8 +22,7 @@ import 'account_store.dart';
 class QuotaWindow {
   QuotaWindow({required int usedPercent, this.resetAtMs, this.windowSeconds})
     : usedPercent = usedPercent.clamp(0, 100) {
-    if ((resetAtMs != null &&
-            (resetAtMs! <= DateTime.now().millisecondsSinceEpoch || resetAtMs! > 4102444800000)) ||
+    if ((resetAtMs != null && (resetAtMs! <= DateTime.now().millisecondsSinceEpoch || resetAtMs! > 4102444800000)) ||
         (windowSeconds != null && (windowSeconds! <= 0 || windowSeconds! > 31536000))) {
       throw ArgumentError('QUOTA_WINDOW_INVALID');
     }
@@ -55,8 +54,12 @@ abstract final class QuotaBoard {
 }
 
 class ImportPreview {
-  ImportPreview._({required List<AccountRecord> records, required this.warnings, required this.issuedMs, required this.consentSeq})
-    : records = List.unmodifiable(records);
+  ImportPreview._({
+    required List<AccountRecord> records,
+    required this.warnings,
+    required this.issuedMs,
+    required this.consentSeq,
+  }) : records = List.unmodifiable(records);
   final List<AccountRecord> records;
   final List<String> warnings;
   final int issuedMs;
@@ -134,7 +137,7 @@ abstract final class EncryptedExport {
       _checkField(a.label, _maxFieldChars, 'label');
       _checkField(a.timezone, 64, 'timezone');
       _checkField(a.userAgent, _maxFieldChars, 'userAgent');
-      if (a.id.isEmpty || a.label.isEmpty || a.id.contains('\u0000') || a.label.contains('\u0000')) {
+      if (!isValidAccountId(a.id) || a.label.isEmpty || a.label.contains('\u0000')) {
         throw ArgumentError('EXPORT_FIELD_EMPTY');
       }
       if (a.channel == AccountChannel.custom
@@ -226,9 +229,7 @@ abstract final class EncryptedExport {
       final label = e['label'];
       final channelName = e['channel'];
       if (id is! String ||
-          id.isEmpty ||
-          id.contains('\u0000') ||
-          id.length > 128 ||
+          !isValidAccountId(id) ||
           label is! String ||
           label.isEmpty ||
           label.length > _maxFieldChars ||

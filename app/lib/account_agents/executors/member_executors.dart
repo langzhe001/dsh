@@ -3,6 +3,7 @@
 // 调用方声称就绪不作数,未注册成员 selectable 恒 false。
 // 骨架:接口+注册+派发已通;逐渠道私有协议发送未联调前
 // 不得注册账号渠道执行器冒充接通(D-10/D-16)。
+import '../gate/account_channel_gate.dart' show isValidAccountId;
 import '../registry/account_registry.dart' show MemberKind;
 
 /// 一轮成员发送结果:文本或抛错;提交三态由渠道层判定。
@@ -23,7 +24,7 @@ abstract final class MemberExecutorRegistry {
   /// 注册执行器;hiveSeat 不自动化,拒绝注册。
   static void register(MemberExecutor executor) {
     if (executor.kind == MemberKind.hiveSeat) throw StateError('HIVE_SEAT_NO_EXECUTOR');
-    if (executor.id.isEmpty) throw ArgumentError('EXECUTOR_ID_EMPTY');
+    if (!isValidAccountId(executor.id)) throw ArgumentError('EXECUTOR_ID_INVALID');
     _executors[_key(executor.id, executor.kind)] = executor;
   }
 

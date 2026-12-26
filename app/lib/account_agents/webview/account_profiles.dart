@@ -27,17 +27,24 @@ abstract final class AccountProfileStoreBridge {
   /// 登录面 PlatformView 类型(与原生 LOGIN_VIEW_TYPE 一致)。
   static const loginViewType = 'dsh/account_login_webview';
 
-  /// 登录面导航白名单:描述符 cookie 域单源;无描述符为空(拒绝加载)。
-  static List<String> allowedHostsFor(AccountRecord account) =>
-      descriptorForAccount(account)?.cookieDomains ?? const [];
+  /// 登录面导航白名单:描述符认证域(authHosts,与 cookie 域分开);
+  /// 无描述符为空(拒绝加载)。
+  static List<String> allowedHostsFor(AccountRecord account) => descriptorForAccount(account)?.authHosts ?? const [];
+
+  static void _requireValidIds(AccountRecord account) {
+    if (!isValidAccountId(account.id) || !isValidAccountId(account.profileId)) {
+      throw ArgumentError('ACCOUNT_ID_INVALID');
+    }
+  }
 
   /// 登录面创建参数;门关/gemini/无描述符直接抛,不产出可加载参数。
   static Map<String, Object?> loginViewParams(AccountRecord account) {
+    _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
     final descriptor = descriptorForAccount(account);
-    if (descriptor == null || descriptor.cookieDomains.isEmpty || descriptor.loginUrl.isEmpty) {
+    if (descriptor == null || descriptor.authHosts.isEmpty || descriptor.loginUrl.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
     return {
@@ -45,7 +52,8 @@ abstract final class AccountProfileStoreBridge {
       'accountId': account.id,
       'channel': account.channel.name,
       'loginUrl': descriptor.loginUrl,
-      'allowedHosts': descriptor.cookieDomains,
+      'allowedHosts': descriptor.authHosts,
+      'cookieDomains': descriptor.cookieDomains,
     };
   }
 
@@ -53,6 +61,7 @@ abstract final class AccountProfileStoreBridge {
 
   /// 建 profile 并绑定账号:门开+非 gemini+描述符域下发原生。
   static Future<void> create(AccountRecord account) async {
+    _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
@@ -70,11 +79,17 @@ abstract final class AccountProfileStoreBridge {
   }
 
   /// 删除须带账号绑定核实(原生侧);关门状态下也必须能清理,故不查门。
-  static Future<bool> delete(String profileId, String accountId) async =>
-      await _channel.invokeMethod<bool>('deleteProfile', {'profileId': profileId, 'accountId': accountId}) ?? false;
+  static Future<bool> delete(String profileId, String accountId) async {
+    if (!isValidAccountId(profileId) || !isValidAccountId(accountId)) {
+      throw ArgumentError('ACCOUNT_ID_INVALID');
+    }
+    return await _channel.invokeMethod<bool>('deleteProfile', {'profileId': profileId, 'accountId': accountId}) ??
+        false;
+  }
 
   /// 列表门控:只列本账号绑定 profile,门关不列,不暴露全部 profile 名。
   static Future<List<String>> list(AccountRecord account) async {
+    _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     return (await _channel.invokeListMethod<String>('listProfiles', {
@@ -88,6 +103,7 @@ abstract final class AccountProfileStoreBridge {
   /// 删除核实三态:bound=绑定存在,absent=确不存在,
   /// unboundOrMismatch=存在但绑定不符/无绑定(不得当已清)。
   static Future<ProfileExistence> exists(AccountRecord account) async {
+    _requireValidIds(account);
     final v = await _channel.invokeMethod<String>('existsProfile', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -102,7 +118,7 @@ abstract final class AccountProfileStoreBridge {
 
   /// 门开+账号渠道匹配+URL 域在描述符白名单内时,原生捕获 cookie
   /// 加密落盘,只回掩码;vault 存标记不存原始 cookie。
-  static Future<String?> captureCookieToVault({
+  static Future<String> captureCookieToVault({
     required AccountRecord account,
     required String url,
     required AccountVault vault,
@@ -117,12 +133,21 @@ abstract final class AccountProfileStoreBridge {
     }.contains(account.channel)) {
       throw StateError('COOKIE_CAPTURE_NOT_IN_FLOW:${account.channel.name}');
     }
+    _requireValidIds(account);
     AccountChannelGate.require(account.channel);
-    // 捕获白名单:仅未认证(登录中)/正常/额度警告可捕获;
-    // 禁用/未确认/needsAuth/冷却/忙/耗尽一律拒绝。
-    final block = ChannelFlow.startBlock(account, DateTime.now().millisecondsSinceEpoch);
-    if (block != null && block != ChannelStartBlock.unauthenticated) {
-      throw StateError('COOKIE_CAPTURE_BLOCKED:${block.name}');
+    // 捕获白名单(H1):登录确认发生在启用前,故禁用+未认证、
+    // 禁用+needsAuth(重新登录)必须可捕获;启用中正常/额度警告
+    // 可刷新捕获。忙碌一律拒绝;启用态冷却/耗尽拒绝(停号不撞)。
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final loginCapture = !account.enabled && (!account.authenticated || account.needsAuth);
+    final refreshCapture =
+        account.enabled &&
+        account.authenticated &&
+        !account.needsAuth &&
+        account.cooldownUntilMs <= nowMs &&
+        (account.quotaUsedPercent ?? 0) < 100;
+    if (account.busyUntilMs > nowMs || (!loginCapture && !refreshCapture)) {
+      throw StateError('COOKIE_CAPTURE_BLOCKED');
     }
     final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.cookieDomains.isEmpty) {
@@ -144,7 +169,10 @@ abstract final class AccountProfileStoreBridge {
       'channel': account.channel.name,
       'accountId': account.id,
     });
-    if (mask == null || mask.isEmpty) return null;
+    // H2:非空掩码才算捕获成功;空 cookie 不写标记、不置认证。
+    if (mask == null || mask.isEmpty) {
+      throw StateError('COOKIE_CAPTURE_EMPTY:未捕获到登录 cookie,请完成登录后再确认');
+    }
     await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', 'native-captured:$mask');
     return mask;
   }

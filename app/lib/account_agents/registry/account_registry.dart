@@ -56,22 +56,22 @@ class RegistryMember {
       // externalApi/dshBackend:执行器注册表核实就绪即可选(无账号门);
       // hiveSeat 永不自动化选用。
       (kind == MemberKind.externalApi || kind == MemberKind.dshBackend
-          ? executorReady
-          : kind == MemberKind.accountChannel &&
-      executorReady &&
-      channel != null &&
-      channel != AccountChannel.gemini &&
-      channel != AccountChannel.instinct &&
-      channel != AccountChannel.grok &&
-      channel != AccountChannel.dot &&
-      account != null &&
-      account!.id == id &&
-      account!.channel == channel &&
-      (channel != AccountChannel.custom ||
-          (AccountStore.validCustomOrigin(account!.customSiteOrigin) &&
-              AccountChannelGate.allowsCustomOrigin(account!.customSiteOrigin))) &&
-      AccountChannelGate.allows(channel!) &&
-      AntiBanPolicy.usable(account!, nowMs));
+      ? executorReady
+      : kind == MemberKind.accountChannel &&
+            executorReady &&
+            channel != null &&
+            channel != AccountChannel.gemini &&
+            channel != AccountChannel.instinct &&
+            channel != AccountChannel.grok &&
+            channel != AccountChannel.dot &&
+            account != null &&
+            account!.id == id &&
+            account!.channel == channel &&
+            (channel != AccountChannel.custom ||
+                (AccountStore.validCustomOrigin(account!.customSiteOrigin) &&
+                    AccountChannelGate.allowsCustomOrigin(account!.customSiteOrigin))) &&
+            AccountChannelGate.allows(channel!) &&
+            AntiBanPolicy.usable(account!, nowMs));
 }
 
 abstract final class AccountRegistry {
@@ -79,22 +79,23 @@ abstract final class AccountRegistry {
   /// executorReadyIds 为旧签名保留,调用方声称就绪不作数。
   static List<RegistryMember> fromAccounts(List<AccountRecord> accounts, {Set<String> executorReadyIds = const {}}) => [
     for (final a in accounts)
-      RegistryMember._(
-        id: a.id,
-        kind: MemberKind.accountChannel,
-        label: a.label,
-        channel: a.channel,
-        account: a,
-        executorReady:
-            AccountProfileStoreBridge.webViewBound && MemberExecutorRegistry.isReady(a.id, MemberKind.accountChannel),
-      ),
+      if (isValidAccountId(a.id))
+        RegistryMember._(
+          id: a.id,
+          kind: MemberKind.accountChannel,
+          label: a.label,
+          channel: a.channel,
+          account: a,
+          executorReady:
+              AccountProfileStoreBridge.webViewBound && MemberExecutorRegistry.isReady(a.id, MemberKind.accountChannel),
+        ),
   ];
 
   /// externalApi/dshBackend 成员:executorReady 只认注册表核实,
   /// 调用方声称不作数。entries=(id,kind,label),kind 限两类。
   static List<RegistryMember> fromExternalMembers(List<({String id, MemberKind kind, String label})> entries) => [
     for (final e in entries)
-      if (e.kind == MemberKind.externalApi || e.kind == MemberKind.dshBackend)
+      if ((e.kind == MemberKind.externalApi || e.kind == MemberKind.dshBackend) && isValidAccountId(e.id))
         RegistryMember._(
           id: e.id,
           kind: e.kind,

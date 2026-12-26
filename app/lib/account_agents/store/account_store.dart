@@ -201,7 +201,7 @@ final class AccountStore {
       }
       entries.add(e.cast<String, dynamic>());
     }
-    bool validId(Object? v) => v is String && v.isNotEmpty && v.length <= 128 && !v.contains('\u0000');
+    bool validId(Object? v) => v is String && isValidAccountId(v);
     bool known(Map<String, dynamic> e) {
       bool optStr(String k, int max) => e[k] == null || (e[k] is String && (e[k] as String).length <= max);
       bool optBool(String k) => e[k] == null || e[k] is bool;
@@ -228,6 +228,7 @@ final class AccountStore {
               ? validCustomOrigin(e['customSiteOrigin'] as String?)
               : e['customSiteOrigin'] == null);
     }
+
     // 隔离项进全部碰撞检查:未知/畸形条目的 id/profile 与已知碰撞也拒绝。
     final ids = [
       for (final e in entries)
@@ -338,15 +339,11 @@ final class AccountStore {
   }
 
   Future<AccountRecord> _upsert(AccountRecord record, {bool trustedTransition = false}) async {
-    if (record.id.isEmpty ||
-        record.profileId.isEmpty ||
-        record.id.length > 128 ||
-        record.profileId.length > 128 ||
+    if (!isValidAccountId(record.id) ||
+        !isValidAccountId(record.profileId) ||
         record.label.length > 512 ||
         (record.timezone?.length ?? 0) > 64 ||
         (record.userAgent?.length ?? 0) > 512 ||
-        record.id.contains('\u0000') ||
-        record.profileId.contains('\u0000') ||
         (record.channel == AccountChannel.custom
             ? !validCustomOrigin(record.customSiteOrigin)
             : record.customSiteOrigin != null)) {
@@ -571,21 +568,20 @@ final class AccountStore {
   });
 
   /// 首认证生产者:登录确认后未认证->已认证(仍停用),解启用死锁。
-  Future<AccountRecord> confirmFirstAuth(AccountRecord record, {required bool loginConfirmed}) =>
-      _serialized(() async {
-        if (!loginConfirmed) throw StateError('AUTH_NOT_CONFIRMED');
-        _requireNotDeleting(record.id);
-        AccountChannelGate.require(record.channel);
-        if (record.channel == AccountChannel.custom) {
-          AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
-        }
-        final stored = await _bound(record);
-        if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
-        return _upsert(
-          stored.copyWith(authenticated: true, enabled: false, proxyUrl: null, hasProxy: stored.hasProxy),
-          trustedTransition: true,
-        );
-      });
+  Future<AccountRecord> confirmFirstAuth(AccountRecord record, {required bool loginConfirmed}) => _serialized(() async {
+    if (!loginConfirmed) throw StateError('AUTH_NOT_CONFIRMED');
+    _requireNotDeleting(record.id);
+    AccountChannelGate.require(record.channel);
+    if (record.channel == AccountChannel.custom) {
+      AccountChannelGate.requireCustomOrigin(record.customSiteOrigin);
+    }
+    final stored = await _bound(record);
+    if (stored.needsAuth) throw StateError('AUTH_USE_RECOVER');
+    return _upsert(
+      stored.copyWith(authenticated: true, enabled: false, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
 
   /// 启用生产者:启用须已认证+风险确认+门开;停用随时可。
   Future<AccountRecord> setEnabled(AccountRecord record, bool enabled) => _serialized(() async {
@@ -633,10 +629,11 @@ final class AccountStore {
       if (r.enabled || r.authenticated || r.needsAuth || r.riskAcknowledgedMs != 0 || r.hasProxy) {
         throw StateError('IMPORT_RECORD_NOT_FRESH');
       }
+      if (!isValidAccountId(r.id) || !isValidAccountId(r.profileId)) {
+        throw StateError('IMPORT_ID_INVALID');
+      }
       if (!ids.add(r.id) || !profiles.add(r.profileId)) throw StateError('IMPORT_COLLISION');
-      if (r.channel == AccountChannel.custom
-          ? !validCustomOrigin(r.customSiteOrigin)
-          : r.customSiteOrigin != null) {
+      if (r.channel == AccountChannel.custom ? !validCustomOrigin(r.customSiteOrigin) : r.customSiteOrigin != null) {
         throw StateError('IMPORT_CUSTOM_SITE_INVALID');
       }
     }

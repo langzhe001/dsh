@@ -35,6 +35,7 @@ class ChannelDescriptor {
     required this.loginUrl,
     required this.cookieDomain,
     this.cookieDomains = const [],
+    this.authHosts = const [],
     required this.riskLevel,
     this.experimental = true,
   });
@@ -44,6 +45,10 @@ class ChannelDescriptor {
 
   /// cookie 域白名单单源:原生绑定时由 Dart 下发,原生不再硬编码第二份。
   final List<String> cookieDomains;
+
+  /// 认证导航域白名单:与 cookie 域分开。登录跳转/IdP 只许这些主机
+  /// (含子域),cookie 捕获仍只认 cookieDomains 精确主机。
+  final List<String> authHosts;
 
   /// 封号风险等级:启用页明示。
   final String riskLevel;
@@ -57,6 +62,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://muse.ai/',
     cookieDomain: 'muse.ai',
     cookieDomains: ['muse.ai'],
+    authHosts: ['muse.ai'],
     riskLevel: '高(逆向 Noise 协议)',
   ),
   AccountChannel.hark: ChannelDescriptor(
@@ -64,6 +70,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://app.hark.com/',
     cookieDomain: 'app.hark.com',
     cookieDomains: ['app.hark.com'],
+    authHosts: ['app.hark.com', 'hark.com'],
     riskLevel: '中(OAuth)',
   ),
   AccountChannel.cue: ChannelDescriptor(
@@ -71,6 +78,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://cue.im/',
     cookieDomain: 'cue.im',
     cookieDomains: ['cue.im'],
+    authHosts: ['cue.im', 'manus.im', 'api.manus.im'],
     riskLevel: '高(token 协议)',
   ),
   AccountChannel.xiaodou: ChannelDescriptor(
@@ -78,6 +86,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://www.doubao.com/',
     cookieDomain: 'www.doubao.com',
     cookieDomains: ['www.doubao.com'],
+    authHosts: ['www.doubao.com', 'doubao.com'],
     riskLevel: '高(冒充客户端)',
   ),
   AccountChannel.dot: ChannelDescriptor(
@@ -85,6 +94,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://chatgpt.com/dots',
     cookieDomain: 'chatgpt.com',
     cookieDomains: ['chatgpt.com'],
+    authHosts: ['chatgpt.com', 'auth.openai.com'],
     riskLevel: '高(D-3 默认降级 custom)',
   ),
   AccountChannel.instinct: ChannelDescriptor(
@@ -92,6 +102,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://app.instinct.com/',
     cookieDomain: 'app.instinct.com',
     cookieDomains: ['app.instinct.com'],
+    authHosts: ['app.instinct.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.grok: ChannelDescriptor(
@@ -99,6 +110,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://x.com/i/chat',
     cookieDomain: 'x.com',
     cookieDomains: ['x.com'],
+    authHosts: ['x.com', 'twitter.com'],
     riskLevel: '中(原为桩,按 custom DOM)',
   ),
   AccountChannel.custom: ChannelDescriptor(
@@ -113,6 +125,7 @@ const channelDescriptors = <AccountChannel, ChannelDescriptor>{
     loginUrl: 'https://gemini.google.com/app',
     cookieDomain: 'gemini.google.com',
     cookieDomains: ['gemini.google.com'],
+    authHosts: ['gemini.google.com', 'accounts.google.com'],
     riskLevel: '高(仅手动浏览 D-4)',
   ),
 };
@@ -127,6 +140,7 @@ ChannelDescriptor? descriptorForAccount(AccountRecord account) {
     loginUrl: account.customSiteOrigin!,
     cookieDomain: host,
     cookieDomains: [host],
+    authHosts: [host],
     riskLevel: '中(用户声明站点)',
   );
 }

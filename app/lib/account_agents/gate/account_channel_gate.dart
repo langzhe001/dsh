@@ -68,6 +68,15 @@ class AccountChannelSwitches {
   }
 }
 
+/// 账号/profile id 单源校验:拒点段(.. / .)、斜杠/反斜杠、NUL 与
+/// 路径穿越形态;id 会进媒体目录路径与原生 profile 名,全入口共用。
+bool isValidAccountId(String? id) =>
+    id != null &&
+    id.length <= 128 &&
+    !id.contains('..') &&
+    !id.endsWith('.') &&
+    RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$').hasMatch(id);
+
 /// custom origin 规范化校验(单源):https 精确 origin,拒私网/回环/
 /// 本地名/数字 IP 伪装(foo.localhost、127.1、0177.0.0.1、localhost.)。
 bool isValidCustomOrigin(String? origin) {

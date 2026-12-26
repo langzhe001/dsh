@@ -11,6 +11,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../secrets/secure_storage.dart';
+import '../gate/account_channel_gate.dart' show isValidAccountId;
 
 final class AccountVault {
   AccountVault({AppSecureStorage? storage, SharedPreferences? prefs})
@@ -109,10 +110,7 @@ final class AccountVault {
 
   static String _recordId(String accountId, String kind) => jsonEncode([accountId, kind]);
   static void _checkId(String accountId, [String? kind]) {
-    if (accountId.isEmpty ||
-        accountId.length > 128 ||
-        accountId.contains('\u0000') ||
-        (kind != null && (kind.isEmpty || kind.length > 128 || kind.contains('\u0000')))) {
+    if (!isValidAccountId(accountId) || (kind != null && !isValidAccountId(kind))) {
       throw ArgumentError('VAULT_ID_INVALID');
     }
   }

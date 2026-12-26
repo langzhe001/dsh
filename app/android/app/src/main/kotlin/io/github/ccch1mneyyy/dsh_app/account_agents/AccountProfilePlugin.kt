@@ -95,6 +95,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return false
     }
 
+    private val idPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    private fun validId(id: String?) =
+        id != null && idPattern.matches(id) && !id.contains("..") && !id.endsWith(".") &&
+            !id.contains("/") && !id.contains("\\")
+
     private val domainPattern = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
     private val supported: Boolean
@@ -145,6 +150,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     // 无残留即 absent/删除成功,不堵元数据清理。
                     val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
                     val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
+                    if (!validId(name) || !validId(accountId)) {
+                        return result.error("BAD_ARG", null, null)
+                    }
                     val bound = decodeBinding(bindings().getString(name, null))
                     val cookie = cookieVault().getString(name, null)
                     when (call.method) {
@@ -176,7 +184,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             @Suppress("UNCHECKED_CAST")
                             val domains = (call.argument<List<String>>("domains") ?: emptyList())
                                 .map { it.lowercase().trim() }.distinct().sorted()
-                            val idPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
                             val channels = setOf("muse", "hark", "cue", "xiaodou", "dot", "custom", "instinct", "grok")
                             // 渠道↔域精确主机绑定:muse+evil.com 之类伪造拒绝,
                             // custom 仅用户声明的单一公开主机。
@@ -189,7 +196,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 "instinct" to setOf("app.instinct.com"),
                                 "grok" to setOf("x.com"),
                             )
-                            if (channel !in channels || !idPattern.matches(name) || !idPattern.matches(accountId) ||
+                            if (channel !in channels || !validId(name) || !validId(accountId) ||
                                 domains.isEmpty() || domains.size > 8 ||
                                 domains.any { !domainPattern.matches(it) || isPrivateHost(it) } ||
                                 (channel != "custom" && domains.toSet() != expectedDomains[channel]) ||
@@ -222,6 +229,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         "deleteProfile" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
                             val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
+                            if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             // 删除门控:有绑定须账号一致;无绑定且 profile 存在拒绝盲删。
                             if (bound == null && store.getProfile(name) != null) {
@@ -249,6 +257,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
                             val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
+                            if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             val profile = store.getProfile(name)
                             val ok = bound != null && bound.accountId == accountId && bound.channel == channel &&
@@ -273,6 +282,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val url = call.argument<String>("url") ?: return result.error("BAD_ARG", null, null)
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
                             val accountId = call.argument<String>("accountId") ?: return result.error("BAD_ARG", null, null)
+                            if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
                             if (channel !in setOf("muse", "hark", "cue", "xiaodou")) return result.error("CHANNEL_BLOCKED", channel, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             if (bound == null || bound.accountId != accountId || bound.channel != channel) {
@@ -338,10 +348,29 @@ private class AccountLoginView(
         val parts = boundRaw?.split("\u0000")
         val bindingOk = parts != null && parts.size == 3 && parts[0] == accountId &&
             parts[1] == channel && channel != "gemini"
-        val loginHost = try { URI(loginUrl ?: "").host?.lowercase() } catch (e: Exception) { null }
-        val urlOk = loginUrl != null && loginUrl.startsWith("https://") && loginHost != null &&
+        // 认证域与 cookie 域分开:allowedHosts 须恰为本渠道认证域集合
+        // (custom 恰为绑定域),Dart 传 evil.com 之类一律拒绝。
+        val expectedAuthHosts = mapOf(
+            "muse" to setOf("muse.ai"),
+            "hark" to setOf("app.hark.com", "hark.com"),
+            "cue" to setOf("cue.im", "manus.im", "api.manus.im"),
+            "xiaodou" to setOf("www.doubao.com", "doubao.com"),
+            "dot" to setOf("chatgpt.com", "auth.openai.com"),
+            "instinct" to setOf("app.instinct.com"),
+            "grok" to setOf("x.com", "twitter.com"),
+        )
+        val boundDomains = parts?.getOrNull(2)?.split(",")?.filter { it.isNotEmpty() }?.toSet() ?: emptySet()
+        val authHostsOk = if (channel == "custom") {
+            allowedHosts.toSet() == boundDomains && boundDomains.size == 1
+        } else {
+            allowedHosts.toSet() == expectedAuthHosts[channel]
+        }
+        val loginUri = try { URI(loginUrl ?: "") } catch (e: Exception) { null }
+        val loginHost = loginUri?.host?.lowercase()
+        val urlOk = loginUri != null && loginUri.scheme == "https" && loginUri.userInfo == null &&
+            (loginUri.port == -1 || loginUri.port == 443) && loginHost != null &&
             allowedHosts.any { loginHost == it || loginHost.endsWith(".$it") }
-        if (!supported || profileId == null || !bindingOk || !urlOk || allowedHosts.isEmpty()) {
+        if (!supported || profileId == null || !bindingOk || !authHostsOk || !urlOk || allowedHosts.isEmpty()) {
             container.addView(TextView(context).apply {
                 text = "隔离登录不可用:设备不支持多 profile、账号绑定不符或登录域不在白名单。已拒绝加载,不会使用共享 profile。"
                 setPadding(48, 48, 48, 48)
@@ -376,6 +405,7 @@ private class AccountLoginView(
                 val uri = try { URI(url ?: "") } catch (e: Exception) { return false }
                 val host = uri.host?.lowercase() ?: return false
                 return uri.scheme == "https" && uri.userInfo == null &&
+                    (uri.port == -1 || uri.port == 443) &&
                     allowedHosts.any { host == it || host.endsWith(".$it") }
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
@@ -402,9 +432,11 @@ private class AccountLoginView(
                 return true
             }
             override fun onCloseWindow(window: WebView) {
+                // 弹窗关闭返回主视图:移除子 WebView 并把焦点还给父页。
                 container.removeView(window)
                 children.remove(window)
                 window.destroy()
+                webView?.let { it.visibility = View.VISIBLE; it.requestFocus() }
             }
         }
         return wv

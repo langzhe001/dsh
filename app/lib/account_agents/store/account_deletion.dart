@@ -79,11 +79,18 @@ final class AccountDeletionService {
 
   /// 生产媒体目录:support/account_agents_media/id,删后复读核实。
   static Future<Directory> _mediaDir(String accountId) async {
-    if (accountId.isEmpty || accountId.contains('/') || accountId.contains('\\') || accountId.contains('\u0000')) {
-      throw ArgumentError('MEDIA_ID_INVALID');
-    }
+    if (!isValidAccountId(accountId)) throw ArgumentError('MEDIA_ID_INVALID');
     final base = await getApplicationSupportDirectory();
-    return Directory('${base.path}/account_agents_media/$accountId');
+    final root = Directory('${base.path}/account_agents_media');
+    final dir = Directory('${root.path}/$accountId');
+    // 规范包含:解析符号链接后父目录必须恰为媒体根,防 .. / 链接逃逸
+    // 递归删除到根外。根不存在时按词法规范路径判定。
+    final rootPath = await root.exists() ? await root.resolveSymbolicLinks() : root.absolute.path;
+    final dirPath = await dir.exists() ? await dir.resolveSymbolicLinks() : dir.absolute.path;
+    if (!dirPath.startsWith('$rootPath/') || dirPath.substring(rootPath.length + 1).contains('/')) {
+      throw ArgumentError('MEDIA_PATH_ESCAPE');
+    }
+    return dir;
   }
 
   static Future<bool> _defaultMediaExists(String accountId) async => (await _mediaDir(accountId)).exists();
@@ -214,7 +221,9 @@ final class AccountDeletionService {
         profileDeleted &&
         (mediaStatus == MediaCleanupStatus.deleted || mediaStatus == MediaCleanupStatus.notApplicable)) {
       try {
-        recordRemoved = await _store._removeWithPermit(account.id, _permit) && !(await _store.list()).any((a) => a.id == account.id);
+        recordRemoved =
+            await _store._removeWithPermit(account.id, _permit) &&
+            !(await _store.list()).any((a) => a.id == account.id);
         if (!recordRemoved) errors.add('record:verify_residual');
       } catch (e) {
         errors.add('record:$e');

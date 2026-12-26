@@ -134,12 +134,14 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   initialValue: channel,
                   decoration: const InputDecoration(labelText: '渠道'),
                   items: [
-                    for (final c in AccountChannel.values)
-                      DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
+                    for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
                   ],
                   onChanged: (v) => setLocal(() => channel = v ?? channel),
                 ),
-                TextField(controller: label, decoration: const InputDecoration(labelText: '备注名')),
+                TextField(
+                  controller: label,
+                  decoration: const InputDecoration(labelText: '备注名'),
+                ),
                 if (channel == AccountChannel.custom)
                   TextField(
                     controller: origin,
@@ -234,7 +236,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('导入账号'),
-        content: TextField(controller: controller, maxLines: 4, decoration: const InputDecoration(labelText: '粘贴加密导出')),
+        content: TextField(
+          controller: controller,
+          maxLines: 4,
+          decoration: const InputDecoration(labelText: '粘贴加密导出'),
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(context, controller.text), child: const Text('下一步')),
@@ -272,8 +278,16 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
     return AppPage.list(
       title: '账号渠道',
       children: [
+        const SettingsSection(
+          title: '当前范围',
+          footer: Text('协议发送尚未接线:本页仅做账号登录与管理(隔离 profile 登录、启用开关、额度缓存、加密导出)。启用账号不代表可发送消息,发送接通前请勿当作可用渠道。'),
+          children: [ListTile(title: Text('仅登录 / 管理,发送未接线'))],
+        ),
         if (_error != null)
-          SettingsSection(title: '错误', children: [ListTile(title: Text(_error!))]),
+          SettingsSection(
+            title: '错误',
+            children: [ListTile(title: Text(_error!))],
+          ),
         SettingsSection(
           title: '网络门(默认全关)',
           footer: const Text('总开关与对应渠道开关同时打开才会连接。关=零请求、不读缓存。只用小号,主号不要进此工具。'),
@@ -297,6 +311,26 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
               ),
           ],
         ),
+        if (_accounts.any((a) => a.channel == AccountChannel.custom))
+          SettingsSection(
+            title: '自定义站点逐 origin 开关',
+            footer: const Text('custom 渠道开不等于任意站点开:每个站点 origin 须单独 opt-in 才可登录/连接。'),
+            children: [
+              for (final origin in {
+                for (final a in _accounts)
+                  if (a.channel == AccountChannel.custom && a.customSiteOrigin != null) a.customSiteOrigin!,
+              })
+                SettingsSwitchTile(
+                  icon: AppIcons.browser,
+                  title: origin,
+                  subtitle: '逐 origin opt-in,默认关闭',
+                  value: switches.customOrigins.contains(origin),
+                  onChanged: switches.loaded && switches.master && switches.channels.contains(AccountChannel.custom)
+                      ? (v) => unawaited(_guard(() => gate.setCustomOrigin(origin, v)))
+                      : null,
+                ),
+            ],
+          ),
         SettingsSection(
           title: '账号',
           footer: const Text('每账号独占隔离 profile,不共享。启用须先确认封号风险并完成登录确认。'),
@@ -306,7 +340,11 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                 title: Text(_accounts[i].label),
                 subtitle: Text(
                   '${_channelLabels[_accounts[i].channel]} · '
-                  '${_accounts[i].needsAuth ? '需重新登录' : _accounts[i].authenticated ? '已登录' : '未登录'} · '
+                  '${_accounts[i].needsAuth
+                      ? '需重新登录'
+                      : _accounts[i].authenticated
+                      ? '已登录'
+                      : '未登录'} · '
                   '额度已用 ${quota[i] == null ? '未知/门关' : '${quota[i]!.usedPercent}%(缓存)'}'
                   '${_accounts[i].hasProxy ? ' · 代理已配' : ''}',
                 ),
@@ -314,10 +352,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     TextButton(onPressed: () => unawaited(_login(_accounts[i])), child: const Text('登录')),
-                    Switch(
-                      value: _accounts[i].enabled,
-                      onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v)),
-                    ),
+                    Switch(value: _accounts[i].enabled, onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v))),
                     IconButton(icon: const Icon(AppIcons.delete), onPressed: () => unawaited(_delete(_accounts[i]))),
                   ],
                 ),
@@ -406,14 +441,18 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
     try {
       final descriptor = descriptorForAccount(widget.account);
       if (descriptor != null &&
-          const {AccountChannel.muse, AccountChannel.hark, AccountChannel.cue, AccountChannel.xiaodou}.contains(
-            widget.account.channel,
-          )) {
-        await AccountProfileStoreBridge.captureCookieToVault(
+          const {
+            AccountChannel.muse,
+            AccountChannel.hark,
+            AccountChannel.cue,
+            AccountChannel.xiaodou,
+          }.contains(widget.account.channel)) {
+        final mask = await AccountProfileStoreBridge.captureCookieToVault(
           account: widget.account,
           url: descriptor.loginUrl,
           vault: AccountVault(),
         );
+        if (mask.isEmpty) throw StateError('未捕获到登录 cookie,请完成登录后再确认');
       }
       if (widget.account.needsAuth) {
         await _store.recoverAuth(widget.account, loginConfirmed: true);
@@ -437,17 +476,29 @@ class _AccountLoginPageState extends State<AccountLoginPage> {
       appBar: AppBar(
         title: Text('登录 · ${widget.account.label}'),
         actions: [
-          TextButton(onPressed: _busy || _params == null ? null : () => unawaited(_confirmLogin()), child: const Text('确认登录态')),
+          TextButton(
+            onPressed: _busy || _params == null ? null : () => unawaited(_confirmLogin()),
+            child: const Text('确认登录态'),
+          ),
         ],
       ),
       body: _error != null
-          ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!)))
+          ? Center(
+              child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!)),
+            )
           : _params == null
           ? const Center(child: CircularProgressIndicator())
-          : AndroidView(
-              viewType: AccountProfileStoreBridge.loginViewType,
-              creationParams: _params,
-              creationParamsCodec: const StandardMessageCodec(),
+          : Column(
+              children: [
+                const MaterialBanner(content: Text('仅登录管理:协议发送尚未接线,确认登录态不代表可发送。'), actions: [SizedBox.shrink()]),
+                Expanded(
+                  child: AndroidView(
+                    viewType: AccountProfileStoreBridge.loginViewType,
+                    creationParams: _params,
+                    creationParamsCodec: const StandardMessageCodec(),
+                  ),
+                ),
+              ],
             ),
     );
   }
