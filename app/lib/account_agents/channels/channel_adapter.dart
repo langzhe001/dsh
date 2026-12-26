@@ -331,40 +331,49 @@ abstract final class ChannelFlow {
   static int _structuredBudget = 8192;
   static bool _spendBudget() => --_structuredBudget >= 0;
 
-  // success/ok 语义与 code 相反:0/'0'/false 是失败,不得按良性码放行。
-  // '200' 等 2xx 数字串良性;数组全良性(非空)判良性;对象递归
-  // 查结构(无结构错误且非空才良性,空对象无成功证据 fail-closed)。
-  // success/type 对象内 message 类字段不被提示门抑制:
-  // success:{message:captcha} 与原生同判,不假成功;status 等
-  // 正常字段不连带误杀。深度+预算双帽。
-  static bool _messageErr(Object? v, [int depth = 0]) {
+  // success/type 对象内 message 类字段核查:只沿已知结构键
+  // (message 类/wrapper/success/ok/error 类)下钻,未知键不连带;
+  // message 良性词(ok/success/loading/ack 等)不误杀,status 等
+  // 正常字段由 structuredErrorKind 良性表判。深度+预算双帽。
+  static bool _innerMessageErr(Object? v, [int depth = 0]) {
     if (depth > 12 || !_spendBudget()) return true;
     const msgKeys = {'message','detail','reason','name','msg','errmsg','error_msg','errorMsg','err_msg','errMsg','error_message','errorMessage','error_description'};
-    const errBenign = {'','ok','success','none','null','true','false','0','1','200','201','202','204','loading','ack','acknowledged'};
+    const errBenign = {'','ok','success','none','null','true','0','1','200','201','202','204','loading','ack','acknowledged'};
+    const recurseKeys = {'error','errors','data','result','payload','response','body','detail','details','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem','success','ok','items','list','value','records','info','meta','extra','nested','inner'};
     if (v is Map) {
       for (final e in v.entries) {
-        if (msgKeys.contains('${e.key}') && e.value != null && e.value is! Map && e.value is! List &&
-            !errBenign.contains(_normBenign(e.value))) {
+        final k = '${e.key}';
+        if (msgKeys.contains(k) && e.value != null && e.value is! Map && e.value is! List &&
+            !errBenign.contains(_normBenign(e.value)) &&
+            !(e.value is num && _benignValue(e.value))) {
           return true;
         }
-        if (_messageErr(e.value, depth + 1)) return true;
+        if ((msgKeys.contains(k) || recurseKeys.contains(k)) &&
+            _innerMessageErr(e.value, depth + 1)) {
+          return true;
+        }
       }
     } else if (v is List) {
-      return v.any((e) => _messageErr(e, depth + 1));
+      return v.length > 512 || v.any((e) => _innerMessageErr(e, depth + 1));
     }
     return false;
   }
 
+  // success/ok 语义与 code 相反:0/'0'/false 是失败,不得按良性码放行。
+  // '200' 等 2xx 数字串良性;数组全良性(非空)判良性;对象递归
+  // 核查内部错误(无内部错误才良性:success:{message:ok,
+  // status:running} 良性,success:{message:captcha}/
+  // success:{code:429} 按错误停;空对象无成功证据 fail-closed)。
   static bool _successBenign(Object? v, [int depth = 0]) {
     if (depth > 12 || !_spendBudget()) return false;
     if (v == null) return true;
     if (v is bool) return v;
     if (v is num) return v == v.roundToDouble() && (v == 1 || (v >= 200 && v < 300));
-    if (v is List) return v.isNotEmpty && v.every((e) => _successBenign(e, depth + 1));
+    if (v is List) return v.isNotEmpty && v.length <= 512 && v.every((e) => _successBenign(e, depth + 1));
     if (v is Map) {
       return v.isNotEmpty &&
           structuredErrorKind(v.cast<String, dynamic>()) == null &&
-          !_messageErr(v);
+          !_innerMessageErr(v);
     }
     final n = _numCode(v);
     if (n != null) return n == 1 || (n >= 200 && n < 300);
@@ -379,7 +388,7 @@ abstract final class ChannelFlow {
     // bool 与原生同判:false 非良性(error:false 触发 siblingErr
     // 扫 message,不掩盖同级验证码);type:false 由 type 分支单放。
     if (v is bool) return v;
-    if (v is List) return v.every((e) => _benignValue(e, depth + 1));
+    if (v is List) return v.length <= 512 && v.every((e) => _benignValue(e, depth + 1));
     if (v is Map) return v.isEmpty;
     if (v is num) return v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300);
     final t = _normBenign(v);
@@ -459,58 +468,83 @@ abstract final class ChannelFlow {
     // errBenign 与 Kotlin 一致含 loading/ack/acknowledged。
     const errBenign = {'','ok','success','none','null','true','0','1','200','201','202','204','loading','ack','acknowledged'};
     const typeKeys = ['type','errorType','error_type','error_kind','errorKind'];
+    const errorishKeys = {'error','errors','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem'};
+    // 非整数数值/数字串(type:200.5/429.5)不是良性 type:数值区间
+    // 良性判定(_benignValue 的 2xx 区间)不得把小数 type 放行,
+    // 与原生 typeField 同判 protocolChanged,不冒充具体码定类。
+    bool nonIntegerNumeric(Object? x) {
+      final d = x is num ? x.toDouble() : (x is String ? double.tryParse(x.trim()) : null);
+      return d != null && (!d.isFinite || d != d.roundToDouble());
+    }
+    bool typeErr(Object? x, [int d = 0]) {
+      if (d > 12 || !_spendBudget()) return true;
+      if (x == null || x == false) return false; // type:false 良性
+      if (x == true) return true; // type:true 与原生同判错误
+      final n = _numCode(x);
+      if (n != null) return !(n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300));
+      if (x is num) return true;
+      if (x is String && double.tryParse(x.trim()) != null) return true;
+      if (x is List) return x.length > 512 || x.any((e) => typeErr(e, d + 1));
+      if (x is Map) {
+        return x.isNotEmpty &&
+            (structuredErrorKind(x.cast<String, dynamic>()) != null ||
+                _innerMessageErr(x));
+      }
+      final t = '$x'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
+      final toks = t.split(' ').toSet();
+      return toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
+          t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
+    }
+    bool siblingErrOf(Map v, bool errCtx) =>
+        errCtx ||
+        errorishKeys.any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
+        (v.containsKey('success') && !_successBenign(v['success'])) ||
+        (v.containsKey('ok') && !_successBenign(v['ok'])) ||
+        ['code','error_code','errorCode','err_code','errno','status_code','statusCode']
+            .any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
+        typeKeys.any((k) => v.containsKey(k) && typeErr(v[k]));
     void addField(Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
       if (depth > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
       if (v == null) return;
       if (v is Map) {
         // 同级错误证据(success:false/非良性 code/error 键/type 错误词)
         // 使 message/detail 进入错误上下文,不被提示门抑制;无证据的
-        // 正常回复 message 仍不扫。error:false/errors:false 良性
-        // (_benignValue bool/空集),不触发 siblingErr。
-        bool typeErr(Object? x, [int d = 0]) {
-          if (d > 12 || !_spendBudget()) return true;
-          if (x == null || x == false) return false; // type:false 良性
-          if (x == true) return true; // type:true 与原生同判错误
-          final n = _numCode(x);
-          if (n != null) return !(n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300));
-          // 非整数数值/数字串(type:429.5)不是良性 type,协议错误。
-          if (x is num) return true;
-          if (x is String && double.tryParse(x.trim()) != null) return true;
-          if (x is List) return x.any((e) => typeErr(e, d + 1));
-          if (x is Map) return structuredErrorKind(x.cast<String, dynamic>()) != null || _messageErr(x);
-          final t = '$x'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
-          final toks = t.split(' ').toSet();
-          return toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
-              t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
+        // 正常回复 message 仍不扫。error:true 本身不触发同级扫描
+        // (_benignValue(true)=true),靠下方 msgOnly 第二遍补收。
+        final siblingErr = siblingErrOf(v, errorContext);
+        // type/kind/category 专用入口(与原生 typeField 同表):数组
+        // 逐项仍按 type 判(type:[200.5] 不被区间良性放行),对象按
+        // 错误上下文递归,非整数数值只判协议不冒充具体码。
+        void addTypeField(Object? tv, int d) {
+          if (d > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
+          if (tv == null || tv == false) return;
+          if (tv is List) {
+            if (tv.length > 512) { hasError = true; hints.add('protocol breadth'); }
+            for (final e in tv.take(512)) { addTypeField(e, d + 1); }
+            return;
+          }
+          if (tv is Map) { addField(tv, errorContext: true, depth: d + 1); return; }
+          if (!typeErr(tv)) return;
+          if (nonIntegerNumeric(tv)) {
+            hasError = true;
+            hints.add('protocol numeric');
+            return;
+          }
+          addField(tv, errorContext: true, depth: d + 1);
         }
-        final siblingErr = errorContext ||
-            // error_detail/cause/fault 等非良性同级证据同样放行
-            // message 扫描;error_detail:null 良性不触发(RPC 继续)。
-            const {'error','errors','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem'}
-                .any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
-            (v.containsKey('success') && !_successBenign(v['success'])) ||
-            (v.containsKey('ok') && !_successBenign(v['ok'])) ||
-            ['code','error_code','errorCode','err_code','errno','status_code','statusCode'].any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
-            typeKeys.any((k) => v.containsKey(k) && typeErr(v[k]));
         // 任意嵌套层都查结构字段;message/detail 仅错误上下文。
         for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code',...typeKeys,'kind','category','status','state','name','reason','message','detail','errmsg','error_msg','errorMsg','err_msg','errMsg','error_message','errorMessage','error_description','msg']) {
           if (!v.containsKey(k)) continue;
           if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name' || k == 'msg') && !siblingErr) continue;
           if (typeKeys.contains(k)) {
-            final tv = v[k];
-            if (tv == null || tv == false) continue; // type:false 良性
-            // type 数值/数字串按 code 定类(type:429 与 type:"429" 同判),
-            // 良性码(0/1/10000/2xx)跳过;数组/对象递归查结构。
-            if (tv is List || tv is Map) {
-              addField(tv, errorContext: true, depth: depth + 1);
-              continue;
-            }
-            if (_numCode(tv) == null && !typeErr(tv)) continue;
-            addField(tv, errorContext: true, depth: depth + 1);
+            addTypeField(v[k], depth + 1);
             continue;
           }
-          if ((k == 'kind' || k == 'category') &&
-              !typeErr(v[k]) && (_benignValue(v[k]) || _numCode(v[k]) == null)) {
+          if (k == 'kind' || k == 'category') {
+            if (!typeErr(v[k]) && (_benignValue(v[k]) || _numCode(v[k]) == null)) {
+              continue;
+            }
+            addTypeField(v[k], depth + 1);
             continue;
           }
           addField(v[k], errorContext: true, statusField: !errorContext && {'status','state','code','status_code','statusCode'}.contains(k), depth: depth + 1);
@@ -538,6 +572,17 @@ abstract final class ChannelFlow {
                 }
               } else if (sv is List) {
                 for (final e in sv) { noteSuccessKind(e, d + 1); }
+              } else if (!_successBenign(sv)) {
+                // success 标量失败带原文定类(与原生 successCheck
+                // 同表):success:"captcha" 判验证码、success:429
+                // 判限流,不降 protocolChanged;非整数数值只判协议。
+                if (nonIntegerNumeric(sv)) {
+                  hints.add('protocol numeric');
+                } else {
+                  hints.add(_normBenign(sv));
+                  final n = _numCode(sv);
+                  if (n != null) codes.add(n);
+                }
               }
             }
             noteSuccessKind(v[k]);
@@ -548,8 +593,7 @@ abstract final class ChannelFlow {
         // captcha 不降 auth);无同级证据的正常回复 message 不扫。
         for (final k in ['error','errors','data','result','payload','response','body','detail','details','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem','credits','freeQuota','free_quota','items','list','value','records','info','meta','extra','nested','inner']) {
           if (v.containsKey(k)) {
-            const errorish = {'error','errors','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem'};
-            addField(v[k], errorContext: errorContext || siblingErr || errorish.contains(k), depth: depth + 1);
+            addField(v[k], errorContext: errorContext || siblingErr || errorishKeys.contains(k), depth: depth + 1);
           }
         }
         return;
@@ -564,6 +608,40 @@ abstract final class ChannelFlow {
       if (n != null) codes.add(n);
     }
     addField(body, errorContext: errorContext);
+    if (hasError) {
+      // msgOnly 第二遍(与原生同表):已有结构错误才补收 message 类
+      // 字段定类。error:true/kind 错误等同级证据不触发第一遍
+      // message 扫描时,{error:true,message:"安全验证"} 在此判
+      // riskControl,不降 protocolChanged;无结构错误的正常回复
+      // message 永不扫。只沿 wrapper 键下钻,预算/深度双帽。
+      const msgKeys = ['message','detail','reason','name','msg'];
+      const wrapperKeys = ['error','errors','data','result','payload','response','body','detail','details','cause','credits','freeQuota','free_quota','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem','meta','items','list','value','records','info','extra','nested','inner'];
+      void collectMessages(Object? v, bool errCtx, int depth) {
+        if (depth > 12 || !_spendBudget()) return;
+        if (v is Map) {
+          final siblingErr = siblingErrOf(v, errCtx);
+          for (final k in msgKeys) {
+            if (v.containsKey(k)) collectMessages(v[k], true, depth + 1);
+          }
+          for (final k in wrapperKeys) {
+            if (v.containsKey(k)) {
+              collectMessages(v[k], siblingErr || errorishKeys.contains(k), depth + 1);
+            }
+          }
+          return;
+        }
+        if (v is List) {
+          for (final e in v.take(512)) { collectMessages(e, errCtx, depth + 1); }
+          return;
+        }
+        if (!errCtx || v == null || v is bool) return;
+        if (errBenign.contains(_normBenign(v)) || (v is num && _benignValue(v))) return;
+        hints.add(nonIntegerNumeric(v) ? 'protocol numeric' : '$v'.trim());
+        final n = _numCode(v);
+        if (n != null) codes.add(n);
+      }
+      collectMessages(body, errorContext, 0);
+    }
     if (!hasError) return null;
     var kind = _kindFrom(hints, null);
     for (final c in codes) { kind = mergeKind(kind, _kindFrom(const [], c)); }

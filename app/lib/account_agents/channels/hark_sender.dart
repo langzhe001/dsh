@@ -54,6 +54,11 @@ String _uuid() {
   return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
 }
 
+class _CanonicalLit {
+  const _CanonicalLit(this.text);
+  final String text;
+}
+
 class _Msg {
   _Msg(this.role, this.content, this.streaming);
   String role;
@@ -389,11 +394,12 @@ abstract final class HarkSender {
     if (requireSnapshot && !parsed.any((v) => v['type'] == 'snapshot')) return false;
     // 单元级重放去重按累计计数:帧表无序重打包(同 patch 拆/并
     // 帧、键序、帧序变化)指纹不变,不双计 delta;合法重复
-    // delta(累计表增长)按出现次数放行新增份。应用序:patches
-    // 先于 snapshot(delta 占位 pending 与 snapshot 全文合并去重,
-    // snapshot 终态吸收迟到 delta),同类保持帧表原序。
-    final units = <({int rank, int seq, Map<String, dynamic> frame})>[];
-    var seq = 0;
+    // delta(累计表增长)按出现次数放行新增份。应用序严格按
+    // 帧表原序(seq):patch/snapshot 不重排——重排会把终态后
+    // 迟到 delta 拼进终态全文、或把终态 snapshot 提前吸收
+    // 后续 delta,合成假终态/假截断。delta 占位 pending 与
+    // snapshot 全文的合并由 _upsert 按到达序处理。
+    final units = <Map<String, dynamic>>[];
     for (final v in parsed) {
       if (v['type'] == 'snapshot') {
         final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
@@ -401,28 +407,27 @@ abstract final class HarkSender {
         if (msgs is List) {
           for (final m in msgs) {
             if (m is Map) {
-              units.add((rank: 1, seq: seq++, frame: {'type': 'snapshot', 'data': {'messages': [m]}}));
+              units.add({'type': 'snapshot', 'data': {'messages': [m]}});
             }
           }
         } else if (msgs is Map) {
           for (final e in msgs.entries) {
-            units.add((rank: 1, seq: seq++, frame: {'type': 'snapshot', 'data': {'messages': {e.key: e.value}}}));
+            units.add({'type': 'snapshot', 'data': {'messages': {e.key: e.value}}});
           }
         }
       } else {
         final patches = v['data'] is List ? v['data'] as List : (v['patches'] as List? ?? const []);
         for (final p in patches) {
-          units.add((rank: 0, seq: seq++, frame: {'type': 'patches', 'data': [p]}));
+          units.add({'type': 'patches', 'data': [p]});
         }
       }
     }
-    units.sort((a, b) => a.rank != b.rank ? a.rank.compareTo(b.rank) : a.seq.compareTo(b.seq));
     final inThisPoll = <String, int>{};
     for (final u in units) {
-      final key = _canonicalJson(u.frame);
+      final key = _canonicalJson(u);
       final occurrence = (inThisPoll[key] = (inThisPoll[key] ?? 0) + 1);
       if (seenFrameCounts != null && occurrence <= (seenFrameCounts[key] ?? 0)) continue;
-      _applyFrame(u.frame, messages);
+      _applyFrame(u, messages);
     }
     if (seenFrameCounts != null) {
       inThisPoll.forEach((k, n) {
@@ -432,15 +437,40 @@ abstract final class HarkSender {
     return true;
   }
 
-  static String _canonicalJson(Object? v, [int depth = 0]) {
-    if (depth > 16) return '"#deep"'; // 深嵌套指纹封顶防栈溢
-    if (v is Map) {
-      final keys = v.keys.map((e) => '$e').toList()..sort();
-      return '{${keys.map((k) => '${jsonEncode(k)}:${_canonicalJson(v[k], depth + 1)}').join(',')}}';
+  /// 单元指纹规范化:键序无关、深层字段全量入指纹。迭代展开
+  /// 不递归,深嵌套不栈溢也不以占位符吞掉深层差异(深层不同
+  /// 的单元不得同指纹被去重误杀)。整数值 num 归一(1 与 1.0
+  /// 同指纹),其余标量 JSON 编码区分类型。
+  static String _canonicalJson(Object? root) {
+    final out = StringBuffer();
+    // 工作栈:(_Lit 字面量) 与待展开值交替压栈,逆序弹出即正序输出。
+    final stack = <Object?>[root];
+    while (stack.isNotEmpty) {
+      final v = stack.removeLast();
+      if (v is _CanonicalLit) {
+        out.write(v.text);
+      } else if (v is Map) {
+        final keys = v.keys.map((e) => '$e').toList()..sort();
+        stack.add(const _CanonicalLit('}'));
+        for (var i = keys.length - 1; i >= 0; i--) {
+          stack.add(v[keys[i]]);
+          stack.add(_CanonicalLit('${i == 0 ? '' : ','}${jsonEncode(keys[i])}:'));
+        }
+        stack.add(const _CanonicalLit('{'));
+      } else if (v is List) {
+        stack.add(const _CanonicalLit(']'));
+        for (var i = v.length - 1; i >= 0; i--) {
+          stack.add(v[i]);
+          if (i > 0) stack.add(const _CanonicalLit(','));
+        }
+        stack.add(const _CanonicalLit('['));
+      } else if (v is num && v.isFinite && v == v.roundToDouble()) {
+        out.write(v.toInt());
+      } else {
+        out.write(jsonEncode(v));
+      }
     }
-    if (v is List) return '[${v.map((e) => _canonicalJson(e, depth + 1)).join(',')}]';
-    if (v is num && v == v.roundToDouble()) return '${v.toInt()}';
-    return jsonEncode(v);
+    return out.toString();
   }
 
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m, {bool baseSeen = false}) {
@@ -612,13 +642,19 @@ abstract final class HarkSender {
         return base.length >= 80 && (base == text || text.contains(base) || base.contains(text));
       });
 
+  // 空基线:基线时内容为空的消息槽(预建 response 占位)发送后
+  // 被填充,填充内容是本轮首帧证据,不因 id 在基线集被丢弃;
+  // 基线已有非空内容的消息续写仍排除(别端续写防冒充)。
+  static bool _emptyBaseline(String id, Set<String> beforeIds, Map<String, String> beforeText) =>
+      beforeIds.contains(id) && (beforeText[id]?.trim().isEmpty ?? true);
+
   static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId,
       [Map<String, String> beforeText = const {}]) {
     final d = messages[responseId];
     if (d != null && d.role != 'user' && d.content.trim().isNotEmpty) return d.content.trim();
     for (final e in messages.entries) {
       if (e.value.role == 'assistant' && e.value.content.trim().isNotEmpty &&
-          !beforeIds.contains(e.key) &&
+          (!beforeIds.contains(e.key) || _emptyBaseline(e.key, beforeIds, beforeText)) &&
           !_isBaselineLongText(e.value.content.trim(), beforeText)) {
         return e.value.content.trim();
       }
@@ -647,9 +683,11 @@ abstract final class HarkSender {
     (String, bool?)? streamingCandidate;
     for (final e in messages.entries) {
       final m = e.value;
-      if (beforeIds.contains(e.key) || m.content.trim().isEmpty) continue;
-      // 基线已有 id 一律不认(别端续写防冒充);新 id 携带基线
-      // 长文原文(换 id 重放)同样不认,不以最长文本冒充本轮。
+      if (m.content.trim().isEmpty) continue;
+      // 基线已有非空 id 不认(别端续写防冒充),空基线槽填充认
+      // 本轮首帧;新 id 携带基线长文原文(换 id 重放)同样不认,
+      // 不以最长文本冒充本轮。
+      if (beforeIds.contains(e.key) && !_emptyBaseline(e.key, beforeIds, beforeText)) continue;
       if (_isBaselineLongText(m.content.trim(), beforeText)) continue;
       final eligible = m.role == 'assistant' || ((m.placeholder || m.deltaOrigin) && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
       if (!eligible) continue;

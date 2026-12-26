@@ -76,16 +76,52 @@ class CueStreamAccumulator {
   bool _replaying = false;
   String? errorMsg;
   ChannelErrorKind? structuredKind;
+  // 帧数/字节上限在 sid 核实前计数:他会话帧洪泛也计入,超限
+  // fail-closed 记协议错误并停收,不靠 sid 过滤后才防洪。
+  // 字节帽与原生收帧 8MiB 同表;帧数帽防小帧洪泛拖死累加器。
+  static const maxFrames = 10000;
+  static const maxBytes = 8 * 1024 * 1024;
+  int _framesSeen = 0;
+  int _bytesSeen = 0;
+  bool capExceeded = false;
+  bool _countFrame(int bytes) {
+    if (capExceeded) return false;
+    _framesSeen++;
+    _bytesSeen += bytes;
+    if (_framesSeen > maxFrames || _bytesSeen > maxBytes) {
+      capExceeded = true;
+      _noteStructured({'type': 'error', 'message': 'protocol frame cap'});
+      return false;
+    }
+    return true;
+  }
+
   void _noteStructured(Map<String, dynamic> m) {
+    // 终态成功吸收:settled 后迟到/陈旧错误帧不得改写已完成
+    // 结果的结构分类(与 errorMsg 吸收同规)。
+    if (_terminalSuccess) return;
     final k = ChannelFlow.structuredErrorKind(m);
     if (k != null) structuredKind = structuredKind == null ? k : ChannelFlow.mergeKind(structuredKind!, k);
   }
+
+  // sid 别名字段:sessionId/sessionUid/session_id 任一非空须与
+  // 会话 uid 一致;多别名取值冲突(或别名非标量)判协议错误,
+  // 不取其一冒充本会话。socket 连接 id(sid)不是会话别名,不认。
+  static const _sidKeys = ['sessionId', 'sessionUid', 'session_id'];
+  static Set<String> _sidValues(Map m) => {
+        for (final k in _sidKeys)
+          if (m[k] != null && '${m[k]}'.trim().isNotEmpty) '${m[k]}'.trim(),
+      };
+  static bool _sidMalformed(Map m) =>
+      _sidKeys.any((k) => m[k] is Map || m[k] is List);
 
   String get combinedText =>
       _order.map((id) => (_streams[id] ?? '').trim()).where((s) => s.isNotEmpty).join('\n\n');
 
   /// 吃一帧 Socket.IO 文本;非 message 事件忽略。
   void pushTextFrame(String frame, String sessionUid) {
+    // 上限先于信封/sid 核实计数:畸形/他会话帧洪泛同样封顶。
+    if (!_countFrame(frame.length)) return;
     if (!frame.startsWith('42')) return;
     final start = frame.indexOf('[');
     if (start < 0) {
@@ -111,7 +147,7 @@ class CueStreamAccumulator {
       if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
       return;
     }
-    pushFrame((decoded[1] as Map).cast<String, dynamic>(), sessionUid);
+    _pushFrame((decoded[1] as Map).cast<String, dynamic>(), sessionUid);
   }
 
   bool get _terminalSuccess => settled && errorMsg == null && _streams.isNotEmpty;
@@ -126,12 +162,37 @@ class CueStreamAccumulator {
   int _notifyItemsSeen = 0;
 
   void pushFrame(Map<String, dynamic> obj, String sessionUid, {int depth = 0}) {
-    // sid 先核再记深度/结构:他会话深嵌套帧不污染本轮分类。
-    final sid = obj['sessionId']?.toString().trim() ?? '';
-    if (sid.isNotEmpty && sessionUid.isNotEmpty && sid != sessionUid) return;
+    if (!_countFrame(0)) return;
+    _pushFrame(obj, sessionUid, depth: depth);
+  }
+
+  bool _isStaleTs(int? ts) => ts != null && ts < sendStartedMs - 2000;
+
+  void _pushFrame(Map<String, dynamic> obj, String sessionUid, {int depth = 0}) {
+    // 空 uid 不认任意会话帧:无从核实归属的帧一律 fail-closed
+    // 记协议错误,不采信其文本/错误冒充本轮(错误路径据此判
+    // submitted+protocolChanged,不降 PRE)。
+    if (sessionUid.trim().isEmpty) {
+      _noteStructured({'type': 'error', 'message': 'protocol empty session uid'});
+      return;
+    }
+    // sid 别名先核再记深度/结构:他会话深嵌套帧不污染本轮分类;
+    // 别名冲突判协议,不取与 uid 相同的一个别名放行。
+    final sids = _sidValues(obj);
+    if (_sidMalformed(obj) || sids.length > 1) {
+      _noteStructured({'type': 'error', 'message': 'protocol session id conflict'});
+      return;
+    }
+    if (sids.isNotEmpty && sids.single != sessionUid.trim()) return;
     // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态
-    // (sid 已核,他会话帧不污染结构分类)。
-    if (settled && errorMsg != null) { _noteStructured(obj); return; }
+    // (sid 已核,他会话帧不污染结构分类);陈旧帧连分类都不改写。
+    if (settled && errorMsg != null) {
+      final ev0 = obj['event'];
+      final ts = _tsMs(obj['timestamp'] ?? obj['ts'] ?? obj['createdAt'] ??
+          (ev0 is Map ? ev0['timestamp'] : null));
+      if (!_isStaleTs(ts)) _noteStructured(obj);
+      return;
+    }
     final topType = obj['type']?.toString() ?? '';
     if (topType == 'agent_error') {
       // 历史错误同过相序:带时间戳且早于发送窗的顶层错误不误停本轮;
@@ -153,10 +214,15 @@ class CueStreamAccumulator {
       return;
     }
     final evMap = ev.cast<String, dynamic>();
-    // 嵌套 sid:内层非空 sid 与会话不符即拒,空 sid 不掩盖外层不符。
-    // evSid 核实前不 note 外层:他会话 inner 结构字段不污染本轮。
-    final evSid = evMap['sessionId']?.toString().trim() ?? '';
-    if (evSid.isNotEmpty && sessionUid.isNotEmpty && evSid != sessionUid) return;
+    // 嵌套 sid 别名:内层别名冲突判协议,与会话不符即拒,空别名
+    // 不掩盖外层不符。核实前不 note 外层:他会话 inner 不污染。
+    final evSids = _sidValues(evMap);
+    if (_sidMalformed(evMap) || evSids.length > 1 ||
+        (sids.isNotEmpty && evSids.isNotEmpty && sids.single != evSids.single)) {
+      _noteStructured({'type': 'error', 'message': 'protocol session id conflict'});
+      return;
+    }
+    if (evSids.isNotEmpty && evSids.single != sessionUid.trim()) return;
     // 深度帽在 sid 核实后:超深记协议错误,防畸形帧栈溢出。
     if (depth > 4) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
     if (evMap['type'] == 'eventsNotifyEventsAfter') {
@@ -187,12 +253,17 @@ class CueStreamAccumulator {
             continue;
           }
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
-          final innerSid = inner['sessionId']?.toString().trim() ?? '';
-          final itemSid = item['sessionId']?.toString().trim() ?? '';
-          final isid = innerSid.isNotEmpty ? innerSid : itemSid;
-          if (isid.isNotEmpty && sessionUid.isNotEmpty && isid != sessionUid) continue;
+          // item/inner 两层别名合并核查:任一层冲突或两层取值不一
+          // 判协议,不取 inner 覆盖 item 冒充本会话。
+          final itemSids = {..._sidValues(item), ..._sidValues(inner)};
+          if (_sidMalformed(item) || _sidMalformed(inner) || itemSids.length > 1) {
+            _noteStructured({'type': 'error', 'message': 'protocol session id conflict'});
+            continue;
+          }
+          final isid = itemSids.isEmpty ? '' : itemSids.single;
+          if (isid.isNotEmpty && isid != sessionUid.trim()) continue;
           if (inner['type'] == 'eventsNotifyEventsAfter') {
-            pushFrame({'type': 'event', 'sessionId': isid, 'event': inner}, sessionUid, depth: depth + 1);
+            _pushFrame({'type': 'event', 'sessionId': isid, 'event': inner}, sessionUid, depth: depth + 1);
           } else {
             _pushSingle(inner);
           }
@@ -207,10 +278,15 @@ class CueStreamAccumulator {
   bool get _awaitingAck => !userMsgAcked;
 
   void _pushSingle(Map<String, dynamic> ev) {
-    if (settled && errorMsg != null) { _noteStructured(ev); return; } // 终态吸收(含 notify 内帧)
     final type = ev['type']?.toString() ?? '';
     final ts = _tsMs(ev['timestamp']);
-    final stale = ts != null && ts < sendStartedMs - 2000;
+    final stale = _isStaleTs(ts);
+    // 终态吸收(含 notify 内帧):陈旧帧不改写结果/分类,新鲜迟到
+    // 错误只合并分类不 unset 终态。
+    if (settled && errorMsg != null) {
+      if (!stale) _noteStructured(ev);
+      return;
+    }
     final beforeAck = _ackTs != null && ts != null && ts < _ackTs!;
     if (stale || beforeAck) return; // 历史/ack前帧不复活
     final isUserChat = type == 'chat' && ev['sender']?.toString() == 'user';
@@ -363,25 +439,35 @@ abstract final class CueSender {
       final kind = ChannelFlow.classifyNativeError(s);
       var partial = '';
       ChannelErrorKind? structured;
+      var partialEvidence = false;
       if (e is PlatformException && e.details is String) {
+        // details 为帧原文:任一非空碎片(哪怕截断不可解析/无
+        // message 字样)都是已收流证据,判 submitted 不判 PRE。
+        partialEvidence = (e.details as String).trim().isNotEmpty;
         final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
         for (final frame in (e.details as String).split('\n')) {
+          if (acc.capExceeded) break;
           if (frame.isNotEmpty) acc.pushTextFrame(frame, '');
         }
         acc.finish();
+        // 空 uid 不认任意会话帧文本:partial 恒空,只留证据定三态。
         partial = acc.combinedText;
         structured = acc.structuredKind;
       }
-      // 相位:POST_/部分文本/结构错误证据即已提交;PRE_ 仅无证据
-      // 确认未提交;auth 字样只定 kind 不推断三态。
+      // 相位:POST_/部分碎片/结构错误证据即已提交;PRE_ 仅无证据
+      // 确认未提交;auth 字样只定 kind 不推断三态。碎片不可核实
+      // 归属时 kind 至少 protocolChanged,不降 network 放行。
       final hasPost = RegExp(r'(^|[^A-Z])POST_[A-Z0-9_]+').hasMatch(s);
       final hasPre = RegExp(r'(^|[^A-Z])PRE_[A-Z0-9_]+').hasMatch(s);
-      final outcome = hasPost || partial.isNotEmpty || structured != null
+      final outcome = hasPost || partialEvidence || partial.isNotEmpty || structured != null
           ? TurnOutcome.submitted
           : hasPre
               ? TurnOutcome.notSubmitted
               : TurnOutcome.unknown;
-      final mergedKind = structured == null ? kind : ChannelFlow.mergeKind(kind, structured);
+      var mergedKind = structured == null ? kind : ChannelFlow.mergeKind(kind, structured);
+      if (partialEvidence) {
+        mergedKind = ChannelFlow.mergeKind(mergedKind, ChannelErrorKind.protocolChanged);
+      }
       if (s.contains('CUE_NEEDS_AUTH')) {
         throw CueSendException('Cue 登录已失效', outcome: outcome,
             kind: ChannelFlow.mergeKind(ChannelErrorKind.auth, mergedKind), partialText: partial);
@@ -397,6 +483,7 @@ abstract final class CueSender {
     }
     final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
     for (final frame in result.frames) {
+      if (acc.capExceeded) break; // 超限停收,不逐帧空转洪泛列表
       acc.pushTextFrame(frame, result.sessionUid);
     }
     acc.finish();

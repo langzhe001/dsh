@@ -5,10 +5,12 @@ import 'package:dsh_app/account_agents/channels/xiaodou_sender.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('cue partial sid未知不误杀', () {
+  test('cue 空uid不认任意会话帧 fail-closed', () {
+    // 2.6.38 新规格:空 uid 任意会话帧判 protocol,不采纳其错误文本。
     final acc = CueStreamAccumulator(expectedUserMsgId: 'u1', sendStartedMs: 0);
     acc.pushFrame({'sessionId': 's9', 'type': 'agent_error', 'message': 'boom'}, '');
-    expect(acc.errorMsg, 'boom');
+    expect(acc.errorMsg, isNot('boom'));
+    expect(acc.structuredKind, isNotNull);
   });
   test('小豆qid缺失回退时间窗', () {
     final r = findXiaodouReplyInRecent([

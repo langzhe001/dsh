@@ -206,6 +206,19 @@ final class ApprovalQueue {
   static final _decided = <String, ApprovalOutcome>{};
   static final _audit = <Map<String, Object?>>[];
   static var _corruptBlocked = false;
+  // 双 id 冲突集:同 id 两份记录冲突时保持 unknown 待用户,
+  // 不自动选任一份(outcomeOf=null、decide/enqueue 拒、原文
+  // 保留重启再检出);salvage 未完成(标志/墓碑/副本/重写任一
+  // 失败)同样保留原文,recover 不得解封。
+  static final _conflictedIds = <String>{};
+  static var _salvageIncomplete = false;
+  static var _loadConflictFound = false;
+  static void _noteConflict(String id) {
+    if (id.isEmpty) return;
+    _conflictedIds.add(id);
+    _loadConflictFound = true;
+    _corruptBlocked = true;
+  }
   static var _loaded = false;
   static Future<void> _lock = Future<void>.value();
   static Future<void> _pendingPersist = Future<void>.value();
@@ -273,6 +286,9 @@ final class ApprovalQueue {
   Future<void> _loadAuditLocked() async {
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
     if (prefs.getBool(_corruptKey) == true) _corruptBlocked = true;
+    _salvageIncomplete = false;
+    _loadConflictFound = false;
+    var auditChecked = false;
     // pending 持久呈现不依赖审计同意:重启恢复待批(脱敏落盘)。
     // 逐键隔离:一键损坏只隔离该键并阻断决策,另一键历史保留不重放。
     // 逐键隔离:decided 损坏只隔离 decided 键,pending 损坏只隔离
@@ -282,10 +298,11 @@ final class ApprovalQueue {
       if (draw != null && draw.isNotEmpty) {
         final dm = jsonDecode(draw);
         if (dm is! Map) throw const FormatException('DECIDED_SCHEMA_INVALID');
-        // 逐条 salvage:有效墓碑照载;损坏/冲突条目只墓碑该 id
-        // 为 invalid(冲突保留内存既有终态),不整键隔离连带
-        // 丢全部已决并误杀待审批。
+        // 逐条 salvage:有效墓碑照载;损坏条目只墓碑该 id 为
+        // invalid,不整键隔离连带丢全部已决。冲突条目保持
+        // unknown 待用户:不选内存/磁盘任一终态,原文保留。
         var salvagedCorrupt = false;
+        var conflict = false;
         for (final e in dm.entries) {
           final id = '${e.key}';
           final o = ApprovalOutcome.values.where((x) => x.name == e.value).firstOrNull;
@@ -298,12 +315,16 @@ final class ApprovalQueue {
             continue;
           }
           if (_decided.containsKey(id) && _decided[id] != o) {
-            salvagedCorrupt = true; // 冲突不覆盖既有终态,不复活
+            salvagedCorrupt = true;
+            conflict = true;
+            _noteConflict(id);
             continue;
           }
           _decided[id] = o;
         }
-        if (salvagedCorrupt) await _salvageCorrupt(prefs, _decidedKey, draw);
+        if (salvagedCorrupt) {
+          await _salvageCorrupt(prefs, _decidedKey, draw, retainRaw: conflict);
+        }
       }
     } catch (_) {
       await _quarantine(prefs, _decidedKey);
@@ -318,24 +339,44 @@ final class ApprovalQueue {
       _corruptBlocked = true;
     }
     try {
-      if (await _consentOk()) await _loadAuditEntries(prefs);
+      if (await _consentOk()) {
+        auditChecked = true;
+        await _loadAuditEntries(prefs);
+      }
     } catch (_) {
       await _quarantine(prefs, _auditKey);
       _corruptBlocked = true;
+    }
+    // 全键核查无冲突且 salvage 完整:旧冲突集才可清(原文已被
+    // 人工修正);审计未核查/仍有冲突时保留 unknown 待用户。
+    if (auditChecked && !_loadConflictFound && !_salvageIncomplete) {
+      _conflictedIds.clear();
     }
     _loaded = true;
   }
 
   static const _corruptKey = 'account_agents.approval_corrupt_blocked.v1';
   Future<void> _quarantine(SharedPreferences prefs, String key) async {
+    _corruptBlocked = true;
     String? raw;
     try { raw = prefs.getString(key); } catch (_) { raw = null; }
-    if (raw != null && !await prefs.setString('$key.corrupt', raw)) {
+    // 顺序:副本落盘核实 -> 阻断标志落盘核实 -> 墓碑落盘 ->
+    // 删原键。任一步失败保留损坏原文且 salvageIncomplete,
+    // 重启重新打捞、recover 不解封(fail-closed)。
+    if (raw != null &&
+        (!await prefs.setString('$key.corrupt', raw) ||
+            prefs.getString('$key.corrupt') != raw)) {
+      _salvageIncomplete = true;
       throw StateError('APPROVAL_QUARANTINE_PERSIST_FAILED');
+    }
+    if (!await prefs.setBool(_corruptKey, true) || prefs.getBool(_corruptKey) != true) {
+      _salvageIncomplete = true;
+      throw StateError('APPROVAL_CORRUPT_FLAG_PERSIST_FAILED');
     }
     // 墓碑打捞先于删原键:损坏原文里可辨 id 记 invalid 墓碑
     // 落盘确认后才删键;墓碑落盘失败保留原文,重启重新打捞,
     // 人工恢复清阻断后同 id 不得重入队重放(fail-closed)。
+    try {
     if (raw != null) {
       final ids = <String>{
         for (final m in RegExp(r'"id"\s*:\s*"([^"]+)"').allMatches(raw)) m.group(1)!,
@@ -352,9 +393,9 @@ final class ApprovalQueue {
     if (!await prefs.remove(key) && prefs.containsKey(key)) {
       throw StateError('APPROVAL_QUARANTINE_REMOVE_FAILED');
     }
-    // 损坏隔离持久化:重启仍阻断,不重放已决/待批。
-    if (!await prefs.setBool(_corruptKey, true) || prefs.getBool(_corruptKey) != true) {
-      throw StateError('APPROVAL_CORRUPT_FLAG_PERSIST_FAILED');
+    } catch (_) {
+      _salvageIncomplete = true;
+      rethrow;
     }
   }
   /// salvage 收尾:原文留 .corrupt 备查,阻断决策待人工恢复,
@@ -362,31 +403,76 @@ final class ApprovalQueue {
   /// 重启再次 salvage),不触发整键隔离连带丢弃有效记录。
   /// rewritePending 仅 pending 自身 salvage 时用:decided/audit
   /// salvage 时 pending 尚未载入,重写会抹掉磁盘待审批。
+  /// 顺序:副本核实 -> 标志核实 -> 墓碑落盘 -> 重写原键;任一
+  /// 失败保留损坏原文+salvageIncomplete,重启再打捞不解封。
+  /// retainRaw(双 id 冲突):只留副本+标志,原文与墓碑都不动,
+  /// 冲突保持 unknown 待用户,不自动选一份重写落盘。
   Future<void> _salvageCorrupt(SharedPreferences prefs, String key, String raw,
-      {bool rewritePending = false, List<Map<String, Object?>>? rewriteAudit}) async {
+      {bool rewritePending = false,
+      List<Map<String, Object?>>? rewriteAudit,
+      bool retainRaw = false}) async {
     _corruptBlocked = true;
-    try { await prefs.setString('$key.corrupt', raw); } catch (_) {}
-    // 墓碑落盘确认后才重写原键:墓碑失败时保留损坏原文,
-    // 重启重新 salvage,不出现原文已清+墓碑丢失+恢复后重放。
-    var tombstoneOk = false;
+    var prerequisitesOk = true;
     try {
-      await _persistDecided();
-      tombstoneOk = true;
-    } catch (_) {}
+      if (!await prefs.setString('$key.corrupt', raw) ||
+          prefs.getString('$key.corrupt') != raw) {
+        prerequisitesOk = false;
+      }
+    } catch (_) {
+      prerequisitesOk = false;
+    }
+    if (prerequisitesOk) {
+      try {
+        if (!await prefs.setBool(_corruptKey, true) ||
+            prefs.getBool(_corruptKey) != true) {
+          prerequisitesOk = false;
+        }
+      } catch (_) {
+        prerequisitesOk = false;
+      }
+    }
+    // 墓碑落盘确认后才重写原键:墓碑/标志/副本任一失败保留
+    // 损坏原文,重启重新 salvage,不出现原文已清+墓碑丢失+
+    // 恢复后重放。冲突 retainRaw 同样不重写。
+    var tombstoneOk = false;
+    if (prerequisitesOk && !retainRaw) {
+      try {
+        await _persistDecided();
+        tombstoneOk = true;
+      } catch (_) {}
+    }
+    var rewriteOk = true;
     if (tombstoneOk && rewritePending) {
-      try { await _persistPending(); } catch (_) {}
+      try { await _persistPending(); } catch (_) { rewriteOk = false; }
     }
     if (tombstoneOk && rewriteAudit != null) {
-      try { await prefs.setString(_auditKey, jsonEncode(rewriteAudit)); } catch (_) {}
+      try {
+        final encoded = jsonEncode(rewriteAudit);
+        if (!await prefs.setString(_auditKey, encoded) ||
+            prefs.getString(_auditKey) != encoded) {
+          rewriteOk = false;
+        }
+      } catch (_) {
+        rewriteOk = false;
+      }
     }
-    try { await prefs.setBool(_corruptKey, true); } catch (_) {}
+    if (!prerequisitesOk || retainRaw || !tombstoneOk || !rewriteOk) {
+      _salvageIncomplete = true;
+    }
   }
 
   /// 人工恢复损坏隔离:核对后清标志,pending/audit 损坏件已隔离不重放。
   Future<void> recoverCorrupt() {
     final run = _lock.then((_) async {
+      // salvage 未完成/双 id 冲突未决:恢复不解封,原文保留待
+      // 人工修正后重启再打捞;标志清除失败同样保持阻断。
+      if (_salvageIncomplete || _conflictedIds.isNotEmpty) {
+        _corruptBlocked = true;
+        throw StateError('APPROVAL_CORRUPT_RECOVER_BLOCKED');
+      }
       final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
       if (!await prefs.setBool(_corruptKey, false) || prefs.getBool(_corruptKey) != false) {
+        _corruptBlocked = true;
         throw StateError('APPROVAL_CORRUPT_RECOVER_FAILED');
       }
       _corruptBlocked = false;
@@ -404,6 +490,7 @@ final class ApprovalQueue {
     // invalid 不重放,不整键隔离连带丢全部待审批;已决 id
     // 一律不复活。顶层不可解析才整键隔离(调用方 catch)。
     var salvagedCorrupt = false;
+    var conflict = false;
     final parsed = <String, ApprovalRequest>{};
     for (final e in decoded) {
       ApprovalRequest? r;
@@ -443,21 +530,32 @@ final class ApprovalQueue {
         continue;
       }
       final prev = parsed[r.id] ?? _pending[r.id];
-      if (prev != null && (prev.argsHash != r.argsHash || prev.toolId != r.toolId || prev.accountId != r.accountId)) {
-        // 同 id 冲突:该 id 墓碑 invalid 不重放,其余待审批保留。
+      if (prev != null &&
+          (prev.argsHash != r.argsHash ||
+              prev.toolId != r.toolId ||
+              prev.accountId != r.accountId ||
+              prev.summary != r.summary ||
+              prev.expiryMs != r.expiryMs ||
+              prev.source != r.source ||
+              prev.autoApproveAllowed != r.autoApproveAllowed)) {
+        // 同 id 双份冲突:保持 unknown 待用户,不墓碑 invalid、
+        // 不自动选任一份决策;首份仅留 pending 呈现,原文保留
+        // 重启再检出,其余待审批照载。
         salvagedCorrupt = true;
-        parsed.remove(r.id);
-        if (!_decided.containsKey(r.id)) _decided[r.id] = ApprovalOutcome.invalid;
-        _pending.remove(r.id);
+        conflict = true;
+        _noteConflict(r.id);
         continue;
       }
       parsed[r.id] = r;
     }
     for (final r in parsed.values) {
-      if (!_decided.containsKey(r.id)) _pending[r.id] = r;
+      if (!_decided.containsKey(r.id) || _conflictedIds.contains(r.id)) {
+        _pending[r.id] = r;
+      }
     }
     if (salvagedCorrupt) {
-      await _salvageCorrupt(prefs, _pendingKey, pendingRaw, rewritePending: true);
+      await _salvageCorrupt(prefs, _pendingKey, pendingRaw,
+          rewritePending: true, retainRaw: conflict);
     }
   }
 
@@ -466,11 +564,14 @@ final class ApprovalQueue {
     if (raw == null || raw.isEmpty) return;
     final decoded = jsonDecode(raw);
     if (decoded is! List) throw const FormatException('AUDIT_SCHEMA_INVALID');
-    // 逐条 salvage:有效审计/墓碑照载;损坏/冲突条目只墓碑该
-    // id(冲突保留既有终态),不整键隔离连带丢全部审计与已决。
+    // 逐条 salvage:有效审计/墓碑照载;损坏条目只墓碑该 id,
+    // 不整键隔离连带丢全部审计与已决。冲突条目保持 unknown
+    // 待用户:不选既有/新到任一终态,原文保留重启再检出。
     var salvagedCorrupt = false;
+    var conflict = false;
     final entries = <Map<String, Object?>>[];
     final decided = <String, ApprovalOutcome>{};
+    final firstEntry = <String, Map<String, Object?>>{};
     for (final e in decoded) {
       if (e is! Map) { salvagedCorrupt = true; continue; }
       final entry = _deepCopy(e) as Map<String, Object?>;
@@ -485,11 +586,19 @@ final class ApprovalQueue {
         }
         continue;
       }
+      final first = firstEntry[id];
       if ((_decided.containsKey(id) && _decided[id] != outcome) ||
-          (decided.containsKey(id) && decided[id] != outcome)) {
-        salvagedCorrupt = true; // 冲突保留既有终态,不复活不覆盖
+          (decided.containsKey(id) && decided[id] != outcome) ||
+          (first != null &&
+              (first['accountId'] != entry['accountId'] ||
+                  first['toolId'] != entry['toolId'] ||
+                  first['argsHash'] != entry['argsHash']))) {
+        salvagedCorrupt = true;
+        conflict = true;
+        _noteConflict(id);
         continue;
       }
+      firstEntry[id] = entry;
       entries.add(entry);
       decided[id] = outcome;
     }
@@ -498,10 +607,11 @@ final class ApprovalQueue {
       ..addAll(entries);
     _decided.addAll(decided);
     for (final id in decided.keys) {
-      _pending.remove(id);
+      if (!_conflictedIds.contains(id)) _pending.remove(id);
     }
     if (salvagedCorrupt) {
-      await _salvageCorrupt(prefs, _auditKey, raw, rewriteAudit: entries);
+      await _salvageCorrupt(prefs, _auditKey, raw,
+          rewriteAudit: entries, retainRaw: conflict);
     }
   }
 
@@ -567,6 +677,9 @@ final class ApprovalQueue {
           r.summary.trim().isEmpty || r.expiryMs <= 0 || r.source.trim().isEmpty) {
         return false;
       }
+      // 损坏阻断期不入队:_persistPending 会重写 pending 键抹掉
+      // 损坏原文,墓碑未落盘时重启可重放;冲突 id 同拒。
+      if (_corruptBlocked || _conflictedIds.contains(r.id)) return false;
       if (_pending.containsKey(r.id) || _decided.containsKey(r.id)) return false;
       // 嵌套参数须纯 JSON 形态:未知哨兵/Set/非有限数/非字符串键
       // 一律拒绝,不落盘成不可恢复的待批。
@@ -629,7 +742,7 @@ final class ApprovalQueue {
     // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
-    if (_corruptBlocked) return ApprovalOutcome.invalid;
+    if (_corruptBlocked || _conflictedIds.contains(id)) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.expiryMs <= nowMs) {
@@ -654,7 +767,7 @@ final class ApprovalQueue {
     _decided[id] = outcome;
     _pending.remove(id);
     try { await _persistAudit(r, outcome, nowMs);
-    } catch (_) { _corruptBlocked = true; try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {} rethrow; }
+    } catch (_) { _corruptBlocked = true; _salvageIncomplete = true; try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {} rethrow; }
     return outcome;
   }
 
@@ -671,7 +784,7 @@ final class ApprovalQueue {
     if (!_loaded) await _loadAuditLocked();
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
-    if (_corruptBlocked) return ApprovalOutcome.invalid;
+    if (_corruptBlocked || _conflictedIds.contains(id)) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
     if (r.expiryMs <= nowMs) {
@@ -691,7 +804,7 @@ final class ApprovalQueue {
     _decided[id] = ApprovalOutcome.approved;
     _pending.remove(id);
     try { await _persistAudit(r, ApprovalOutcome.approved, nowMs);
-    } catch (_) { _corruptBlocked = true; try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {} rethrow; }
+    } catch (_) { _corruptBlocked = true; _salvageIncomplete = true; try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {} rethrow; }
     return ApprovalOutcome.approved;
   }
 
@@ -711,7 +824,9 @@ final class ApprovalQueue {
       _autoApproveRegistry.remove(ApprovalRequest.canonicalToolId(toolId));
   static bool _autoRegistered(String toolId, int nowMs) => (_autoApproveRegistry[toolId] ?? 0) > nowMs;
 
-  ApprovalOutcome? outcomeOf(String id) => _decided[id];
+  /// 冲突 id 保持 unknown(null)待用户,不自动选任一终态。
+  ApprovalOutcome? outcomeOf(String id) =>
+      _conflictedIds.contains(id) ? null : _decided[id];
   List<ApprovalRequest> get pending => List.unmodifiable(_pending.values);
 }
 

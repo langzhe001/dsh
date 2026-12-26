@@ -52,12 +52,26 @@ const domAssistantSelectors = [
 /// 销毁旧代际 scope 并通知原生 destroyWebViews;页面 dispose
 /// 亦走同一入口。无 scope 不冒充已销毁,原生失败如实回 false。
 class AccountWebViewScope {
-  const AccountWebViewScope({required this.kind, required this.channel, required this.accountId, required this.profileId, required this.gateEpoch});
+  const AccountWebViewScope({required this.kind, required this.channel, required this.accountId, required this.profileId, required this.gateEpoch, this.origin});
   final String kind; // login | dom
   final AccountChannel channel;
   final String accountId;
   final String profileId;
   final int gateEpoch;
+
+  /// 原生 scope 登记的精确 origin(login 全渠道=登录 URL origin;
+  /// dom 仅 custom=站点 origin,其余 null 与原生同表)。销毁时
+  /// 下发 destroyMatching 精确匹配,不误毁同账号异 origin 活面,
+  /// 也不以空 origin 冒充已销毁。
+  final String? origin;
+
+  bool sameAs(AccountWebViewScope other) =>
+      kind == other.kind &&
+      channel == other.channel &&
+      accountId == other.accountId &&
+      profileId == other.profileId &&
+      gateEpoch == other.gateEpoch &&
+      origin == other.origin;
 }
 
 abstract final class AccountProfileStoreBridge {
@@ -90,10 +104,18 @@ abstract final class AccountProfileStoreBridge {
     return fut;
   }
 
-  /// 等全部翻转销毁落定;任一未确认回 false(登记保留可重试)。
+  /// 等全部翻转销毁落定;失败登记重试一轮,任一仍未确认回
+  /// false(登记保留可再重试,不冒充已销毁)。
   static Future<bool> settlePendingDestroys() async {
     while (_pendingDestroys.isNotEmpty) {
       await Future.wait(List.of(_pendingDestroys.values));
+    }
+    if (_failedDestroys.isNotEmpty) {
+      final retry = List.of(_failedDestroys);
+      await Future.wait([for (final sc in retry) _trackDestroy(sc)]);
+      while (_pendingDestroys.isNotEmpty) {
+        await Future.wait(List.of(_pendingDestroys.values));
+      }
     }
     return _failedDestroys.isEmpty;
   }
@@ -106,7 +128,14 @@ abstract final class AccountProfileStoreBridge {
       // 旧代际 scope 一律销毁:关门停载,关后重开也不复活旧面。
       // 同 epoch 关门/origin 撤销(stillAllowed=false,epoch 不变)
       // 同样销毁:只比 epoch 会漏掉关门时登记的 login/DOM scope。
-      final stale = [for (final sc in _scopes.values) if (sc.channel == channel && (sc.gateEpoch != newEpoch || !stillAllowed)) sc];
+      // origin 结算精确:custom 某 origin 撤销只毁该 origin 的面,
+      // 仍 opt-in 的异 origin 活面不连带误毁(渠道整体关门时
+      // allowsCustomOrigin 为 false,全毁)。
+      bool originStillAllowed(AccountWebViewScope sc) =>
+          channel == AccountChannel.custom &&
+          sc.origin != null &&
+          AccountChannelGate.allowsCustomOrigin(sc.origin);
+      final stale = [for (final sc in _scopes.values) if (sc.channel == channel && (sc.gateEpoch != newEpoch || !stillAllowed && !originStillAllowed(sc))) sc];
       for (final sc in stale) {
         _scopes.remove(_scopeKey(sc.kind, sc.accountId));
         unawaited(_trackDestroy(sc));
@@ -131,9 +160,34 @@ abstract final class AccountProfileStoreBridge {
         _failedDestroys.any((sc) => sc.kind == kind && sc.accountId == account.id)) {
       throw StateError('WEBVIEW_DESTROY_UNCONFIRMED');
     }
+    // origin 与原生登记同表:login=登录 URL origin,dom 仅
+    // custom=站点 origin。描述符缺失时 origin=null,销毁精确
+    // 匹配原生 null 登记,不猜 origin。
+    final descriptor = descriptorForAccount(account);
+    String? origin;
+    if (kind == 'login' && descriptor != null) {
+      final uri = Uri.tryParse(descriptor.loginUrl);
+      if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty) {
+        origin = 'https://${uri.host.toLowerCase()}'
+            '${uri.hasPort && uri.port != 443 ? ':${uri.port}' : ''}';
+      }
+    } else if (kind == 'dom' && account.channel == AccountChannel.custom) {
+      origin = account.customSiteOrigin;
+    }
     final scope = AccountWebViewScope(
       kind: kind, channel: account.channel, accountId: account.id,
-      profileId: account.profileId, gateEpoch: AccountChannelGate.epoch);
+      profileId: account.profileId, gateEpoch: AccountChannelGate.epoch,
+      origin: origin);
+    final existing = _scopes[_scopeKey(kind, account.id)];
+    if (existing != null) {
+      if (existing.sameAs(scope)) return existing;
+      // 异 epoch/origin/profile 的旧面仍登记:不静默覆盖丢失
+      // 旧登记,先跟踪销毁旧面并 fail-closed 拒新登记,销毁
+      // 确认后重试才开新面。
+      _scopes.remove(_scopeKey(kind, account.id));
+      unawaited(_trackDestroy(existing));
+      throw StateError('WEBVIEW_DESTROY_UNCONFIRMED');
+    }
     _scopes[_scopeKey(kind, account.id)] = scope;
     return scope;
   }
@@ -146,6 +200,7 @@ abstract final class AccountProfileStoreBridge {
             'accountId': scope.accountId,
             'profileId': scope.profileId,
             'gateEpoch': scope.gateEpoch,
+            'origin': scope.origin,
           }) ??
           false;
     } catch (_) {
@@ -303,6 +358,17 @@ abstract final class AccountProfileStoreBridge {
     required AccountVault vault,
     AccountStore? store,
   }) async {
+    // capture epoch 入口冻结:全程任一步门翻转(关后重开 epoch
+    // 已变也算)/origin 撤销,掩码与标记一律不落地。
+    final epoch0 = _gateEpoch;
+    void requireCaptureEpoch() {
+      if (AccountChannelGate.epoch != epoch0 ||
+          !AccountChannelGate.allows(account.channel) ||
+          (account.channel == AccountChannel.custom &&
+              !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+        throw StateError('COOKIE_CAPTURE_GATE_FLIPPED');
+      }
+    }
     // 新鲜重读:传 store 时以落盘记录为准判启用/忙/冷却/额度,
     // 过期快照不得绕捕获白名单;绑定不符直接拒绝。
     if (store != null) {
@@ -328,6 +394,7 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+    requireCaptureEpoch();
     // 捕获白名单(H1):登录确认发生在启用前,故禁用+未认证、
     // 禁用+needsAuth(重新登录)必须可捕获;启用中正常/额度警告
     // 可刷新捕获。忙碌一律拒绝;启用态冷却/耗尽拒绝(停号不撞)。
@@ -351,32 +418,31 @@ abstract final class AccountProfileStoreBridge {
     final uri = Uri.tryParse(url);
     final host = uri?.host.toLowerCase() ?? '';
     final inDomain = descriptor.cookieDomains.any((d) => host == d); // 精确主机,子域通配不认
-    // custom origin 带非 443 端口合法:捕获 URL 端口与登录 origin
-    // 一致即放行,不把带端口站点堵死在 capture。
-    final loginUri = Uri.tryParse(descriptor.loginUrl);
-    final portOk = uri == null ||
-        !uri.hasPort ||
-        uri.port == 443 ||
-        (loginUri != null && loginUri.hasPort && uri.port == loginUri.port);
+    // origin 精确结算:custom 捕获 URL 的 origin(主机+端口)须与
+    // opt-in origin 逐字一致,同主机异端口不认;其余渠道只认
+    // 443/无端口。带端口站点以其 origin URL 捕获,不堵死。
+    final urlOrigin = uri == null
+        ? null
+        : 'https://$host${uri.hasPort && uri.port != 443 ? ':${uri.port}' : ''}';
+    final originOk = account.channel == AccountChannel.custom
+        ? urlOrigin == account.customSiteOrigin
+        : uri != null && (!uri.hasPort || uri.port == 443);
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.userInfo.isNotEmpty ||
-        !portOk ||
+        !originOk ||
         !inDomain) {
       throw StateError('COOKIE_URL_DOMAIN_MISMATCH');
     }
-    final mask = await _channel.invokeMethod<String>('captureCookies', {'gateEpoch': _gateEpoch,
+    requireCaptureEpoch();
+    final mask = await _channel.invokeMethod<String>('captureCookies', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'url': url,
       'channel': account.channel.name,
       'accountId': account.id,
     });
-    // 捕获在途门关/origin 撤销:掩码不落标记,不复活已撤销面。
-    if (!AccountChannelGate.allows(account.channel) ||
-        (account.channel == AccountChannel.custom &&
-            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
-      throw StateError('COOKIE_CAPTURE_GATE_FLIPPED');
-    }
+    // 捕获在途门翻转/origin 撤销:掩码不落标记,不复活已撤销面。
+    requireCaptureEpoch();
     // H2:非空掩码才算捕获成功;空 cookie 不写标记、不置认证。
     if (mask == null || mask.isEmpty) {
       throw StateError('COOKIE_CAPTURE_EMPTY:未捕获到登录 cookie,请完成登录后再确认');
@@ -384,9 +450,10 @@ abstract final class AccountProfileStoreBridge {
     if (await exists(account) != ProfileExistence.bound) {
       throw StateError('COOKIE_CAPTURE_BINDING_LOST');
     }
-    final marker = jsonEncode({'v':2,'channel':account.channel.name,'profileId':account.profileId,'domain':descriptor.cookieDomain,'mask':mask,'capturedMs':DateTime.now().millisecondsSinceEpoch,'authEpoch':account.authEpoch});
+    requireCaptureEpoch();
+    final marker = jsonEncode({'v':2,'channel':account.channel.name,'profileId':account.profileId,'domain':descriptor.cookieDomain,'mask':mask,'capturedMs':DateTime.now().millisecondsSinceEpoch,'authEpoch':account.authEpoch,'gateEpoch':epoch0});
     if (store != null) {
-      // 标记写进 store 锁复查 epoch:封号前在途捕获不得复活。
+      // 标记写进 store 锁复查 authEpoch:封号前在途捕获不复活。
       await store.writeCaptureMarker(account, marker, account.authEpoch);
     } else {
       await vault.put(account.id, 'cookie:${descriptor.cookieDomain}', marker);
@@ -395,6 +462,13 @@ abstract final class AccountProfileStoreBridge {
         await vault.deleteKind(account.id, 'cookie:${descriptor.cookieDomain}');
         throw StateError('COOKIE_CAPTURE_VERIFY_FAILED');
       }
+    }
+    // 标记落盘期间门翻转:删标记回滚,不留旧代际捕获证据。
+    try {
+      requireCaptureEpoch();
+    } catch (_) {
+      try { await vault.deleteKind(account.id, 'cookie:${descriptor.cookieDomain}'); } catch (_) {}
+      rethrow;
     }
     return mask;
   }
@@ -532,7 +606,7 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
     final epoch0 = _gateEpoch;
-    _registerScope('dom', account);
+    final scope = _registerScope('dom', account);
     final String? r;
     try {
       r = await _channel.invokeMethod<String>('domSend', {'gateEpoch': epoch0,
@@ -551,7 +625,18 @@ abstract final class AccountProfileStoreBridge {
       'stopButtonSelectors': domStopButtonSelectors,
         'assistantSelectors': domAssistantSelectors,
       });
-    } finally {
+    } catch (_) {
+      // 异常路径原生面可能仍活:只摘自身登记并跟踪销毁,失败
+      // 留 failed 登记可重试,不因 Dart 摘登记冒充已销毁。
+      if (identical(_scopes[_scopeKey('dom', account.id)], scope)) {
+        _scopes.remove(_scopeKey('dom', account.id));
+      }
+      await _trackDestroy(scope);
+      rethrow;
+    }
+    // 成功返回即原生 finish 已销毁面;只摘自身登记,不摘翻转后
+    // 新登记的同账号 scope。
+    if (identical(_scopes[_scopeKey('dom', account.id)], scope)) {
       _scopes.remove(_scopeKey('dom', account.id));
     }
     if (AccountChannelGate.epoch != epoch0 ||

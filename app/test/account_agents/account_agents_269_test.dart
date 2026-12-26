@@ -84,6 +84,7 @@ void main() {
     final q = ApprovalQueue(prefs: prefs, auditOptIn: true);
     await q.loadAudit(); // 不抛,损坏键隔离
     expect(prefs.getString('account_agents.approval_audit.v1'), isNull);
+    // 2.6.38 新规格:pending 损坏隔离期 enqueue 拒绝,防重写抹掉损坏副本。
     expect(
       await q.enqueue(
         ApprovalRequest(
@@ -96,7 +97,7 @@ void main() {
           autoApproveAllowed: true,
         ),
       ),
-      isTrue,
+      isFalse,
     );
     expect(await q.tryAutoApprove('x1', nowMs: now), ApprovalOutcome.invalid);
     expect(ApprovalRequest.computeArgsHash({'pwd': 's'}), ApprovalRequest.computeArgsHash({'password': 's'}));
