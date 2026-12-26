@@ -104,20 +104,41 @@ abstract final class AccountProfileStoreBridge {
     return fut;
   }
 
+  static bool _hasUnconfirmedDestroy(String kind, String accountId) =>
+      _pendingDestroys.keys.any((sc) => sc.kind == kind && sc.accountId == accountId) ||
+      _failedDestroys.any((sc) => sc.kind == kind && sc.accountId == accountId);
+
+  static Future<bool>? _settleInFlight;
+
   /// 等全部翻转销毁落定;失败登记重试一轮,任一仍未确认回
-  /// false(登记保留可再重试,不冒充已销毁)。
-  static Future<bool> settlePendingDestroys() async {
-    while (_pendingDestroys.isNotEmpty) {
-      await Future.wait(List.of(_pendingDestroys.values));
+  /// false(登记保留可再重试,不冒充已销毁)。并发调用合并一轮,
+  /// 注册被拒时触发结算重试,不靠门翻转才重试同 epoch 永久卡死。
+  static Future<bool> settlePendingDestroys() {
+    final inFlight = _settleInFlight;
+    if (inFlight != null) return inFlight;
+    if (_pendingDestroys.isEmpty && _failedDestroys.isEmpty) {
+      return Future.value(true);
     }
-    if (_failedDestroys.isNotEmpty) {
-      final retry = List.of(_failedDestroys);
-      await Future.wait([for (final sc in retry) _trackDestroy(sc)]);
-      while (_pendingDestroys.isNotEmpty) {
-        await Future.wait(List.of(_pendingDestroys.values));
+    late final Future<bool> run;
+    run = () async {
+      try {
+        while (_pendingDestroys.isNotEmpty) {
+          await Future.wait(List.of(_pendingDestroys.values));
+        }
+        if (_failedDestroys.isNotEmpty) {
+          final retry = List.of(_failedDestroys);
+          await Future.wait([for (final sc in retry) _trackDestroy(sc)]);
+          while (_pendingDestroys.isNotEmpty) {
+            await Future.wait(List.of(_pendingDestroys.values));
+          }
+        }
+        return _failedDestroys.isEmpty;
+      } finally {
+        if (identical(_settleInFlight, run)) _settleInFlight = null;
       }
-    }
-    return _failedDestroys.isEmpty;
+    }();
+    _settleInFlight = run;
+    return run;
   }
 
   static void _ensureFlipListener() {
@@ -155,9 +176,10 @@ abstract final class AccountProfileStoreBridge {
     }
     _ensureFlipListener();
     // 同账号旧面销毁未确认:新登记不得覆盖旧登记冒充干净,
-    // fail-closed 拒登记,待 destroy 重试确认后才开新面。
-    if (_pendingDestroys.keys.any((sc) => sc.kind == kind && sc.accountId == account.id) ||
-        _failedDestroys.any((sc) => sc.kind == kind && sc.accountId == account.id)) {
+    // fail-closed 拒登记;拒登记同时触发结算重试(原生墓碑后到/
+    // teardown 后成功时下一次登记可过),不无结算重试永久卡死。
+    if (_hasUnconfirmedDestroy(kind, account.id)) {
+      unawaited(settlePendingDestroys());
       throw StateError('WEBVIEW_DESTROY_UNCONFIRMED');
     }
     // origin 与原生登记同表:login=登录 URL origin,dom 仅
@@ -606,6 +628,12 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
     final epoch0 = _gateEpoch;
+    // 旧 DOM 面销毁未确认:发送前先结算重试一轮,确认后才登记
+    // 新面;仍未确认 fail-closed,不与活旧面并发同 epoch 卡死。
+    if (_hasUnconfirmedDestroy('dom', account.id) &&
+        !await destroyWebViewScope('dom', account.id)) {
+      throw StateError('WEBVIEW_DESTROY_UNCONFIRMED');
+    }
     final scope = _registerScope('dom', account);
     final String? r;
     try {
@@ -634,10 +662,14 @@ abstract final class AccountProfileStoreBridge {
       await _trackDestroy(scope);
       rethrow;
     }
-    // 成功返回即原生 finish 已销毁面;只摘自身登记,不摘翻转后
-    // 新登记的同账号 scope。
+    // 成功返回后跟踪销毁确认墓碑:原生 teardown 未确认时重试
+    // 销毁,仍失败留 failed 登记并按已提交未知抛,不冒充干净
+    // 让新 scope 与活旧面并发。只摘自身登记,不摘翻转后新 scope。
     if (identical(_scopes[_scopeKey('dom', account.id)], scope)) {
       _scopes.remove(_scopeKey('dom', account.id));
+      if (!await _trackDestroy(scope)) {
+        throw StateError('POST_DOM_DESTROY_UNCONFIRMED');
+      }
     }
     if (AccountChannelGate.epoch != epoch0 ||
         !AccountChannelGate.allows(account.channel) ||

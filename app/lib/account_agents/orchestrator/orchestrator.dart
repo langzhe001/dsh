@@ -67,14 +67,64 @@ class ApprovalRequest {
   final bool argsRedacted;
   Map<String, Object?>? get executableArgs => argsRedacted ? null : args;
 
+  /// 同形字折叠:西里尔/希腊形近字、数学字母、圈字母、重音
+  /// 拉丁与控制/组合字符一律归拉丁基字,防 pаyment(西里尔 а)/
+  /// 𝐩𝐚𝐲/ⓟⓐⓨ/páyment 绕永不自动批(salvage 恢复同判)。
+  static String _foldConfusables(String raw) {
+    const lookalike = {
+      'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+      'у': 'y', 'і': 'i', 'ї': 'i', 'ј': 'j', 'ѕ': 's', 'һ': 'h',
+      'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
+      'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+      'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'μ': 'u', 'ν': 'v',
+      'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+      'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
+      'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X',
+      'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'ã': 'a', 'å': 'a',
+      'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i',
+      'î': 'i', 'ï': 'i', 'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o',
+      'õ': 'o', 'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u', 'ý': 'y',
+      'ÿ': 'y', 'ñ': 'n', 'ç': 'c', 'ß': 'ss', 'æ': 'ae', 'œ': 'oe',
+      'Ａ': 'A', 'ａ': 'a',
+    };
+    final out = StringBuffer();
+    for (final rune in raw.runes) {
+      // 控制/零宽/双向/软连字符与组合重音直接剥。
+      if ((rune >= 0x0300 && rune <= 0x036F) ||
+          rune == 0x00AD || rune == 0x061C || rune == 0x180E ||
+          (rune >= 0x200B && rune <= 0x200F) ||
+          (rune >= 0x202A && rune <= 0x202E) ||
+          (rune >= 0x2060 && rune <= 0x2064) ||
+          rune == 0xFEFF) {
+        continue;
+      }
+      var ch = String.fromCharCode(rune);
+      // 数学字母区(粗/斜/花/双线等)与圈字母归 ASCII。
+      if (rune >= 0x1D400 && rune <= 0x1D7CB) {
+        final idx = (rune - 0x1D400) % 52;
+        ch = String.fromCharCode(idx < 26 ? 0x41 + idx : 0x61 + idx - 26);
+      } else if (rune >= 0x24B6 && rune <= 0x24CF) {
+        ch = String.fromCharCode(0x41 + rune - 0x24B6);
+      } else if (rune >= 0x24D0 && rune <= 0x24E9) {
+        ch = String.fromCharCode(0x61 + rune - 0x24D0);
+      } else if (rune >= 0xFF01 && rune <= 0xFF5E) {
+        ch = String.fromCharCode(rune - 0xFEE0);
+      }
+      out.write(lookalike[ch] ?? lookalike[ch.toLowerCase()] ?? ch);
+    }
+    return out.toString();
+  }
+
+  static bool isNeverAutoToolId(String raw) => const {
+        'payment', 'send_to_recipient', 'file_delete',
+        'command_exec', 'credential_fill',
+      }.contains(canonicalToolId(raw));
+
   /// 别名规范化:大小写/分隔符/同义名统一,防 payment 别名绕永不自动批。
   static String canonicalToolId(String raw) {
-    // 零宽/全角伪装先剥:pay\u200bment/ｐａｙ 不绕永不自动批。
-    final cleaned = raw
-        .replaceAll(RegExp(r'[\u200b-\u200d\ufeff]'), '')
-        .replaceAllMapped(RegExp(r'[\uff01-\uff5e]'),
-            (m) => String.fromCharCode(m[0]!.codeUnitAt(0) - 0xfee0))
-        .trim();
+    // 同形/零宽/全角伪装先折叠:pay\u200bment/ｐａｙ/pаyment
+    // 不绕永不自动批。
+    final cleaned = _foldConfusables(raw).trim();
     // 中文别名子串归一:支付/汇款/删文件/运行命令/发邮件/输密码
     // 等复合名同样归危险类,不靠精确整串命中。
     for (final e in const {
@@ -120,7 +170,16 @@ class ApprovalRequest {
   }
 
   static String _segmentAlias(String n) {
-    final flat = n.replaceAll('_', '');
+    // leet 形近(p4yment/s3ndm4il)只用于危险子串判定,不改写
+    // 正常工具 id 的规范名。
+    final flat = n
+        .replaceAll('_', '')
+        .replaceAll('4', 'a')
+        .replaceAll('3', 'e')
+        .replaceAll('0', 'o')
+        .replaceAll('1', 'i')
+        .replaceAll('5', 's')
+        .replaceAll('7', 't');
     // 无分隔拼接别名(sendmessage/paynow/rmfile 等)一律归危险类。
     if (flat.contains('wiretransfer') || flat.contains('makepayment') ||
         flat.contains('sendpayment') || flat.contains('paynow')) { return 'payment'; }
@@ -146,7 +205,15 @@ class ApprovalRequest {
     if (flat.contains('credential') || flat.contains('password')) {
       return 'credential_fill';
     }
-    final seg = n.split('_').toSet();
+    final seg = n
+        .replaceAll('4', 'a')
+        .replaceAll('3', 'e')
+        .replaceAll('0', 'o')
+        .replaceAll('1', 'i')
+        .replaceAll('5', 's')
+        .replaceAll('7', 't')
+        .split('_')
+        .toSet();
     if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge', 'refund', 'withdraw', 'deposit', 'remit', 'remittance', 'checkout'}).isNotEmpty) return 'payment';
     if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy', 'wipe', 'shred'}).isNotEmpty) return 'file_delete';
     if (seg.intersection({'exec', 'execute', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn', 'eval', 'subprocess', 'popen'}).isNotEmpty) {
@@ -227,7 +294,8 @@ final class ApprovalQueue {
     if (kDebugMode && _prefsOverride != null && auditOptIn) return true;
     try {
       final p = _prefsOverride ?? await SharedPreferences.getInstance();
-      return p.getBool(_consentKey) == true;
+      // 同意标志类型损坏(字符串/数字形态)一律未同意,不抛砖死。
+      return p.get(_consentKey) == true;
     } catch (_) {
       return false;
     }
@@ -317,8 +385,23 @@ final class ApprovalQueue {
 
   Future<void> _loadAuditLocked() async {
     final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
-    if (prefs.getBool(_corruptKey) == true) _corruptBlocked = true;
+    // 损坏标志类型损坏(非 bool 形态)按已阻断+salvage 未完成
+    // 处理并继续逐键打捞,不在入口抛错砖死整个队列。
+    final corruptFlag = prefs.get(_corruptKey);
+    if (corruptFlag == true) _corruptBlocked = true;
     _salvageIncomplete = false;
+    if (corruptFlag != null && corruptFlag is! bool) {
+      _corruptBlocked = true;
+      // 标志形态修复为 bool true 落盘核实;失败才 salvage 未完成。
+      try {
+        if (!await prefs.setBool(_corruptKey, true) ||
+            prefs.get(_corruptKey) != true) {
+          _salvageIncomplete = true;
+        }
+      } catch (_) {
+        _salvageIncomplete = true;
+      }
+    }
     _loadConflictFound = false;
     var auditChecked = false;
     // pending 持久呈现不依赖审计同意:重启恢复待批(脱敏落盘)。
@@ -398,7 +481,13 @@ final class ApprovalQueue {
   Future<void> _quarantine(SharedPreferences prefs, String key) async {
     _corruptBlocked = true;
     String? raw;
-    try { raw = prefs.getString(key); } catch (_) { raw = null; }
+    try {
+      raw = prefs.getString(key);
+    } catch (_) {
+      // 原键类型损坏(List/Map/数字形态):字符串化留副本并打捞
+      // 其中可辨 id 墓碑,不因类型不符整键丢弃后重放。
+      try { raw = prefs.get(key)?.toString(); } catch (_) { raw = null; }
+    }
     // 顺序:副本落盘核实 -> 阻断标志落盘核实 -> 墓碑落盘 ->
     // 删原键。任一步失败保留损坏原文且 salvageIncomplete,
     // 重启重新打捞、recover 不解封(fail-closed)。
@@ -558,7 +647,10 @@ final class ApprovalQueue {
             summary: m['summary'] as String,
             expiryMs: m['expiryMs'] as int,
             argsHash: storedHash,
-            autoApproveAllowed: m['autoApproveAllowed'] as bool? ?? false,
+            // salvage 恢复 never-auto(含同形别名)剥自动批标志,
+            // 与 tryAutoApprove/register 同判,不留可自动形态。
+            autoApproveAllowed: (m['autoApproveAllowed'] as bool? ?? false) &&
+                !ApprovalRequest.isNeverAutoToolId(m['toolId'] as String),
             source: m['source'] as String? ?? 'local',
           );
         }

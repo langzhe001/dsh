@@ -70,7 +70,10 @@ class XiaodouSseAccumulator {
   // 不覆盖本轮。qid 未知时带 id 的全文先挂起,ACK 冻结后
   // 同 qid 才应用,异 qid 丢弃。
   String? _fullQid;
-  ({String text, List<dynamic>? blocks, String qid})? _pendingFull;
+  // 待槽:带 qid 全文在成对 ACK 冻结前、以及无 id 全文在 ACK/END
+  // 证据前一律挂起,不覆 preACK 补丁;无回滚问题靠不先应用解决。
+  // qid 为 null 表示无 id 全文。槽内只留最长一份。
+  ({String text, List<dynamic>? blocks, String? qid})? _pendingFull;
 
   String? _boundQid(Map<String, dynamic> m) {
     for (final k in const ['reply_id', 'question_id', 'questionId', 'query_id', 'parent_id']) {
@@ -88,17 +91,32 @@ class XiaodouSseAccumulator {
       prompt!.trim().isNotEmpty &&
       text.trim() == prompt!.trim();
 
+  void _holdPending(String? qid, String text, List<dynamic>? blocks) {
+    final old = _pendingFull;
+    if (old != null && old.qid != null && qid != null && old.qid != qid &&
+        old.text.trim().length >= text.trim().length) {
+      return;
+    }
+    if (old == null || text.trim().length >= old.text.trim().length) {
+      _pendingFull = (text: text, blocks: blocks, qid: qid ?? old?.qid);
+    }
+  }
+
   /// 全文应用门:返回 true 已应用/可应用,false 挂起或丢弃。
+  /// 只有成对 ACK 冻结的 questionId 能授权带 id 全文;半对
+  /// pendingQuestionId 只是轮询证据,不授权应用(半对锁错时
+  /// 已应用全文无回滚)。无 id 全文在 ACK/END 前同样挂起,
+  /// 不覆 preACK 补丁;END 后(finished)到达的全文直接应用。
   bool _applyFullBound(String? boundQid, String text, List<dynamic>? blocks) {
-    final known = questionId ?? pendingQuestionId;
+    final known = questionId;
     if (boundQid != null && known != null && boundQid != known) {
       return false; // 别轮 FULL/END 更长也不认
     }
     if (boundQid != null && _fullQid != null && boundQid != _fullQid) {
       return false; // 已绑定本轮 qid 的全文不被异 qid 全文覆盖
     }
-    if (boundQid != null && known == null) {
-      _pendingFull = (text: text, blocks: blocks, qid: boundQid);
+    if (!finished && known == null) {
+      _holdPending(boundQid, text, blocks);
       return false;
     }
     if (boundQid != null) _fullQid = boundQid;
@@ -109,17 +127,27 @@ class XiaodouSseAccumulator {
     return true;
   }
 
-  void _flushPendingFull() {
+  /// 待槽释放:成对 ACK 冻结后同 qid/无 id 全文应用,异 qid 丢弃;
+  /// END 收尾(atEnd)时无矛盾证据(半对 qid 不冲突)也应用——
+  /// 裸 END/无 ACK 流的待全文不因缺 ACK 整段丢失。
+  void _flushPendingFull({bool atEnd = false}) {
     final p = _pendingFull;
     if (p == null) return;
+    final known = questionId;
+    final bool ok;
+    if (known != null) {
+      ok = p.qid == null || p.qid == known;
+    } else if (atEnd) {
+      ok = p.qid == null || pendingQuestionId == null || p.qid == pendingQuestionId;
+    } else {
+      return;
+    }
     _pendingFull = null;
-    final known = questionId ?? pendingQuestionId;
-    if (known != null && p.qid == known) {
-      _fullQid = p.qid;
-      if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
-      if (p.blocks != null) {
-        _applyBlocks(p.blocks!, overwrite: true, prefixReplace: true);
-      }
+    if (!ok) return;
+    if (p.qid != null) _fullQid = p.qid;
+    if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
+    if (p.blocks != null) {
+      _applyBlocks(p.blocks!, overwrite: true, prefixReplace: true);
     }
   }
   // 半对 ACK 的 qid 只作轮询 reply_id 精确匹配证据,不与后到
@@ -304,7 +332,34 @@ class XiaodouSseAccumulator {
       final endData = rawData.trim();
       if (endData.isNotEmpty) {
         try {
-          final decodedEnd = jsonDecode(endData);
+          var decodedEnd = jsonDecode(endData);
+          // 裸 END 形归一:[500]/["500"]/{data:500}/{result:{...}}/
+          // 引号包裹码/false 一律展开到内层再分类,不因载荷
+          // 形状漏错误码当成功收尾。
+          for (var depth = 0; depth < 4; depth++) {
+            if (decodedEnd is List && decodedEnd.isNotEmpty) {
+              decodedEnd = decodedEnd.first;
+            } else if (decodedEnd is Map &&
+                (decodedEnd['data'] != null || decodedEnd['result'] != null) &&
+                decodedEnd['message'] == null && decodedEnd['content'] == null &&
+                decodedEnd['content_block'] == null && decodedEnd['error'] == null &&
+                decodedEnd['error_code'] == null && decodedEnd['code'] == null) {
+              decodedEnd = decodedEnd['data'] ?? decodedEnd['result'];
+            } else if (decodedEnd is String &&
+                decodedEnd.trim().length >= 2 &&
+                ((decodedEnd.trim().startsWith('"') && decodedEnd.trim().endsWith('"')) ||
+                    (decodedEnd.trim().startsWith("'") && decodedEnd.trim().endsWith("'")))) {
+              decodedEnd = decodedEnd.trim().substring(1, decodedEnd.trim().length - 1);
+            } else {
+              break;
+            }
+          }
+          if (decodedEnd == false) {
+            structuredKind = structuredKind == null
+                ? ChannelErrorKind.protocolChanged
+                : ChannelFlow.mergeKind(structuredKind!, ChannelErrorKind.protocolChanged);
+            errorMsg ??= '小豆裸 END false';
+          }
           if (decodedEnd is num || decodedEnd is String) {
             // 裸 END 载荷:纯错误码(500/"500")分类停,纯错误词
             // (captcha_required 等)按分类停,不当成功收尾。
@@ -361,6 +416,7 @@ class XiaodouSseAccumulator {
           }
         } catch (_) {}
       }
+      _flushPendingFull(atEnd: true);
       return;
     }
     final data = rawData.trim();
@@ -405,7 +461,13 @@ class XiaodouSseAccumulator {
           conversationId = cid;
           pendingQuestionId = null;
         } else if (qid != null && qid.isNotEmpty) {
-          pendingQuestionId ??= qid;
+          // 半对不首锁:后到半对 qid 覆盖先到(先到可能是他轮
+          // 残帧锁错);待槽全文与新半对冲突则丢弃防错轮释放。
+          if (pendingQuestionId != qid &&
+              _pendingFull?.qid != null && _pendingFull!.qid != qid) {
+            _pendingFull = null;
+          }
+          pendingQuestionId = qid;
         }
         _flushPendingFull();
       }
@@ -473,28 +535,42 @@ class XiaodouSseAccumulator {
       }
     }
     if (!handledPatch) {
+      // generic message/content_block 不绕待槽:与 FULL 同门——
+      // 成对 ACK 前挂起、异 qid 丢弃、END 后直达。顶层
+      // content_block 此前无 qid 核查直接拼接,是绕槽通道。
       final msg = val['message'];
       final msgUt = msg is Map ? strictUserType(msg['user_type']) : null;
+      bool authorized(String? bound) =>
+          finished || (questionId != null && (bound == null || bound == questionId));
       if (msg is Map && (msgUt == 2 || msgUt == null)) {
         final m = msg.cast<String, dynamic>();
         final bound = _boundQid(m) ?? _boundQid(val);
-        final known = questionId ?? pendingQuestionId;
-        if (bound == null || known == null || bound == known) {
+        final txt = extractMessageText(m);
+        if (!_isUserEcho(txt, msgUt)) {
           final blocks = m['content_block'];
-          if (blocks is List) {
-            if (!_isUserEcho(extractMessageText(m), msgUt)) {
+          if (authorized(bound)) {
+            if (blocks is List) {
               _applyBlocks(blocks, overwrite: true, prefixReplace: true);
-            }
-          } else if (_blocks.isEmpty) {
-            final txt = extractMessageText(m);
-            if (txt.trim().isNotEmpty && !_isUserEcho(txt, msgUt)) {
+            } else if (_blocks.isEmpty && txt.trim().isNotEmpty) {
               _upsert('message', txt, overwrite: false, prefixReplace: true);
             }
+          } else if (questionId == null) {
+            _holdPending(bound, txt, blocks is List ? blocks : null);
           }
         }
       }
       final blocks = val['content_block'];
-      if (blocks is List) _applyBlocks(blocks, overwrite: false, prefixReplace: false);
+      if (blocks is List && msg is! Map) {
+        final bound = _boundQid(val);
+        final txt = extractBlocksText(blocks);
+        if (!_isUserEcho(txt, userType)) {
+          if (authorized(bound)) {
+            _applyBlocks(blocks, overwrite: false, prefixReplace: false);
+          } else if (questionId == null) {
+            _holdPending(bound, txt, blocks);
+          }
+        }
+      }
     }
   }
 }
@@ -526,15 +602,17 @@ String? findXiaodouReplyInRecent(
     return t <= 0 || (t >= startedSec - 2 && t <= startedSec + 3600);
   }
   bool isEcho(Map<String, dynamic> m) {
-    // 用户回声排除:消息 id 本身就是 qid(用户消息)或文本与
-    // prompt 原文相同且非明确 bot,都不认作回复。
+    // 用户回声排除:消息 id 本身就是 qid(用户消息)不论
+    // user_type 标注一律回声;文本与 prompt 原文相同一律不认
+    // ——bot 标注+reply_id=qid+原文复读与回声不可区分,
+    // 证据纠正不假认。
     final mid = (m['id'] ?? m['message_id'])?.toString().trim() ?? '';
-    if (questionId != null && questionId.isNotEmpty && mid == questionId &&
-        userType(m) != 2) {
+    if (questionId != null && questionId.isNotEmpty && mid == questionId) {
       return true;
     }
-    if (prompt != null && prompt.trim().isNotEmpty && userType(m) != 2) {
-      return XiaodouSseAccumulator.extractMessageText(m).trim() == prompt.trim();
+    if (prompt != null && prompt.trim().isNotEmpty &&
+        XiaodouSseAccumulator.extractMessageText(m).trim() == prompt.trim()) {
+      return true;
     }
     return false;
   }
@@ -543,6 +621,19 @@ String? findXiaodouReplyInRecent(
   // 里异 cid/异时间窗的同 qid 消息不认;无 qid 命中才回退
   // 时间窗+cid 过滤。user_type 缺失时 reply_id=qid+cid+时间
   // 三证据齐才认 bot,回声单独排除。
+  // user_type 缺失证据门更严:reply_id=qid 外还须 cid 实配
+  // (本轮 cid 已知时非空且相等)与 create_time 实落窗内。
+  bool weakEvidenceOk(Map<String, dynamic> m) {
+    if (m['user_type'] != null) return true;
+    final cid = m['conversation_id']?.toString().trim() ??
+        m['conversationId']?.toString().trim() ?? '';
+    if (conversationId != null && conversationId.isNotEmpty &&
+        cid != conversationId) {
+      return false;
+    }
+    final t = createTime(m);
+    return t > 0 && t >= startedSec - 2 && t <= startedSec + 3600;
+  }
   final qidMatched = [
     for (final e in indexed)
       if ((userType(e.$2) == 2 || e.$2['user_type'] == null) &&
@@ -551,6 +642,7 @@ String? findXiaodouReplyInRecent(
           (e.$2['reply_id']?.toString().trim() ?? '') == questionId &&
           cidOk(e.$2) &&
           timeOk(e.$2) &&
+          weakEvidenceOk(e.$2) &&
           !isEcho(e.$2))
         e,
   ];

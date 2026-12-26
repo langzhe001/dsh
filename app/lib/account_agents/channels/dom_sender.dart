@@ -149,9 +149,10 @@ abstract final class DomSender {
       throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);
     }
     final trimmed = text.trim();
-    // 超长判 truncated:原生收集上限 24000,达上限文本必是截断
-    // 产物(>24000 永不完整),不冒充完整回复成功。
-    if (trimmed.length >= 24000) {
+    // 超长判 truncated:截断判定以原生为准(probe 逐条 trunc
+    // 标记+24000 宽限后 POST_DOM_TRUNCATED),恰 24000 的完整
+    // 回复不误杀;>24000 超原生上限必是截断/拼接产物才停。
+    if (trimmed.length > 24000) {
       throw DomSendException('DOM 回复截断(truncated,达 24000 上限)',
           outcome: TurnOutcome.submitted,
           kind: ChannelErrorKind.protocolChanged,
@@ -171,7 +172,11 @@ abstract final class DomSender {
     if (trimmed.length < 300) {
       final low = trimmed.toLowerCase();
       if (low.contains('complete the captcha') ||
+          low.contains('captcha required') ||
           low.contains('verify you are human') ||
+          low.contains('need verify') ||
+          low.contains('needs verify') ||
+          low.contains('verification required') ||
           low.contains('drag the slider') ||
           trimmed.contains('请完成验证码') ||
           trimmed.contains('人机验证') ||
@@ -180,6 +185,35 @@ abstract final class DomSender {
         throw DomSendException('DOM 验证码墙',
             outcome: TurnOutcome.submitted,
             kind: ChannelErrorKind.captcha,
+            partialText: trimmed);
+      }
+      // 弱 WAF 墙面短文本与分类器同表停风控,不当回复成功;
+      // 长回复谈 WAF 不误杀(本段仅 <300 字整段墙面)。
+      if (low.contains('just a moment') ||
+          low.contains('attention required') ||
+          low.contains('challenge platform') ||
+          low.contains('cf-ray') ||
+          low.contains('web application firewall') ||
+          low.contains('request blocked') ||
+          low.contains('blocked by') ||
+          low.contains('security check') ||
+          low.contains('waf blocked') ||
+          (low.contains('cloudflare') &&
+              (low.contains('challenge') || low.contains('blocked') ||
+                  low.contains('denied')))) {
+        throw DomSendException('DOM WAF 墙',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.riskControl,
+            partialText: trimmed);
+      }
+      if (low.contains('quota exceeded') ||
+          low.contains('quota exhausted') ||
+          low.contains('insufficient quota') ||
+          trimmed.contains('额度不足') ||
+          trimmed.contains('额度已用尽')) {
+        throw DomSendException('DOM 额度墙',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.quotaExhausted,
             partialText: trimmed);
       }
       if (low.contains('continue as guest') ||

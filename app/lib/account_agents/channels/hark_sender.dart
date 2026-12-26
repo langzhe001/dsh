@@ -206,12 +206,15 @@ abstract final class HarkSender {
         kind: ChannelFlow.classifyResponse(sendStatus, sendBody),
       );
     }
+    // POST 2xx 全分类:裸键验证码/额度/弱 WAF/标量错误体与结构
+    // 错误同停,不只认 Map 结构后进轮询当成功续打。
+    final sendKind = ChannelFlow.classifyResponse(sendStatus, sendBody);
+    if (sendKind != ChannelErrorKind.unknown &&
+        sendKind != ChannelErrorKind.network) {
+      throw HarkSendException('Hark 发送错误体', outcome: TurnOutcome.unknown, kind: sendKind); // 2xx 错误体可能已受理
+    }
     if (_jsonOrNull(sendBody) == null && sendBody.trim().isNotEmpty) {
       throw HarkSendException('Hark 发送 2xx 非 JSON', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.protocolChanged);
-    }
-    final sendErr = ChannelFlow.structuredErrorKind(_json(sendBody));
-    if (sendErr != null) {
-      throw HarkSendException('Hark 发送错误体', outcome: TurnOutcome.unknown, kind: sendErr); // 2xx 错误体可能已受理
     }
     // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮。
     final deadline = DateTime.now().add(pollDeadline);
@@ -417,7 +420,13 @@ abstract final class HarkSender {
           }
         } else if (msgs is Map) {
           for (final e in msgs.entries) {
-            units.add({'type': 'snapshot', 'data': {'messages': {e.key: e.value}}});
+            // map 形归一为 list 形单消息单元(空 id 填 key),
+            // 与 list 形同消息同指纹,不因容器形状双应用。
+            final mv = e.value is Map
+                ? {...(e.value as Map).cast<String, dynamic>()}
+                : <String, dynamic>{};
+            if ((mv['id']?.toString().trim() ?? '').isEmpty) mv['id'] = e.key;
+            units.add({'type': 'snapshot', 'data': {'messages': [mv]}});
           }
         }
       } else {
@@ -429,6 +438,15 @@ abstract final class HarkSender {
     }
     final inThisPoll = <String, int>{};
     for (final u in units) {
+      // 部分快照指纹/去重终单调:snapshot 单元不走去重——
+      // 部分快照(子集消息/子集字段)与全量快照同消息指纹
+      // 碰撞会误杀终态重申;快照 upsert 本身单调(终态吸收/
+      // 延伸/陈旧不回滚),重放幂等,每轮照常应用保终态单调。
+      // patches/delta 仍按累计计数去重防双拼。
+      if (u['type'] == 'snapshot') {
+        _applyFrame(u, messages);
+        continue;
+      }
       final key = _canonicalJson(u);
       final occurrence = (inThisPoll[key] = (inThisPoll[key] ?? 0) + 1);
       if (seenFrameCounts != null && occurrence <= (seenFrameCounts[key] ?? 0)) continue;
@@ -493,9 +511,15 @@ abstract final class HarkSender {
     final prev = messages[mid];
     final roleIn = m['role']?.toString() ?? '';
     if (prev != null && prev.isFinal) {
-      // final 吸收:迟到全文/streaming/角色一律不改写终态,
-      // 角色仅在占位未定角色时补齐。
+      // final 吸收:迟到 delta/streaming/异文不改写终态,角色仅
+      // 占位未定角色时补齐。无序终快照例外:快照/entry 全文
+      // 是终态文本的真延伸(前缀+更长)时采纳延伸——增量先
+      // 终态、终快照后到不得截断在增量长度;异文/短文仍吸收。
       if (prev.role.isEmpty && roleIn.isNotEmpty) prev.role = roleIn;
+      if (roleIn != 'user' && incoming.length > prev.content.length &&
+          incoming.startsWith(prev.content)) {
+        prev.content = incoming;
+      }
       prev.placeholder = false;
       return;
     }
@@ -573,11 +597,14 @@ abstract final class HarkSender {
             case 'message_update':
               final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
               var existing = id == null ? null : messages[id];
+              // 占位抢空死:isStreaming 单独到达不建空占位抢槽
+              // (空占位会挡 entry/候选判定到超时);须带文本/
+              // delta/角色才建占位,纯标记等 entry 自带。
               final hasPayload = fields['content'] is String && (fields['content'] as String).isNotEmpty ||
                   fields['text'] is String && (fields['text'] as String).isNotEmpty ||
                   fields['message'] is String && (fields['message'] as String).isNotEmpty ||
                   fields['delta'] is String && (fields['delta'] as String).isNotEmpty ||
-                  fields['isStreaming'] is bool;
+                  fields['role'] is String && (fields['role'] as String).isNotEmpty;
               if (existing == null && id != null && hasPayload) {
                 existing = _Msg('', '', null)
                   ..placeholder = true
@@ -585,9 +612,16 @@ abstract final class HarkSender {
                 messages[id] = existing;
               }
               if (existing != null && existing.isFinal) {
-                // final 吸收:迟到 delta/全文/streaming/角色不改写终态。
+                // final 吸收:迟到 delta/streaming/异文不改写终态;
+                // 全文真延伸(前缀+更长)采纳,防增量终态截断。
                 if (existing.role.isEmpty && fields['role'] is String && (fields['role'] as String).isNotEmpty) {
                   existing.role = fields['role'] as String;
+                }
+                final fc = [fields['content'], fields['text'], fields['message']]
+                    .whereType<String>().where((e) => e.isNotEmpty).firstOrNull;
+                if (fc != null && fc.length > existing.content.length &&
+                    fc.startsWith(existing.content) && fields['role'] != 'user') {
+                  existing.content = fc;
                 }
               } else if (existing != null) {
                 final c = [fields['content'], fields['text'], fields['message']].whereType<String>().where((e) => e.isNotEmpty).firstOrNull;
@@ -686,13 +720,16 @@ abstract final class HarkSender {
         (!direct.placeholder || direct.isFinal || direct.role == 'assistant')) {
       return (direct.content.trim(), direct.streaming);
     }
-    // direct 占位未终态不独占:别的新 assistant 终态可先认,
-    // 占位本身留作兜底候选(delta-only 无 entry 靠稳定轮数收尾)。
-    // 候选按首见序取终态首个,不取最长——他端/基线重打包长文
-    // 不得凭长度冒充本轮回复;同 id 更新靠消息自身合并完整。
+    // direct 占位未终态不独占(服务器另赋 id 时非直终态可认,
+    // 空占位不挡不致死);非直冒充靠下方先见序门约束。
+    // 候选按首见序:先见流式候选不被后到终态候选抢占(他端
+    // 终态冒充),后到终态仅在延伸先见文本时接替;不取最长。
     (String, bool?)? finalCandidate;
     (String, bool?)? streamingCandidate;
+    var finalIdx = 1 << 30, streamingIdx = 1 << 30, idx = 0;
     for (final e in messages.entries) {
+      idx++;
+      if (e.key == responseId) continue; // direct 占位不独占不参与先见优先
       final m = e.value;
       if (m.content.trim().isEmpty) continue;
       // 基线已有 id 不认(别端续写/空槽 claimed 冒充),空基线槽
@@ -704,10 +741,15 @@ abstract final class HarkSender {
       if (!eligible) continue;
       final cand = (m.content.trim(), m.streaming);
       if (m.streaming == false) {
-        finalCandidate ??= cand;
+        if (finalCandidate == null) { finalCandidate = cand; finalIdx = idx; }
       } else {
-        streamingCandidate ??= cand;
+        if (streamingCandidate == null) { streamingCandidate = cand; streamingIdx = idx; }
       }
+    }
+    if (finalCandidate != null && streamingCandidate != null &&
+        streamingIdx < finalIdx &&
+        !finalCandidate.$1.startsWith(streamingCandidate.$1)) {
+      return streamingCandidate; // 先见流式优先,后到异文终态不冒充
     }
     if (finalCandidate != null) return finalCandidate;
     if (streamingCandidate != null) return streamingCandidate;

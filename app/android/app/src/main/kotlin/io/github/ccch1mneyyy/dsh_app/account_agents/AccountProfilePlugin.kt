@@ -1723,12 +1723,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 return when {
                     "captcha" in toks || t.contains("验证码") ||
                         t.contains("人机验证") || t.contains("滑块验证") ||
-                        t.contains("verify you are human") -> "captcha"
+                        t.contains("verify you are human") ||
+                        t in setOf("need verify", "needs verify",
+                            "verification required", "human verification") -> "captcha"
                     t.contains("account disabled") || "banned" in toks ||
                         t.contains("封禁") -> "banned"
                     t.contains("rate limit") || t.contains("too many requests") ||
                         t.contains("限流") -> "rate limit"
-                    t.contains("quota exceeded") || t.contains("quota exhausted") ||
+                    t == "quota" || t.contains("quota exceeded") ||
+                        t.contains("quota exhausted") ||
                         t.contains("insufficient quota") -> "quota exceeded"
                     toks.intersect(setOf("challenge", "waf", "firewall")).isNotEmpty() ||
                         t.contains("security check") || t.contains("安全验证") ||
@@ -1784,10 +1787,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                         "", "false", "no", "0", "none", "null", "off",
                                     )
                                 }
+                                // 裸键 waf/quota 只认整名(quota_remaining
+                                // 等正常键不误停),与 Dart 同表定类。
                                 if (!solved && truthy &&
-                                    stopWords.any { nk.contains(it) }
+                                    (nk == "waf" || nk == "quota" ||
+                                        stopWords.any { nk.contains(it) })
                                 ) {
-                                    mark(nk)
+                                    mark(
+                                        when (nk) {
+                                            "waf" -> "security check"
+                                            "quota" -> "quota exceeded"
+                                            else -> nk
+                                        },
+                                    )
                                 }
                                 // 未知键下嵌套结构字段递归核查。
                                 if (child is org.json.JSONObject &&
@@ -1869,10 +1881,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return when {
             low.contains("account disabled") || low.contains("banned") || low.contains("封禁") || low.contains("deactivated") || low.contains("账号已禁用") || low.contains("账户已停用") -> "PRE_${prefix}_BANNED"
             low.contains("risk control captcha") -> "PRE_${prefix}_RISK_CONTROL"
-            low.contains("captcha") || low.contains("verify you are human") || low.contains("验证码") || low.contains("人机验证") || low.contains("滑块验证") -> "PRE_${prefix}_CAPTCHA"
+            low.contains("captcha") || low.contains("verify you are human") || low.contains("need verify") || low.contains("needs verify") || low.contains("verification required") || low.contains("human verification") || low.contains("验证码") || low.contains("人机验证") || low.contains("滑块验证") -> "PRE_${prefix}_CAPTCHA"
             status == 429 || num == 429 || low.contains("rate limit") || low.contains("too many") || low.contains("请求过于频繁") || low.contains("操作频繁") || low.contains("限流") || low.contains("稍后再试") -> "PRE_${prefix}_HTTP_429"
             waf || low.contains("risk") || low.contains("风控") || low.contains("风险控制") || low.contains("安全验证") || low.contains("suspended") || low.contains("异常访问") -> "PRE_${prefix}_RISK_CONTROL"
-            low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("用量已达上限") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
+            low.trim() == "quota" || low.contains("quota exceeded") || low.contains("insufficient quota") || low.contains("quota exhausted") || low.contains("额度不足") || low.contains("用量已达上限") || low.contains("额度已用尽") -> "PRE_${prefix}_QUOTA_EXCEEDED"
             status == 401 || status == 403 || status in 300..399 || num == 401 || num == 403 || low.contains("unauthenticated") || low.contains("permission denied") || low.contains("access denied") || Regex("(^|[^a-z])(denied|expired)([^a-z]|$)").containsMatchIn(low) || low.contains("unauthorized") || low.contains("session expired") || low.contains("needs auth") || low.contains("needs login") || low.contains("login required") || low.contains("login wall") || low.contains("sign in required") || low.contains("not authenticated") || low.contains("authentication required") || low.contains("token expired") || low.contains("session invalid") || low.contains("invalid session") || low.contains("invalid token") || low.contains("forbidden") || low.contains("710012001") || low.contains("710012002") || low.contains("登录失效") || low.contains("登录已过期") || low.contains("未登录") || low.contains("身份验证失败") || low.contains("请先登录") || low.contains("需要登录") -> when(prefix){"QUOTA"->"QUOTA_NEEDS_AUTH";"MUSE"->"MUSE_NEEDS_AUTH";"XIAODOU"->"XIAODOU_NEEDS_AUTH";else->"CUE_NEEDS_AUTH"}
             status == 426 || num == 426 || low.contains("protocol") || low.contains("unsupported version") || low.contains("upgrade required") -> "PRE_${prefix}_PROTOCOL"
             status !in 200..299 -> "PRE_${prefix}_HTTP_$status"
@@ -3019,7 +3031,21 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun domSend(call: MethodCall, result: MethodChannel.Result) {
+        // 预注册失败条件墓碑:Dart 已登记 dom scope,原生在登记前
+        // 拒绝且无活面时记墓碑结算 Dart track;同 base 有活面时
+        // markDestroyedBase 自行拒绝记墓碑,不掩盖活面。
+        fun markDomDestroyedBase() {
+            WebViewScopeRegistry.markDestroyedBase(
+                "dom",
+                call.argument<String>("channel") ?: "",
+                call.argument<String>("accountId") ?: "",
+                call.argument<String>("profileId") ?: "",
+                (call.argument<Number>("gateEpoch"))?.toLong() ?: -1L,
+                originOf(call.argument<String>("loginUrl")),
+            )
+        }
         if (!supported) {
+            markDomDestroyedBase()
             result.error("PRE_DOM_MULTI_PROFILE_UNSUPPORTED", null, null); return
         }
         val bound = boundFor(call, setOf("custom", "instinct", "grok"))
@@ -3062,6 +3088,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             !hostAllowed(host, allowedHosts, false) ||
             composerSel.isEmpty() || assistantSel.isEmpty()
         ) {
+            markDomDestroyedBase()
             result.error("PRE_DOM_REQUEST_REJECTED", null, null); return
         }
         val profileId = bound.first
@@ -3071,6 +3098,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         try {
             requireGate(false, gate)
         } catch (e: Exception) {
+            markDomDestroyedBase()
             result.error("PRE_GATE_CLOSED", bound.second.channel, null); return
         }
         // DOM 发送前精确 cookie 复核:profile 内会话 cookie 须精确名。
@@ -3078,9 +3106,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val profile = androidx.webkit.ProfileStore.getInstance().getProfile(profileId)
             val cookie = profile?.cookieManager?.getCookie(loginUrl)
             if (cookie.isNullOrEmpty() || !hasSessionCookie(bound.second.channel, cookie)) {
+                markDomDestroyedBase()
                 result.error("DOM_NEEDS_AUTH", null, null); return
             }
         } catch (e: Exception) {
+            markDomDestroyedBase()
             result.error("DOM_NEEDS_AUTH", null, null); return
         }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -3117,7 +3147,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     } catch (_: Exception) { ok = false }
                 }
                 if (ok && domDestroyed.get()) {
-                    WebViewScopeRegistry.markDestroyed(scopeKey, originOf(loginUrl))
+                    if (scopeKey != null) {
+                        WebViewScopeRegistry.markDestroyed(scopeKey, originOf(loginUrl))
+                    } else {
+                        // 登记前失败且 teardown 确认:条件墓碑结算。
+                        markDomDestroyedBase()
+                    }
                 }
                 return ok && domDestroyed.get()
             }
@@ -3127,11 +3162,35 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (first) {
                     if (error != null) {
                         result.error(error, error, domPartial.take(20000))
+                    } else if (!ok) {
+                        // 成功文本但 teardown 未确认:按已提交未知
+                        // 抛错带部分文本,登记保留可重试,不冒充干净。
+                        result.error(
+                            "POST_DOM_DESTROY_UNCONFIRMED",
+                            "POST_DOM_DESTROY_UNCONFIRMED",
+                            (value ?: domPartial).take(20000),
+                        )
                     } else {
                         result.success(value ?: "")
                     }
                 }
                 return ok
+            }
+            // 登记先于 profile 绑定/守卫安装:任一步失败 teardown
+            // 失败都有登记可重试,不留无条活面;旧面未确认/待结算
+            // 时 register 拒绝,本面 teardown 后条件墓碑结算。
+            try {
+                scopeKey = WebViewScopeRegistry.register(
+                    WebViewScopeRegistry.Entry(
+                        "dom", bound.second.channel,
+                        call.argument<String>("accountId") ?: "", profileId, gate.epoch,
+                        origin = originOf(loginUrl),
+                    ) {
+                        finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
+                    },
+                )
+            } catch (e: Exception) {
+                finish(null, "PRE_DOM_DESTROY_UNCONFIRMED"); return@post
             }
             try {
                 WebViewCompat.setProfile(wv, profileId)
@@ -3192,17 +3251,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             } catch (e: Exception) {
                 finish(null, "PRE_DOM_GUARD_UNSUPPORTED"); return@post
             }
-            scopeKey = WebViewScopeRegistry.register(
-                WebViewScopeRegistry.Entry(
-                    "dom", bound.second.channel,
-                    call.argument<String>("accountId") ?: "", profileId, gate.epoch,
-                    // origin 全渠道登记实际登录 origin,与 Dart login
-                    // scope 同表;dom 非 custom Dart 传 null 查询匹配任意。
-                    origin = originOf(loginUrl),
-                ) {
-                    finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
-                },
-            )
             wv.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     // 主帧/子帧(iframe)导航同受门+白名单。
@@ -3252,14 +3300,27 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     var img=((st.maskImage||st.webkitMaskImage||'')+'').toLowerCase();
                     if(!img||img==='none')return false;
                     var size=((st.maskSize||st.webkitMaskSize||'')+'').toLowerCase();
-                    if(size==='0px'||size==='0%'||size==='0px 0px'||size==='0% 0%')return true;
+                    if(size==='0px'||size==='0%'||size==='0px 0px'||size==='0% 0%'||
+                        size==='0'||size==='0 0')return true;
+                    // mask 定位远离元素且不重复:遮罩图不在元素上=全透明。
+                    var pos=((st.maskPosition||st.webkitMaskPosition||'')+'').toLowerCase();
+                    var rep2=((st.maskRepeat||st.webkitMaskRepeat||'')+'').toLowerCase();
+                    if(pos&&rep2.indexOf('no-repeat')>=0){
+                      var pv=pos.match(/-?[0-9.]+px/g);
+                      if(pv&&pv.some(function(x){return Math.abs(parseFloat(x))>=10000;}))return true;
+                    }
                     if(img.indexOf('gradient')<0)return false;
-                    var stops=img.match(/transparent|rgba\([^)]+\)|#[0-9a-f]{3,8}/g);
+                    var stops=img.match(/transparent|rgba?\([^)]+\)|hsla?\([^)]+\)|#[0-9a-f]{3,8}/g);
                     if(!stops||!stops.length)return false;
                     for(var i=0;i<stops.length;i++){
                       var s=stops[i];
                       if(s==='transparent')continue;
-                      if(s.indexOf('rgba')===0){if(alphaOf(s)===0)continue;return false;}
+                      if(s.indexOf('rgb')===0||s.indexOf('hsl')===0){
+                        // 现代斜杠 alpha:rgb(0 0 0/0)、hsl(0 0% 0%/0%)。
+                        var sl=s.match(/\/\s*([0-9.]+)(%?)\)/);
+                        if(sl){var av=parseFloat(sl[1]);if(sl[2]==='%')av/=100;if(av===0)continue;return false;}
+                        if(alphaOf(s)===0)continue;return false;
+                      }
                       if(s.length===9&&s.slice(7)==='00')continue;
                       if(s.length===5&&s.charAt(4)==='0')continue;
                       return false;
@@ -3359,8 +3420,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                           xs.push(x);ys.push(y);
                         }
                         if(!xs.length)return 'unknown';
-                        merge({left:Math.min.apply(null,xs),right:Math.max.apply(null,xs),
-                          top:Math.min.apply(null,ys),bottom:Math.max.apply(null,ys)});
+                        // 多边形遮挡:包围盒会高估凹/细长多边形,
+                        // 鞋带面积占元素面积 <5% 视为实质全裁。
+                        var area2=0;
+                        for(var pi=0;pi<xs.length;pi++){
+                          var pj=(pi+1)%xs.length;
+                          area2+=xs[pi]*ys[pj]-xs[pj]*ys[pi];
+                        }
+                        if(Math.abs(area2)/2<nr.width*nr.height*0.05){
+                          merge({left:nr.left,right:nr.left,top:nr.top,bottom:nr.top});
+                        }else{
+                          merge({left:Math.min.apply(null,xs),right:Math.max.apply(null,xs),
+                            top:Math.min.apply(null,ys),bottom:Math.max.apply(null,ys)});
+                        }
                       }else if(clip.indexOf('circle(')===0){
                         var cm=clip.match(/circle\(\s*([^)]+)\)/);
                         if(!cm)return 'unknown';
@@ -3464,13 +3536,33 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                       // 元素自身 hidden/collapse 一律不可见。
                       if(node===e&&st.visibility!=='visible')return false;
                       var op=parseFloat(st.opacity||'1');
-                      if(!isNaN(op)){opacity*=op;if(opacity<=0.05)return false;}
-                      var fm=((st.filter||'')+'').toLowerCase().match(/opacity\(\s*([0-9.]+)(%?)\)/);
-                      if(fm){var fv=parseFloat(fm[1]);if(fm[2]==='%')fv/=100;opacity*=fv;if(opacity<=0.05)return false;}
-                      if(node===e&&(!e.children||e.children.length===0)&&
-                          ((e.innerText||e.textContent||'')+'').trim()&&
-                          alphaOf(st.webkitTextFillColor||st.color)<=0.05&&
-                          (!st.backgroundImage||st.backgroundImage==='none'))return false;
+                      if(!isNaN(op)){opacity*=op;if(opacity<=0.1)return false;}
+                      var filt=((st.filter||'')+'').toLowerCase();
+                      var fm=filt.match(/opacity\(\s*([0-9.]+)(%?)\)/);
+                      if(fm){var fv=parseFloat(fm[1]);if(fm[2]==='%')fv/=100;opacity*=fv;if(opacity<=0.1)return false;}
+                      // 模糊遮挡:blur>=4px 文本不可读,不算 shown。
+                      var bm=filt.match(/blur\(\s*([0-9.]+)px\)/);
+                      if(bm&&parseFloat(bm[1])>=4)return false;
+                      if(node===e){
+                        var directText='';
+                        try{for(var ci=0;ci<e.childNodes.length;ci++){
+                          if(e.childNodes[ci].nodeType===3)directText+=e.childNodes[ci].textContent||'';
+                        }}catch(x){}
+                        var hasOwnText=directText.trim().length>0||
+                          ((!e.children||e.children.length===0)&&
+                           ((e.innerText||e.textContent||e.value||'')+'').trim().length>0);
+                        // 透明文字:fill/color 全透明且非 background-clip:text
+                        // 时背景图不救文字,一律不可见。
+                        var bgClip=((st.webkitBackgroundClip||st.backgroundClip||'')+'').toLowerCase();
+                        if(hasOwnText&&alphaOf(st.webkitTextFillColor||st.color)<=0.05&&
+                            bgClip!=='text')return false;
+                        // 字体遮挡:字号<2px 或行高 0 的文本不可读。
+                        if(hasOwnText){
+                          var fs=parseFloat(st.fontSize||'');
+                          if(!isNaN(fs)&&fs<2)return false;
+                          if(st.lineHeight==='0px')return false;
+                        }
+                      }
                       if(maskFullyTransparent(st))return false;
                       var nr=node.getBoundingClientRect();
                       if(clipFully(st,{width:nr.width,height:nr.height}))return false;
@@ -3514,13 +3606,28 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                       node=parent;
                     }
                     if(node||!reachedRoot)return false;
-                    if(opacity<=0.05)return false;
+                    if(opacity<=0.1)return false;
                     // 离屏判定:static/absolute/fixed 一律须与顶层视口
                     // 有实质交集(负边距/translate/滚动容器外克隆不算
                     // shown)。实质面积至少 8x8(4x4 小元素不算);
                     // 文本元素例外:有可见文本且交集至少 4x4。
                     intersect({left:0,right:topWin.innerWidth,top:0,bottom:topWin.innerHeight},true,true);
                     var vw=v.right-v.left,vh=v.bottom-v.top;
+                    // 遮挡采样:可见区三点 elementFromPoint 全被无关
+                    // 元素盖住(模态/遮罩层)不算 shown;任一点命中
+                    // 本体/后代/祖先即未全遮。仅顶层文档可采样。
+                    if(vw>=4&&vh>=4&&e.ownerDocument===document){
+                      var covered=true;
+                      var fracs=[0.5,0.25,0.75];
+                      for(var fi=0;fi<fracs.length;fi++){
+                        var px=v.left+vw*fracs[fi],py=v.top+vh*fracs[fi];
+                        var hit=null;
+                        try{hit=document.elementFromPoint(px,py);}catch(x){}
+                        if(!hit||hit===e||(e.contains&&e.contains(hit))||
+                            (hit.contains&&hit.contains(e))){covered=false;break;}
+                      }
+                      if(covered)return false;
+                    }
                     if(vw>=8&&vh>=8)return true;
                     var tag=(e.tagName||'').toLowerCase();
                     var hasText=((e.innerText||e.textContent||e.value||e.placeholder||'')+'').trim().length>0;
@@ -3621,6 +3728,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                     return dialogLogin;
                   }
+                  function guestWallShown(){
+                    var els=allShown(['[role="dialog"]','[aria-modal="true"]','[role="alert"]','[role="banner"]','a','button','[role="button"]']);
+                    for(var i=0;i<els.length&&i<200;i++){
+                      var t=((els[i].innerText||els[i].textContent||'')+'').trim();
+                      if(t.length>300)continue;
+                      if(/continue as guest|guest mode|guest limit|游客模式|访客模式|游客上限|访客上限|以游客身份|以访客身份/i.test(t))return true;
+                    }
+                    return false;
+                  }
                   function loginCtaShown(){
                     var els=allShown(['a','button','[role="button"]','h1','h2']);
                     for(var i=0;i<els.length&&i<200;i++){
@@ -3639,7 +3755,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var compEl=first(comp);
                   var texts=[],items=[],truncated=false;
                   for(var i=0;i<asst.length;i++){var els=allShown([asst[i]]);
-                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){if(t.length>=24000)truncated=true;var tt=t.slice(0,24000);texts.push(tt);items.push({id:domId(els[j]),text:tt});}}if(texts.length)break;}
+                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){var itr=t.length>24000;if(itr)truncated=true;var tt=t.slice(0,24000);texts.push(tt);items.push({id:domId(els[j]),text:tt,trunc:itr});}}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   var alerts=allShown(['[role="alert"]','[role="banner"]']);
                   var alertText=alerts.map(function(e){return e.innerText||'';}).join(' ');
@@ -3650,6 +3766,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     loginModal:loginModal,ready:document.readyState,
                     rateLimited:/rate limit|too many requests|请求过于频繁/i.test(alertText)||(!compEl&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000))),
                     banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(alertText)||(!compEl&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000))),
+                    guestWall:guestWallShown(),
                     loginWall:loginModal||(!compEl&&loginCtaShown())});
                 })()
             """.trimIndent()
@@ -3659,6 +3776,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var text=${org.json.JSONObject.quote(prompt)};
                   $domHelpers
                   var el=first(comp);
+                  // guest/验证码填前门:验证码墙/游客墙在场不填,
+                  // 不以游客身份或撞验证码提交。
+                  if(captchaShown()) return 'captcha';
+                  if(guestWallShown()) return 'guest-wall';
                   if(loginModalShown(!!el)) return 'login-modal';
                   if(!el) return 'no-composer';
                   var doc=el.ownerDocument||document; var win=doc.defaultView||window;
@@ -3688,6 +3809,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             var stable = 0
             var sawStopping = false
             var lastText = ""
+            // 墙宽限:验证码/封号/限流/登录/游客墙须连续 3 轮
+            // 在场才定墙,瞬时模态/动画帧不误杀已提交回复。
+            var wallKind = ""
+            var wallStable = 0
+            fun wallHit(kind: String): Boolean {
+                if (wallKind == kind) wallStable++ else { wallKind = kind; wallStable = 1 }
+                return wallStable >= 3
+            }
+            var truncStable = 0
             val deadline = System.currentTimeMillis() + 180_000
             fun tick() {
                 if (done.get()) return
@@ -3704,18 +3834,27 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (json == null) {
                         handler.postDelayed({ tick() }, 900); return@evaluateJavascript
                     }
-                    if (json.optBoolean("captcha")) {
-                        finish(null, if (submitted.get()) "POST_DOM_CAPTCHA" else "PRE_RISK_CAPTCHA")
+                    val wall = when {
+                        json.optBoolean("captcha") -> "captcha"
+                        json.optBoolean("banned") -> "banned"
+                        json.optBoolean("rateLimited") -> "rate"
+                        json.optBoolean("guestWall") -> "guest"
+                        else -> ""
+                    }
+                    if (wall.isNotEmpty()) {
+                        if (wallHit(wall)) {
+                            finish(null, when (wall) {
+                                "captcha" -> if (submitted.get()) "POST_DOM_CAPTCHA" else "PRE_RISK_CAPTCHA"
+                                "banned" -> if (submitted.get()) "POST_DOM_BANNED" else "PRE_DOM_BANNED"
+                                "rate" -> if (submitted.get()) "POST_DOM_RATE_LIMIT" else "PRE_DOM_RATE_LIMIT"
+                                else -> if (submitted.get()) "POST_DOM_NEEDS_AUTH" else "DOM_NEEDS_AUTH"
+                            })
+                        } else {
+                            handler.postDelayed({ tick() }, 900)
+                        }
                         return@evaluateJavascript
                     }
-                    if (json.optBoolean("banned")) {
-                        finish(null, if (submitted.get()) "POST_DOM_BANNED" else "PRE_DOM_BANNED")
-                        return@evaluateJavascript
-                    }
-                    if (json.optBoolean("rateLimited")) {
-                        finish(null, if (submitted.get()) "POST_DOM_RATE_LIMIT" else "PRE_DOM_RATE_LIMIT")
-                        return@evaluateJavascript
-                    }
+                    wallKind = ""; wallStable = 0
                     if (phase == 0) {
                         if (json.optBoolean("loginWall")) {
                             finish(null, "DOM_NEEDS_AUTH"); return@evaluateJavascript
@@ -3742,13 +3881,17 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         if (json.optString("ready") != "complete") baselineStable = 0
                         else if (baseline == lastBaseline && baselineItems == lastBaselineItems) baselineStable++
                         else { baselineStable = 0; lastBaseline = baseline; lastBaselineItems = baselineItems }
-                        val baselineNeed = if (baseline.isEmpty()) 5 else 3
+                        // 新鲜窗:空基线 8 轮/非空 4 轮稳定才填,
+                        // 旧回复迟渲染/虚拟列表回收帧不进基线误判。
+                        val baselineNeed = if (baseline.isEmpty()) 8 else 4
                         if (baselineStable < baselineNeed) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
                         try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
                             if (done.get()) return@evaluateJavascript
                             val how = fillRaw?.trim('"') ?: ""
-                            if (how == "login-modal") {
+                            if (how == "captcha") {
+                                finish(null, "PRE_RISK_CAPTCHA")
+                            } else if (how == "guest-wall" || how == "login-modal") {
                                 finish(null, "DOM_NEEDS_AUTH")
                             } else if (how == "no-composer" || how == "fill-failed" || how.isEmpty() || how == "null") {
                                 finish(null, "PRE_DOM_NO_COMPOSER")
@@ -3768,7 +3911,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val items = buildList {
                             if (itemArr != null) for (i in 0 until itemArr.length()) {
                                 val o = itemArr.optJSONObject(i) ?: continue
-                                add(o.optString("id") to o.optString("text"))
+                                add(Triple(o.optString("id"), o.optString("text"), o.optBoolean("trunc")))
                             }
                         }
                         // 基线身份+文本多重集双判:同节点文本变化
@@ -3776,30 +3919,47 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         // 超基线认新;虚拟列表回收旧文冒充新节点时
                         // 多重集计数抵扣,不误认旧回复为新回复。
                         val counts = baseline.groupingBy { it }.eachCount().toMutableMap()
-                        var fresh = ""
+                        // 多段新鲜:多条新 assistant 段按序拼接,
+                        // 不只取末段截断多段回复;逐条 trunc 标记
+                        // 只认新鲜段自身,旧段超长不连累新段。
+                        val freshParts = mutableListOf<String>()
+                        var freshTrunc = false
+                        fun recycledOld(t: String): Boolean =
+                            // 回收:新文是某条旧文的真前缀(长文)或
+                            // 与 prompt 原文相同,是回收/回声不认新。
+                            t == prompt.trim() ||
+                                (t.length >= 20 && baseline.any { it.length > t.length && it.startsWith(t) })
                         if (items.isNotEmpty()) {
-                            for ((id, t) in items) {
+                            for ((id, t, itr) in items) {
                                 if (t.isEmpty()) continue
                                 val baseText = if (id.isNotEmpty()) baselineItems[id] else null
                                 val c = counts[t] ?: 0
-                                when {
+                                val isFresh = when {
                                     baseText != null && t != baseText -> {
                                         if (c > 0) counts[t] = c - 1
                                         // 节点回收换成另一条旧文不误认;
                                         // 占位节点长出新文/续写才认新。
-                                        if (t.startsWith(baseText) || baseline.none { it == t }) fresh = t
+                                        (t.startsWith(baseText) || baseline.none { it == t }) && !recycledOld(t)
                                     }
-                                    baseText != null -> if (c > 0) counts[t] = c - 1
-                                    c > 0 -> counts[t] = c - 1
-                                    else -> fresh = t
+                                    baseText != null -> { if (c > 0) counts[t] = c - 1; false }
+                                    c > 0 -> { counts[t] = c - 1; false }
+                                    else -> !recycledOld(t)
+                                }
+                                if (isFresh && freshParts.lastOrNull() != t) {
+                                    freshParts.add(t)
+                                    if (itr) freshTrunc = true
                                 }
                             }
                         } else {
                             for (t in texts) {
                                 val c = counts[t] ?: 0
-                                if (c > 0) counts[t] = c - 1 else if (t.isNotEmpty()) fresh = t
+                                if (c > 0) counts[t] = c - 1
+                                else if (t.isNotEmpty() && !recycledOld(t) && freshParts.lastOrNull() != t) freshParts.add(t)
                             }
+                            if (freshParts.isNotEmpty() && json.optBoolean("truncated")) freshTrunc = true
                         }
+                        var fresh = freshParts.joinToString("\n\n")
+                        if (fresh.length > 24000) { fresh = fresh.take(24000); freshTrunc = true }
                         if (fresh.isNotEmpty()) domPartial = fresh
                         val stoppingNow = json.optBoolean("stopping")
                         if (stoppingNow) sawStopping = true
@@ -3809,14 +3969,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         // 消失后仍截断 -> POST_DOM_TRUNCATED(domPartial
                         // 保留),不冒充完整回复。未见过 stopping(无
                         // 选择器/生成太快)则继续等,超时兜底。
-                        if (fresh.length >= 24000 && json.optBoolean("truncated") && !stoppingNow) {
-                            if (sawStopping) {
+                        if (freshTrunc && !stoppingNow) {
+                            // 24000 墙宽限:见过 stopping 又消失立即
+                            // 截断定案;从未见过给 10 轮宽限等
+                            // stopping/文本回落,宽限满仍截断定案,
+                            // 不拖到 180s 超时变 network。
+                            if (sawStopping || ++truncStable >= 10) {
                                 finish(null, "POST_DOM_TRUNCATED"); return@evaluateJavascript
                             }
                             stable = 0
                             lastText = fresh
                             handler.postDelayed({ tick() }, 900); return@evaluateJavascript
                         }
+                        truncStable = 0
                         // 稳定宽限:见过 stopping 又消失 3 轮收尾;
                         // 有 stop 选择器但从未见过(生成太快/选择器
                         // 失效)8 轮,无选择器 10 轮,流式停顿不截断。
@@ -3964,12 +4129,12 @@ private object WebViewScopeRegistry {
     // null-origin 登记条目按渠道匹配(非 custom),墓碑键一律
     // baseKey|effectiveOrigin,不再出现 base| 与 base|origin
     // 不符导致 destroyMatching 永久 false 的死锁。
-    // 销毁失败可重试结算:失败首次时刻登记,宽限期内如实回
-    // false fail-closed;超过宽限仍未确认则过期清理(摘登记+
-    // 墓碑)不永久拒新 scope——门已关、流量守卫仍拦,过期
-    // 结算不复活页面。无活面无墓碑的销毁请求同样先记待结算
-    // 并回 false(防登记竞态冒充已销毁),宽限后重试结算 true;
-    // 待结算期间新登记同 base 不清待结算,后续重试销毁活面。
+    // 销毁结算永不靠过期假真:销毁失败保留登记可重试,无论
+    // 多久未确认都回 false 且不记墓碑,活 WS 不与新 scope 并发
+    // 冒充已销毁。无活面无墓碑的销毁请求先记待结算回 false
+    // (防登记竞态冒充已销毁);只有条件墓碑结算——本地 teardown
+    // 确认/创建被拒且同 base 无活面(markDestroyedBase)——才
+    // 清待结算回 true。待结算同 base 新登记直接拒绝加载。
     private data class Holder(val id: String, val entry: Entry)
 
     private val entries = mutableMapOf<String, Holder>()
@@ -3978,7 +4143,8 @@ private object WebViewScopeRegistry {
     private val pendingDestroys = linkedMapOf<String, Long>()
     private var seq = 0L
 
-    private const val DESTROY_GRACE_MS = 120_000L
+    // 墓碑帽足够大:逐出墓碑会让已确认销毁重变待结算永久 false。
+    private const val TOMBSTONE_CAP = 8192
 
     private fun canonicalOrigin(channel: String): String? = when (channel) {
         "muse" -> "https://muse.ai"
@@ -4003,16 +4169,21 @@ private object WebViewScopeRegistry {
     private fun tombKey(base: String, channel: String, origin: String?) =
         base + "|" + effectiveOrigin(channel, origin)
 
-    private fun tombstone(e: Entry) {
+    private fun addTombstoneKey(key: String) {
         synchronized(entries) {
-            destroyedKeys.add(tombKey(baseKey(e), e.channel, e.origin))
-            while (destroyedKeys.size > 256) destroyedKeys.remove(destroyedKeys.first())
-            pendingDestroys.remove(tombKey(baseKey(e), e.channel, e.origin))
+            destroyedKeys.add(key)
+            while (destroyedKeys.size > TOMBSTONE_CAP) {
+                destroyedKeys.remove(destroyedKeys.first())
+            }
+            pendingDestroys.remove(key)
         }
     }
 
-    // 销毁一次:成功摘登记+墓碑;失败记首次失败时刻,宽限内
-    // 保留登记可重试,超宽限过期清理结算(见上)。
+    private fun tombstone(e: Entry) =
+        addTombstoneKey(tombKey(baseKey(e), e.channel, e.origin))
+
+    // 销毁一次:成功摘登记+墓碑;失败记首次失败时刻并保留登记
+    // 可重试,永不因过期摘登记/记墓碑/回 true。
     private fun destroyHolder(holder: Holder): Boolean {
         val ok = try { holder.entry.destroy() } catch (_: Exception) { false }
         if (ok) {
@@ -4023,36 +4194,40 @@ private object WebViewScopeRegistry {
             tombstone(holder.entry)
             return true
         }
-        val now = System.currentTimeMillis()
-        val first = synchronized(entries) { destroyFailures.getOrPut(holder.id) { now } }
-        if (now - first >= DESTROY_GRACE_MS) {
-            synchronized(entries) {
-                entries.remove(holder.id)
-                destroyFailures.remove(holder.id)
-            }
-            tombstone(holder.entry)
-            return true
+        synchronized(entries) {
+            destroyFailures.getOrPut(holder.id) { System.currentTimeMillis() }
         }
         return false
     }
 
     fun register(entry: Entry): String {
-        val holder: Holder
-        val stale: List<Holder>
-        synchronized(entries) {
-            holder = Holder(baseKey(entry) + "#" + (++seq), entry)
-            stale = entries.values.filter {
+        // 先销毁同 kind+账号旧面:任一旧面销毁未确认即拒绝新
+        // 登记(调用方不加载新面),活旧面不与新 scope 并发;
+        // 旧面登记保留,后续 destroyMatching 可重试结算。
+        val stale = synchronized(entries) {
+            entries.values.filter {
                 it.entry.kind == entry.kind && it.entry.accountId == entry.accountId
             }
-            entries[holder.id] = holder
-            // 同 base 墓碑随新登记清除;待结算销毁不清(竞态下
-            // 后续 destroyMatching 仍须销毁此活面)。
-            destroyedKeys.removeAll { it.startsWith(baseKey(entry) + "|") }
         }
-        // 旧面销毁失败保留登记,后续 destroyMatching 可重试;
-        // 成功/过期清理才摘登记并记墓碑。
         for (old in stale) destroyHolder(old)
-        return holder.id
+        synchronized(entries) {
+            if (entries.values.any {
+                    it.entry.kind == entry.kind && it.entry.accountId == entry.accountId
+                }
+            ) {
+                throw IllegalStateException("WEBVIEW_DESTROY_UNCONFIRMED")
+            }
+            // 待结算销毁同 base:销毁请求先于创建到达,新面不得
+            // 加载后靠后续重试才毁;拒绝登记,条件墓碑结算后重试。
+            if (pendingDestroys.keys.any { it.startsWith(baseKey(entry) + "|") }) {
+                throw IllegalStateException("WEBVIEW_DESTROY_PENDING")
+            }
+            val holder = Holder(baseKey(entry) + "#" + (++seq), entry)
+            entries[holder.id] = holder
+            // 同 base 墓碑随新登记清除。
+            destroyedKeys.removeAll { it.startsWith(baseKey(entry) + "|") }
+            return holder.id
+        }
     }
 
     /** 注销即销毁:销毁未确认不摘登记,异常不丢句柄。 */
@@ -4074,12 +4249,26 @@ private object WebViewScopeRegistry {
         } else {
             val base = id.substringBefore("#")
             val channel = base.split(":").getOrNull(1) ?: ""
-            synchronized(entries) {
-                destroyedKeys.add(tombKey(base, channel, origin))
-                while (destroyedKeys.size > 256) destroyedKeys.remove(destroyedKeys.first())
-                pendingDestroys.remove(tombKey(base, channel, origin))
-            }
+            addTombstoneKey(tombKey(base, channel, origin))
         }
+    }
+
+    /** 条件墓碑:创建被拒/预注册失败且本地确认无活面时结算。
+     *  同 base 仍有活登记则不记墓碑(销毁请求须走 destroyMatching
+     *  真销毁),防墓碑掩盖活面;无活面才清待结算记墓碑,预注册
+     *  DOM/login 失败的 Dart track 不再无条无墓碑永久 false。 */
+    fun markDestroyedBase(
+        kind: String, channel: String, accountId: String,
+        profileId: String, epoch: Long, origin: String? = null,
+    ) {
+        if (kind.isEmpty() || channel.isEmpty() || accountId.isEmpty() ||
+            profileId.isEmpty() || epoch < 0
+        ) return
+        val base = baseKey(kind, channel, accountId, profileId, epoch)
+        synchronized(entries) {
+            if (entries.values.any { baseKey(it.entry) == base }) return
+        }
+        addTombstoneKey(tombKey(base, channel, origin))
     }
 
     fun destroyMatching(
@@ -4109,20 +4298,12 @@ private object WebViewScopeRegistry {
                 if (channel != "custom" &&
                     destroyedKeys.any { it.startsWith(wantBase + "|") }
                 ) return true
-                // 无活面无墓碑:先记待结算回 false(fail-closed
-                // 防登记竞态),宽限后重试过期结算,不永久拒。
-                val now = System.currentTimeMillis()
-                val first = pendingDestroys.getOrPut(wantKey) { now }
-                while (pendingDestroys.size > 256) {
+                // 无活面无墓碑:记待结算回 false(fail-closed 防
+                // 登记竞态),永不靠过期回 true;条件墓碑
+                // (markDestroyedBase/teardown 确认)才结算。
+                pendingDestroys.getOrPut(wantKey) { System.currentTimeMillis() }
+                while (pendingDestroys.size > TOMBSTONE_CAP) {
                     pendingDestroys.remove(pendingDestroys.keys.first())
-                }
-                if (now - first >= DESTROY_GRACE_MS) {
-                    pendingDestroys.remove(wantKey)
-                    destroyedKeys.add(wantKey)
-                    while (destroyedKeys.size > 256) {
-                        destroyedKeys.remove(destroyedKeys.first())
-                    }
-                    return true
                 }
                 return false
             }
@@ -6105,7 +6286,16 @@ private class AccountLoginView(
         // 代际,缺失 epoch 一律拒绝加载。
         gateEpochAtStart = (args?.get("gateEpoch") as? Number)?.toLong() ?: -1L
         val gateOk = gateOpenNow()
+        // 预注册拒绝条件墓碑:Dart login scope 已登记,原生拒绝
+        // 加载且无活面时结算 Dart track;同 base 有活面不记墓碑。
+        fun markLoginDestroyedBase() {
+            WebViewScopeRegistry.markDestroyedBase(
+                "login", channel ?: "", accountId ?: "",
+                profileId ?: "", gateEpochAtStart, gateOrigin,
+            )
+        }
         if (!supported || profileId == null || !bindingOk || !authHostsOk || !urlOk || allowedHosts.isEmpty() || !gateOk) {
+            markLoginDestroyedBase()
             container.addView(TextView(context).apply {
                 text = "隔离登录不可用:设备不支持多 profile、账号绑定不符、登录域不在白名单或渠道门未开启。已拒绝加载,不会使用共享 profile。"
                 setPadding(48, 48, 48, 48)
@@ -6120,22 +6310,34 @@ private class AccountLoginView(
                 swOk = false
             }
             if (!swOk) {
+                markLoginDestroyedBase()
                 container.addView(TextView(context).apply {
                     text = "隔离登录不可用:流量守卫安装失败。已拒绝加载,不会使用共享 profile。"
                     setPadding(48, 48, 48, 48)
                 })
             } else {
-                scopeKey = WebViewScopeRegistry.register(
-                    WebViewScopeRegistry.Entry(
-                        "login", channel ?: "", accountId ?: "", profileId!!, gateEpochAtStart,
-                        origin = gateOrigin,
-                    ) { destroyForGate() },
-                )
-                val wv = makeWebView(profileId!!, allowedHosts)
-                webView = wv
-                container.addView(wv, FrameLayout.LayoutParams(-1, -1))
-                wv.loadUrl(loginUrl!!)
-                handler.postDelayed(gateWatchdog, 250)
+                try {
+                    scopeKey = WebViewScopeRegistry.register(
+                        WebViewScopeRegistry.Entry(
+                            "login", channel ?: "", accountId ?: "", profileId!!, gateEpochAtStart,
+                            origin = gateOrigin,
+                        ) { destroyForGate() },
+                    )
+                    val wv = makeWebView(profileId!!, allowedHosts)
+                    webView = wv
+                    container.addView(wv, FrameLayout.LayoutParams(-1, -1))
+                    wv.loadUrl(loginUrl!!)
+                    handler.postDelayed(gateWatchdog, 250)
+                } catch (e: Exception) {
+                    // 旧面未确认/待结算拒绝新面,或建面失败:teardown
+                    // 本面后条件墓碑结算,不与活旧面并发加载。
+                    teardownLogin(false)
+                    if (scopeKey == null) markLoginDestroyedBase()
+                    container.addView(TextView(context).apply {
+                        text = "隔离登录不可用:旧登录页销毁未确认或创建失败。已拒绝加载,不会使用共享 profile。"
+                        setPadding(48, 48, 48, 48)
+                    })
+                }
             }
         }
     }
@@ -6143,16 +6345,22 @@ private class AccountLoginView(
     @SuppressLint("SetJavaScriptEnabled")
     private fun makeWebView(profileId: String, allowedHosts: List<String>): WebView {
         val wv = WebView(context)
-        // 必须在任何加载前绑定 profile,否则落默认 profile 串号。
-        WebViewCompat.setProfile(wv, profileId)
-        // WS/fetch/XHR/SW 逃拦截守卫全 frame 注入(子窗同守卫)。
-        val guardJs = trafficGuardJs(
-            if (gateChannel == "custom") emptyList() else allowedHosts,
-            if (gateChannel == "custom") gateOrigin else null,
-            includeIdp = gateChannel != "custom",
-            includeCaptcha = gateChannel != "custom",
-        )
-        WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
+        try {
+            // 必须在任何加载前绑定 profile,否则落默认 profile 串号。
+            WebViewCompat.setProfile(wv, profileId)
+            // WS/fetch/XHR/SW 逃拦截守卫全 frame 注入(子窗同守卫)。
+            val guardJs = trafficGuardJs(
+                if (gateChannel == "custom") emptyList() else allowedHosts,
+                if (gateChannel == "custom") gateOrigin else null,
+                includeIdp = gateChannel != "custom",
+                includeCaptcha = gateChannel != "custom",
+            )
+            WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
+        } catch (e: Exception) {
+            // 建面半成品销毁后才抛,不留无登记活面冒充已销毁。
+            try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
+            throw e
+        }
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
