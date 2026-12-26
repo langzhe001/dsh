@@ -5,7 +5,7 @@
 // A persisted bypass mode carries an HMAC signature (session-modes.js): the
 // file sits where the agent can write, so an unsigned or forged bypass is
 // dropped on read and new chats fall back to asking for approval.
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isBypassMode, signMode, verifyMode } from './session-modes.js';
 
@@ -41,9 +41,10 @@ export class PeerDefaults {
       const snapshot = JSON.stringify(all);
       if (snapshot === JSON.stringify(before)) return;
       await mkdir(dirname(this.#file), { recursive: true, mode: 0o700 });
+      await chmod(dirname(this.#file), 0o700).catch(() => {}); // mkdir mode only applies on create
       const tmp = `${this.#file}.${process.pid}.${++this.#seq}.tmp`;
       try {
-        await writeFile(tmp, snapshot, { mode: 0o600 });
+        await writeFile(tmp, snapshot, { flag: 'wx', mode: 0o600 }); // wx: never follow a planted symlink at the temp name
         await rename(tmp, this.#file);
       } catch (error) {
         await unlink(tmp).catch(() => {});

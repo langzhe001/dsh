@@ -372,4 +372,20 @@ class SafPathResolverTest {
         val visible = file("root/workspace/project/readme.md")
         assertEquals(visible, resolve("workspace:/project/readme.md").file)
     }
+
+    @Test fun appOverlayPathsOutsideGuestHomeAreHidden() {
+        val hidden = listOf(
+            "etc/dsh-app/dsh-web.patch.yml", "etc/dsh-app/runtime.json",
+            "opt/dsh-app/auth/auth.patch.yml", "opt/dsh-app/auth/index.mjs",
+            "var/lib/dsh-app/safe-mode/overlay.patch.yml",
+        )
+        for (path in hidden) {
+            file(path, "overlay")
+            denied("rootfs:/$path")
+            assertTrue(path, resolver.isHidden(id("rootfs:/$path")))
+        }
+        // Neighbours outside the app-owned dirs stay visible in maintenance mode.
+        val visible = file("etc/hosts", "127.0.0.1 localhost")
+        assertEquals(visible, resolve("rootfs:/etc/hosts").file)
+    }
 }

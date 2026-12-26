@@ -1,6 +1,7 @@
 package io.github.ccch1mneyyy.dsh_app.runtime
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -65,7 +66,9 @@ object AppAuthGuest {
             }
             writeIfChanged(patch, PATCH_YAML.toByteArray())
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // Not silent: a dropped overlay otherwise looks like "sign-in vanished".
+            Log.w("AppAuthGuest", "auth overlay not written", e)
             patch.delete()
             false
         }
@@ -86,7 +89,8 @@ object AppAuthGuest {
             writeIfChanged(File(dir, name), bytes)
         }
         true
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        Log.w("AppAuthGuest", "SIWC modules not written", e)
         false
     }
 

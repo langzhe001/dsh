@@ -10,7 +10,19 @@ const id = 'dsh-go-desktop-hive';
 // Installed host versions are garbage-collected. Give Desktop a stable, self-contained
 // plugin directory, independent of the app's current executable and of npm.
 async function installPlugin(dir) {
+  // Never write through a planted symlink: the profile entry loads this
+  // directory by path, so a redirected copy would run foreign code.
+  for (const sub of ['', 'agents']) {
+    const at = sub ? join(dir, sub) : dir;
+    const info = await lstat(at).catch(() => null);
+    if (info && !info.isDirectory()) throw new Error('Desktop hive plugin path is not a real directory: ' + at);
+  }
   await mkdir(join(dir, 'agents'), { recursive: true, mode: 0o700 });
+  for (const name of ['package.json', 'agents/asks.js', 'agents/peer-tools.js', 'agents/session-modes.js',
+    'agents/dsh-peer.js', 'web-hive-link.js', 'web-hive-plugin.js']) {
+    const info = await lstat(join(dir, name)).catch(() => null);
+    if (info && !info.isFile()) throw new Error('Desktop hive plugin file is not a regular file: ' + name);
+  }
   await writeFile(join(dir, 'package.json'), '{"private":true,"type":"module"}\n');
   for (const source of ['agents/asks.js', 'agents/peer-tools.js', 'agents/session-modes.js',
     'agents/dsh-peer.js', 'web-hive-link.js', 'web-hive-plugin.js']) {
@@ -55,7 +67,12 @@ export async function desktopHive(action, dataRoot, dshHome = process.env.DSH_HO
   if (!info.isFile()) throw new Error('Expected a regular Desktop profile patch file');
   const text = await readFile(file, 'utf8');
   const next = desktopPatch(text, entry, action);
-  if (action === 'status') return next;
+  if (action === 'status') {
+    // A patch row pointing at a garbage-collected plugin dir is not "on":
+    // report it off so the caller reinstalls instead of trusting the row.
+    if (next && !(await lstat(join(dir, 'web-hive-plugin.js')).catch(() => null))?.isFile()) return false;
+    return next;
+  }
   if (action === 'on') await installPlugin(dir);
   if (text !== next) {
     const temp = file + '.' + randomUUID();

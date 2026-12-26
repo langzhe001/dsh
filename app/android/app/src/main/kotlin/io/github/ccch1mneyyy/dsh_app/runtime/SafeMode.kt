@@ -312,6 +312,10 @@ object SafeMode {
         tool.setExecutable(true, false)
     }
 
+    /** Log-derived text inside briefing code spans: a backtick or newline in
+     *  it must not break out of the span into briefing instructions. */
+    private fun inline(s: String): String = s.replace("`", "'").replace(Regex("[\\r\\n]+"), " ")
+
     fun renderBriefing(b: Briefing): String = buildString {
         val f = b.failure
         // l10n:keep agent repair briefing
@@ -337,25 +341,25 @@ object SafeMode {
             // l10n:keep agent repair briefing
             appendLine("- 时间：${formatTime(f.at, b.timeZone)}；类型：${kindText(f)}；退出码：${f.exitCode}")
             // l10n:keep agent repair briefing
-            f.summary?.let { appendLine("- 摘要：`$it`") }
+            f.summary?.let { appendLine("- 摘要：`${inline(it)}`") }
             if (f.kind != FailureKind.LAUNCH_FAILED && f.requiredRows.isNotEmpty()) {
                 appendLine(
                     // l10n:keep agent repair briefing
-                    "- 没能启动的必需配置行：${f.requiredRows.joinToString("、") { "`$it`" }}。它们是被改坏的官方行，" +
+                    "- 没能启动的必需配置行：${f.requiredRows.joinToString("、") { "`${inline(it)}`" }}。它们是被改坏的官方行，" +
                         // l10n:keep agent repair briefing
                         "不一定是元凶；用 `$TOOL blame` 查是谁改了它们。",
                 )
             }
             // l10n:keep agent repair briefing
-            val suspects = if (f.kind == FailureKind.LAUNCH_FAILED) emptyList() else f.suspects.map { "`$it`（崩溃信息里出现）" } +
+            val suspects = if (f.kind == FailureKind.LAUNCH_FAILED) emptyList() else f.suspects.map { "`${inline(it)}`（崩溃信息里出现）" } +
                 // l10n:keep agent repair briefing
-                f.recent.filter { it !in f.suspects }.map { "`$it`（上次正常运行后新启用或升级过）" }
+                f.recent.filter { it !in f.suspects }.map { "`${inline(it)}`（上次正常运行后新启用或升级过）" }
             // l10n:keep agent repair briefing
             appendLine("- 可疑插件：" + if (suspects.isEmpty()) "没能自动判断" else suspects.joinToString("、"))
             // l10n:keep agent repair briefing
             appendLine("- 失败前后的输出（token 已打码）：`$GUEST_DIR/last-failure.log`")
             // l10n:keep agent repair briefing
-            appendLine("- DSH 启动诊断：" + (f.diagnostics?.let { "`$it`（里面可能有密钥，不要整段贴给用户）" } ?: "无"))
+            appendLine("- DSH 启动诊断：" + (f.diagnostics?.let { "`${inline(it)}`（里面可能有密钥，不要整段贴给用户）" } ?: "无"))
         }
         when (b.reason) {
             // l10n:keep agent repair briefing
@@ -368,7 +372,7 @@ object SafeMode {
         if (b.moved.isNotEmpty()) {
             appendLine(
                 // l10n:keep agent repair briefing
-                "- App 已把这些全局文件改名移开（原配置仍需检查这些文件，工作目录 .env 也可能影响安全模式）：${b.moved.joinToString("；")}。" +
+                "- App 已把这些全局文件改名移开（原配置仍需检查这些文件，工作目录 .env 也可能影响安全模式）：${b.moved.joinToString("；") { inline(it) }}。" +
                     // l10n:keep agent repair briefing
                     "修好后和用户确认，再决定要不要改回来。",
             )
@@ -404,7 +408,7 @@ object SafeMode {
             appendLine(
                 // l10n:keep agent repair briefing
                 "- 上次正常运行（${formatTime(b.lkgAt, b.timeZone)}）时启用的组合包：" +
-                    b.lkgBundles.joinToString("、") { name -> "`$name`" + (b.lkgVersions[name]?.let { "@$it" } ?: "") } + "。",
+                    b.lkgBundles.joinToString("、") { name -> "`${inline(name)}`" + (b.lkgVersions[name]?.let { "@${inline(it)}" } ?: "") } + "。",
             )
         }
         appendLine()

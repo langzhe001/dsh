@@ -1009,13 +1009,48 @@ def install_ca_bundle(entries, report):
                                 "bundleBytes": len(bundle)}
 
 
+def validate_overlay_patch(patch):
+    """Fail the build when the assembled overlay is not parseable YAML.
+
+    A mis-indented row here once shipped and killed the engine at startup on
+    device; nothing in the Dart/Kotlin analysis sees this file. PyYAML is a
+    build-host requirement (CI installs the pinned version); compose() checks
+    syntax without constructing objects, so !!js tags stay data.
+    """
+    try:
+        import yaml
+    except ImportError:
+        raise RuntimeError(
+            "PyYAML is required to validate the generated overlay; "
+            "install pyyaml==6.0.2 on the build host")
+    try:
+        node = yaml.compose(patch)
+    except yaml.YAMLError as e:
+        raise RuntimeError("generated dsh-web.patch.yml does not parse: %s" % e)
+    if node is None or not isinstance(node, yaml.SequenceNode):
+        raise RuntimeError("generated dsh-web.patch.yml is not a YAML list")
+
+
 def bridge_shared_rows():
     """The rows of the bridge bundle's cordis.patch.yml that the local overlay also carries."""
     source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bridge", "dsh-go-bridge", "cordis.patch.yml")
     with open(source, encoding="utf-8") as patch:
-        rows = patch.read().split("    # --- shared rows ---\n", 1)[1]
+        text = patch.read()
+    marker = "    # --- shared rows ---\n"
+    if marker not in text:
+        raise RuntimeError("bridge cordis.patch.yml lost its shared-rows marker; "
+                           "the overlay would silently drop the shared rows")
+    rows = text.split(marker, 1)[1]
+    if not rows.strip():
+        raise RuntimeError("bridge cordis.patch.yml shared rows are empty")
     # Local runtimes load the bridge by path; it is not a profile dependency.
-    return rows.replace("name: dsh-go-bridge/companion/full-context",
+    # The rename must actually happen: a no-op replace would ship a row naming
+    # a package the local profile does not have.
+    needle = "name: dsh-go-bridge/companion/full-context"
+    if rows.count(needle) != 1:
+        raise RuntimeError("bridge shared rows: expected exactly one %r to rename, found %d"
+                           % (needle, rows.count(needle)))
+    return rows.replace(needle,
                         "name: %s/lib/companion/full-context.js" % DSH_GO_BRIDGE)
 
 
@@ -1119,6 +1154,7 @@ def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridg
                       "      config:\n"
                       "        appExecHosts: true\n" % DSH_GO_BRIDGE)
             patch += bridge_shared_rows()
+        validate_overlay_patch(patch)
         f(DSH_WEB_PATCH.lstrip("/"), patch)
     d("root/.dsh", 0o700)
     d("root/.l2s", 0o700)          # PROOT_L2S_DIR: hard-link backing files (kept with /root on upgrade)

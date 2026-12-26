@@ -6,21 +6,21 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: Version name (2.5.7)
+        description: Version name (2.5.8)
         required: true
-        default: '2.5.7'
+        default: '2.5.8'
         type: string
       release_tag:
-        description: Release tag (v2.5.7-lz)
+        description: Release tag (v2.5.8-lz)
         required: true
-        default: 'v2.5.7-lz'
+        default: 'v2.5.8-lz'
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk-${{ inputs.release_tag || 'v2.5.7-lz' }}
+  group: build-apk-${{ inputs.release_tag || 'v2.5.8-lz' }}
   cancel-in-progress: false
 
 env:
@@ -40,6 +40,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # Parse gate before anything builds: config files (XML/YAML/JSON/TOML),
+      # the generated overlay and duplicated-tree drift. A manifest comment
+      # and a mis-indented overlay row both shipped past code analysis once.
+      - name: Config parse gate
+        run: |
+          python3 -m pip install --quiet --break-system-packages pyyaml==6.0.2
+          python3 tooling/check_config_parse.py
 
       - name: Free disk space
         run: |
@@ -143,7 +151,7 @@ jobs:
 
       - name: Build signed arm64 APK
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.5.7' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.5.8' }}
         run: |
           set -o pipefail
           if ! tooling/build-apk.sh --no-companion --no-star --build-name "$VERSION_NAME" 2>&1 | tee /tmp/build.log; then
@@ -155,8 +163,8 @@ jobs:
       - name: Rename and checksum
         id: assets
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.5.7' }}
-          TAG: ${{ inputs.release_tag || 'v2.5.7-lz' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.5.8' }}
+          TAG: ${{ inputs.release_tag || 'v2.5.8-lz' }}
         run: |
           set -euo pipefail
           out=app/build/app/outputs/flutter-apk
@@ -207,7 +215,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-apk-${{ inputs.version_name || '2.5.7' }}
+          name: dsh-apk-${{ inputs.version_name || '2.5.8' }}
           path: |
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS
@@ -217,8 +225,8 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'v2.5.7-lz' }}
-          VERSION_NAME: ${{ inputs.version_name || '2.5.7' }}
+          TAG: ${{ inputs.release_tag || 'v2.5.8-lz' }}
+          VERSION_NAME: ${{ inputs.version_name || '2.5.8' }}
           OUT: ${{ steps.assets.outputs.out }}
           APK: ${{ steps.assets.outputs.apk }}
         run: |
