@@ -14,7 +14,10 @@ Checks, fail-closed (any failure exits 1 with the file and parser error):
      json, .toml via tomllib. Skips .git, node_modules and build/cache dirs.
   2. Generated overlay: rtbuild.overlay_entries(...) for every flag
      combination that emits etc/dsh-app/dsh-web.patch.yml, parsed as YAML.
-  3. Duplicated-tree drift: files present in both runtime/agent-host/lib and
+  3. Manifest permission allowlist: declared uses-permission set must match
+     exactly (tools:node="remove" guards excluded), no location foreground
+     service type or location uses-feature (minimum-permission decision).
+  4. Duplicated-tree drift: files present in both runtime/agent-host/lib and
      runtime/bridge/dsh-go-bridge/lib must stay byte-identical, except the
      allowlisted pair that intentionally differs per host.
 """
@@ -93,6 +96,50 @@ def check_generated_overlay():
     return errors
 
 
+EXPECTED_PERMISSIONS = {
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.POST_PROMOTED_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
+    "android.permission.VIBRATE",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.CAMERA",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+}
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+TOOLS_NS = "{http://schemas.android.com/tools}"
+
+
+def check_manifest_permissions():
+    path = os.path.join(ROOT, "app", "android", "app", "src", "main", "AndroidManifest.xml")
+    root = ET.parse(path).getroot()
+    declared = {
+        el.get(ANDROID_NS + "name")
+        for el in root.iter("uses-permission")
+        if el.get(TOOLS_NS + "node") != "remove"
+    }
+    errors = []
+    if declared != EXPECTED_PERMISSIONS:
+        errors.append(
+            "manifest permissions drift: unexpected=%s missing=%s"
+            % (sorted(declared - EXPECTED_PERMISSIONS), sorted(EXPECTED_PERMISSIONS - declared)))
+    for el in root.iter():
+        fgs = el.get(ANDROID_NS + "foregroundServiceType") or ""
+        if "location" in fgs.split("|"):
+            errors.append("manifest: location foregroundServiceType on %s" % el.get(ANDROID_NS + "name"))
+    for el in root.iter("uses-feature"):
+        if (el.get(ANDROID_NS + "name") or "").startswith("android.hardware.location"):
+            errors.append("manifest: location uses-feature %s" % el.get(ANDROID_NS + "name"))
+    return errors
+
+
 def check_drift():
     a = os.path.join(ROOT, "runtime", "agent-host", "lib")
     b = os.path.join(ROOT, "runtime", "bridge", "dsh-go-bridge", "lib")
@@ -118,6 +165,7 @@ def check_drift():
 def main():
     counts, errors = scan_tree()
     errors += check_generated_overlay()
+    errors += check_manifest_permissions()
     compared, drift = check_drift()
     errors += drift
     print("config parse: %(xml)d xml, %(yaml)d yaml, %(json)d json, %(toml)d toml; "

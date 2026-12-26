@@ -5,14 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <!-- Only the optional background protection uses approximate location. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <!-- Voice call in the background (speech/VoiceCallService.kt). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
-    <uses-feature android:name="android.hardware.location" android:required="false" />
-    <uses-feature android:name="android.hardware.location.network" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The live activity (notify/LiveActivity.kt): Android 16 QPR1+ promotes it to a Live Update.
          Normal, granted at install; older systems skip a permission they don't define. -->
@@ -32,14 +26,11 @@
          <intent><action android:name="android.speech.RecognitionService" /></intent> -->
     <!-- Optional "访问手机文件" mode: shared storage is bind-mounted at /sdcard in the Linux env.
          Never requested at startup: READ/WRITE are asked for only when the user turns that mode
-         on (or a save/photo read needs them), and MANAGE_EXTERNAL_STORAGE is only the fallback
-         page for devices that ignore targetSdk 28 legacy storage; the user grants it there
-         explicitly, and turning the mode off unmounts /sdcard again. -->
+         on (or a save/photo read needs them); turning the mode off unmounts /sdcard again.
+         No all-files access: devices that ignore targetSdk 28 legacy storage cannot use
+         this mode (minimum-permission decision, 2026-12-26). -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-    <uses-permission
-        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
 <!-- In-app update: installs the downloaded APK through a PackageInstaller session (update/). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -50,6 +41,12 @@
          manage system audio routing. Its native audio module uses media attributes (webrtc_peer.dart). -->
     <uses-permission android:name="android.permission.BLUETOOTH" tools:node="remove" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" tools:node="remove" />
+    <!-- Minimum-permission decision (2026-12-26): location keep-alive and all-files
+         access are dropped; block plugin AARs from merging them back in. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" tools:node="remove" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:node="remove" />
 
     <!-- The rootfs contains plaintext credentials; exclude it from Android backup.
          TODO(targetSdk >= 31): also configure dataExtractionRules. -->
@@ -236,7 +233,7 @@
         <service
             android:name=".runtime.DshService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|location">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Runs the user's local DeepSeek Harness agent server" />
@@ -246,7 +243,7 @@
         <service
             android:name=".remote.RemoteBackgroundService"
             android:exported="false"
-            android:foregroundServiceType="specialUse|location">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Helps keep the user's active remote host connection running in the background" />

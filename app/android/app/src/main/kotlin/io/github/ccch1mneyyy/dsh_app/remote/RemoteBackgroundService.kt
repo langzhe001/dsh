@@ -218,8 +218,9 @@ internal class RemoteBackgroundService : Service() {
         }
 
         fun setRemoteLocation(enabled: Boolean) {
-            if (locationEnabled == enabled) return
-            locationEnabled = enabled
+            // Location keep-alive dropped (minimum-permission decision, 2026-12-26).
+            if (locationEnabled == false) return
+            locationEnabled = false
             running?.refreshLocation()
             running?.refreshWakeLock()
         }

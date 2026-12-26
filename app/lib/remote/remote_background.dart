@@ -27,7 +27,8 @@ class RemoteBackgroundPreferences extends AsyncNotifier<RemoteBackgroundOptions>
   // continuous task holds it, and the audio task is the only one remote has.
   RemoteBackgroundOptions _read(SharedPreferences prefs) => (
     audio: prefs.getBool(_audioKey) ?? ref.read(operatingSystemProvider) == 'ohos',
-    location: prefs.getBool(_locationKey) ?? false,
+    // Location keep-alive dropped on Android (minimum-permission decision, 2026-12-26).
+    location: ref.read(operatingSystemProvider) != 'android' && (prefs.getBool(_locationKey) ?? false),
   );
 
   @override

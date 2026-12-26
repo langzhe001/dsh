@@ -287,10 +287,8 @@ class RuntimePlugin :
             }
             "storageStatus" -> result.success(PhoneStorage.status(appContext))
             "requestStorage" -> requestStorage(result)
-            "openAllFilesAccess" -> {
-                val intent = PhoneStorage.allFilesAccessIntent(appContext)
-                result.success(intent != null && runCatching { appContext.startActivity(intent) }.isSuccess)
-            }
+            // All-files access dropped (minimum-permission decision, 2026-12-26).
+            "openAllFilesAccess" -> result.success(false)
             else -> result.notImplemented()
         }
     }
@@ -369,34 +367,15 @@ class RuntimePlugin :
     }
 
     private fun setBackgroundProtection(call: MethodCall, result: MethodChannel.Result) {
-        val locationEnabled = call.argument<Boolean>("locationEnabled")
-        protection.setEnabled(call.argument<Boolean>("audioEnabled"), locationEnabled)
-        val host = activity?.activity
-        if (locationEnabled != true || protection.hasCoarseLocation() || host == null) {
-            result.success(protection.status())
-            return
-        }
-        requestCoarseLocation(host, { result.success(protection.status()) }, { result.error(it, null, null) })
+        // Location keep-alive dropped (minimum-permission decision, 2026-12-26):
+        // never request location permission; audio protection is unchanged.
+        protection.setEnabled(call.argument<Boolean>("audioEnabled"), false)
+        result.success(protection.status())
     }
 
-    /** Called by a foreground settings action, never by a preference update or the service. */
+    /** Location keep-alive dropped (minimum-permission decision, 2026-12-26). */
     internal fun requestRemoteLocation(result: MethodChannel.Result) {
-        val host = activity?.activity ?: return result.success(false)
-        if (!MainActivity.inForeground || pendingLocationResult != null) return result.success(false)
-
-        fun isReady() = protection.hasBackgroundLocation() && protection.locationEnabledInSystem
-        val hasCoarse = protection.hasCoarseLocation()
-        val hasBackground = protection.hasBackgroundLocation()
-        if (isReady()) return result.success(true)
-        if (hasCoarse || remoteCoarseRequested && !host.shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)) {
-            // Launching settings does not mean permission has already been granted.
-            openLocationSettings(host, locationDisabled = hasBackground)
-            return result.success(false)
-        }
-        requestCoarseLocation(host, {
-            remoteCoarseRequested = true
-            result.success(isReady())
-        }, { result.success(false) })
+        result.success(false)
     }
 
     private fun requestCoarseLocation(host: Activity, onFinished: () -> Unit, onError: (String) -> Unit) {
@@ -419,10 +398,7 @@ class RuntimePlugin :
         pending()
     }
 
-    private fun openBackgroundProtectionSettings(): Boolean {
-        val host = activity?.activity ?: return false
-        return openLocationSettings(host, protection.status()["error"] == AndroidBackgroundProtection.LOCATION_DISABLED)
-    }
+    private fun openBackgroundProtectionSettings(): Boolean = false
 
     private fun openLocationSettings(host: Activity, locationDisabled: Boolean): Boolean {
         val intent = if (locationDisabled) {

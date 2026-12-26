@@ -194,7 +194,7 @@ class _KeepRunningGuideState extends _ProtectionPageState<_KeepRunningGuide> {
             ],
           ),
         if (actual != null && actual.supported) _androidProtectionSection(actual, readFailed: protection.hasError),
-        if (ref.watch(operatingSystemProvider) == 'android') const _RemoteBackgroundSection(location: true),
+        if (ref.watch(operatingSystemProvider) == 'android') const _RemoteBackgroundSection(location: false),
         SettingsSection(
           title: l10n.pluginsStayOnline,
           children: [
@@ -284,13 +284,14 @@ abstract class _ProtectionPageState<T extends ConsumerStatefulWidget> extends Co
         value: protection.audioEnabled,
         onChanged: _updating ? null : (value) => unawaited(_setProtection(audioEnabled: value)),
       ),
-      SettingsSwitchTile(
-        key: const ValueKey('background-protection-location'),
-        title: l10n.backgroundProtectionLocation,
-        subtitle: android ? l10n.androidBackgroundProtectionLocationHint : l10n.backgroundProtectionLocationHint,
-        value: protection.locationEnabled,
-        onChanged: _updating ? null : (value) => unawaited(_setProtection(locationEnabled: value)),
-      ),
+      if (!android)
+        SettingsSwitchTile(
+          key: const ValueKey('background-protection-location'),
+          title: l10n.backgroundProtectionLocation,
+          subtitle: android ? l10n.androidBackgroundProtectionLocationHint : l10n.backgroundProtectionLocationHint,
+          value: protection.locationEnabled,
+          onChanged: _updating ? null : (value) => unawaited(_setProtection(locationEnabled: value)),
+        ),
     ];
   }
 }
@@ -396,7 +397,7 @@ class _SuspendedPageState extends _ProtectionPageState<_SuspendedPage> {
             ),
           ],
         ),
-        if (!ios) const _RemoteBackgroundSection(),
+        if (!ios) const _RemoteBackgroundSection(location: false),
       ],
     );
   }
@@ -428,7 +429,7 @@ class _SuspendedPageState extends _ProtectionPageState<_SuspendedPage> {
             SettingsTile(title: l10n.harmonyBackgroundRemoteTitle, subtitle: l10n.harmonyBackgroundRemote),
           ],
         ),
-        if (os == 'ohos') const _RemoteBackgroundSection(),
+        if (os == 'ohos') const _RemoteBackgroundSection(location: false),
         SettingsSection(
           title: l10n.harmonyBackgroundLong,
           children: [

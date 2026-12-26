@@ -350,8 +350,8 @@ class SystemAccessDriver implements AccessDriver {
         case AccessItem.storage:
           final access = await bridge.requestStorage();
           if (access.granted) return true;
-          // The device ignores legacy storage: 「所有文件访问」 is the way.
-          if (access.permission && !access.legacy) return bridge.openAllFilesAccess();
+          // No all-files fallback (minimum-permission decision, 2026-12-26):
+          // devices ignoring legacy storage cannot use phone-files mode.
           // Denied again: the dialog won't come back, the app's page will.
           if (again) return ref.read(phoneProvider.notifier).openAppDetails();
           return true;

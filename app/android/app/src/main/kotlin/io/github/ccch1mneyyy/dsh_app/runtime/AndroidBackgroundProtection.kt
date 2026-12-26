@@ -17,7 +17,8 @@ internal class AndroidBackgroundProtection private constructor(private val app: 
     val isTurnRunning: Boolean get() = turnRunning || localWorkRunning
     val isProtectionEnabled: Boolean get() = audioEnabled || locationEnabled
     private val audioEnabled get() = prefs.getBoolean("audio", false)
-    private val locationEnabled get() = prefs.getBoolean("location", false)
+    // Location keep-alive dropped (minimum-permission decision, 2026-12-26); never enabled.
+    private val locationEnabled get() = false
     val locationEnabledInSystem get() = location.enabledInSystem
     fun hasCoarseLocation(): Boolean = location.hasCoarseLocation()
     fun hasBackgroundLocation(): Boolean = location.hasBackgroundLocation()
@@ -44,7 +45,7 @@ internal class AndroidBackgroundProtection private constructor(private val app: 
     fun setEnabled(audioEnabled: Boolean?, locationEnabled: Boolean?) {
         prefs.edit().also { edit ->
             audioEnabled?.let { edit.putBoolean("audio", it); audioFailed = false }
-            locationEnabled?.let { edit.putBoolean("location", it); locationFailed = false }
+            locationEnabled?.let { edit.putBoolean("location", false); locationFailed = false }
         }.apply()
         refresh()
     }

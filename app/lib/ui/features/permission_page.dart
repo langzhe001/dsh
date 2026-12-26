@@ -125,12 +125,8 @@ class _PermissionPageState extends ConsumerState<PermissionPage> {
       final ok = await confirmRisk(context, RiskNotices.phoneFiles);
       if (!ok || !mounted) return;
       final bridge = ref.read(runtimeBridgeProvider);
-      var access = await bridge.requestStorage();
-      if (!access.granted && access.permission && !access.legacy) {
-        // Device ignores legacy storage: fall back to the "All files access" page.
-        await bridge.openAllFilesAccess();
-        access = await bridge.storageStatus();
-      }
+      final access = await bridge.requestStorage();
+      // No all-files fallback (minimum-permission decision, 2026-12-26).
       if (!access.granted) {
         if (mounted) _toast(l10n.hubSettingsStorageDenied);
         return;

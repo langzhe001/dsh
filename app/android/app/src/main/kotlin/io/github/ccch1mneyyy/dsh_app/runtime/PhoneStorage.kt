@@ -13,8 +13,8 @@ import android.provider.Settings
  * Optional access to the phone's shared storage from the Linux environment.
  *
  * With targetSdk 28 the app keeps legacy external storage, so the classic
- * READ/WRITE_EXTERNAL_STORAGE grant is enough; "All files access" is the fallback
- * for devices that don't honour legacy mode.
+ * READ/WRITE_EXTERNAL_STORAGE grant is enough. Devices that don't honour
+ * legacy mode cannot use this mode; there is no all-files fallback.
  */
 object PhoneStorage {
     /** Guest path the phone's internal storage appears at. */
@@ -62,10 +62,6 @@ object PhoneStorage {
         if (enabled) runCatching { android.system.Os.symlink(GUEST_PATH, link.path) }
     }
 
-    /** Opens the system "All files access" page for this app (Android 11+). */
-    fun allFilesAccessIntent(context: Context): Intent? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
+    /** All-files access dropped (minimum-permission decision, 2026-12-26); no such page. */
+    fun allFilesAccessIntent(context: Context): Intent? = null
 }
