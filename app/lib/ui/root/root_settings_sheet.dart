@@ -208,12 +208,6 @@ class _RootSettingsSheetState extends ConsumerState<RootSettingsSheet> {
         margin: gap,
         children: [
           ListPageRow(
-            key: const ValueKey('root-settings-terminal'),
-            icon: AppIcons.terminal,
-            title: l10n.rootSettingsOpenTerminal,
-            onTap: () => unawaited(openRootTerminal(context, ref)),
-          ),
-          ListPageRow(
             key: const ValueKey('root-settings-revoke'),
             icon: AppIcons.stop,
             title: l10n.rootSettingsRevokeAll,

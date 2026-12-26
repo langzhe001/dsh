@@ -31,7 +31,6 @@ String diagnosticsMarkdown(DiagnosticsSnapshot s, {int maxBytes = diagnosticsMar
   _environment(b, s);
   _evidence(b, s);
   _connection(b, s);
-  _phone(b, s);
   _performance(b, s);
   _errors(b, s);
   _log(b, '引擎日志（尾部）', s.engineLog, diagnosticsEngineLines);
@@ -188,18 +187,6 @@ void _connection(StringBuffer b, DiagnosticsSnapshot s) {
   b.writeln();
 }
 
-void _phone(StringBuffer b, DiagnosticsSnapshot s) {
-  b.writeln('## 手机操控（本机）');
-  final phone = s.phone;
-  if (!phone.ready) {
-    b.writeln('- 手机状态不可用');
-  } else {
-    b
-      ..writeln('- 手机操控开关：${phone.enabled} · 桥接监听：${phone.bridgeListening}')
-      ..writeln('- 无障碍开关：${phone.a11y.enabled} · 服务已连接：${phone.a11y.serviceConnected}');
-  }
-  b.writeln();
-}
 
 void _performance(StringBuffer b, DiagnosticsSnapshot s) {
   b.writeln('## 性能');

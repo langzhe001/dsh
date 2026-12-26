@@ -262,10 +262,7 @@ class _ChatRowListState extends ConsumerState<ChatRowList> with TickerProviderSt
       );
     }
 
-    final headroom = ref.watch(petHeadroomProvider);
-    ref.listen(petHeadroomProvider, (_, _) {
-      if (_pinned) _follow();
-    });
+    const headroom = 0.0; // pet removed (stage B)
     final rows = _rows;
     final split = _split;
     return LayoutBuilder(
