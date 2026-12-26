@@ -64,23 +64,52 @@ abstract final class AccountProfileStoreBridge {
   static int get _gateEpoch => Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
   static const _channel = MethodChannel('dsh/account_profiles');
   static final _scopes = <String, AccountWebViewScope>{};
+  // 销毁未确认登记:翻转触发的原生销毁不 await 吞结果——pending
+  // 在途、failed 失败保留,hasScope/destroy 如实反映,可重试;
+  // 原生回 true 前不冒充已销毁,同账号新 scope 不覆盖旧登记。
+  static final _pendingDestroys = <AccountWebViewScope, Future<bool>>{};
+  static final _failedDestroys = <AccountWebViewScope>{};
   static bool _flipListenerInstalled = false;
 
   static String _scopeKey(String kind, String accountId) => '$kind:$accountId';
   static List<AccountWebViewScope> get activeScopes => List.unmodifiable(_scopes.values);
-  static bool hasScope(String kind, String accountId) => _scopes.containsKey(_scopeKey(kind, accountId));
+  static int get pendingDestroyCount => _pendingDestroys.length + _failedDestroys.length;
+  static bool hasScope(String kind, String accountId) =>
+      _scopes.containsKey(_scopeKey(kind, accountId)) ||
+      _pendingDestroys.keys.any((sc) => sc.kind == kind && sc.accountId == accountId) ||
+      _failedDestroys.any((sc) => sc.kind == kind && sc.accountId == accountId);
+
+  static Future<bool> _trackDestroy(AccountWebViewScope scope) {
+    _failedDestroys.remove(scope);
+    final fut = _destroyNative(scope).then((ok) {
+      _pendingDestroys.remove(scope);
+      if (!ok) _failedDestroys.add(scope);
+      return ok;
+    });
+    _pendingDestroys[scope] = fut;
+    return fut;
+  }
+
+  /// 等全部翻转销毁落定;任一未确认回 false(登记保留可重试)。
+  static Future<bool> settlePendingDestroys() async {
+    while (_pendingDestroys.isNotEmpty) {
+      await Future.wait(List.of(_pendingDestroys.values));
+    }
+    return _failedDestroys.isEmpty;
+  }
 
   static void _ensureFlipListener() {
     if (_flipListenerInstalled) return;
     _flipListenerInstalled = true;
+    AccountChannelGate.addFlipSettler(settlePendingDestroys);
     AccountChannelGate.addFlipListener((channel, oldEpoch, newEpoch, stillAllowed) {
       // 旧代际 scope 一律销毁:关门停载,关后重开也不复活旧面。
-      // 同 epoch 关门(stillAllowed=false,epoch 不变)同样销毁:
-      // 只比 epoch 会漏掉关门时登记的 login/DOM scope。
+      // 同 epoch 关门/origin 撤销(stillAllowed=false,epoch 不变)
+      // 同样销毁:只比 epoch 会漏掉关门时登记的 login/DOM scope。
       final stale = [for (final sc in _scopes.values) if (sc.channel == channel && (sc.gateEpoch != newEpoch || !stillAllowed)) sc];
       for (final sc in stale) {
         _scopes.remove(_scopeKey(sc.kind, sc.accountId));
-        unawaited(_destroyNative(sc));
+        unawaited(_trackDestroy(sc));
       }
     });
   }
@@ -96,6 +125,12 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('GATE_CLOSED');
     }
     _ensureFlipListener();
+    // 同账号旧面销毁未确认:新登记不得覆盖旧登记冒充干净,
+    // fail-closed 拒登记,待 destroy 重试确认后才开新面。
+    if (_pendingDestroys.keys.any((sc) => sc.kind == kind && sc.accountId == account.id) ||
+        _failedDestroys.any((sc) => sc.kind == kind && sc.accountId == account.id)) {
+      throw StateError('WEBVIEW_DESTROY_UNCONFIRMED');
+    }
     final scope = AccountWebViewScope(
       kind: kind, channel: account.channel, accountId: account.id,
       profileId: account.profileId, gateEpoch: AccountChannelGate.epoch);
@@ -122,9 +157,24 @@ abstract final class AccountProfileStoreBridge {
   /// 无登记 scope 视为无面可毁回 true;有 scope 时 Dart 登记先摘,
   /// 原生结果如实回。只毁本账号,不清他账号/他渠道。
   static Future<bool> destroyWebViewScope(String kind, String accountId) async {
+    var ok = true;
     final scope = _scopes.remove(_scopeKey(kind, accountId));
-    if (scope == null) return true;
-    return _destroyNative(scope);
+    if (scope != null && !await _trackDestroy(scope)) ok = false;
+    // 翻转销毁在途/失败的同账号登记一并 await/重试,不因 Dart
+    // 登记已摘就回 true 冒充原生已销毁。
+    for (final sc in [
+      for (final s in _pendingDestroys.keys)
+        if (s.kind == kind && s.accountId == accountId) s,
+    ]) {
+      if (!await _pendingDestroys[sc]!) ok = false;
+    }
+    for (final sc in [
+      for (final s in _failedDestroys)
+        if (s.kind == kind && s.accountId == accountId) s,
+    ]) {
+      if (!await _trackDestroy(sc)) ok = false;
+    }
+    return ok;
   }
 
   static Future<bool> destroyLoginView(AccountRecord account) =>
@@ -132,11 +182,16 @@ abstract final class AccountProfileStoreBridge {
 
   /// 按渠道销毁全部 scope(关门/渠道停用);他渠道不动。
   static Future<bool> destroyWebViewsForChannel(AccountChannel channel) async {
-    final mine = [for (final sc in _scopes.values) if (sc.channel == channel) sc];
     var ok = true;
-    for (final sc in mine) {
+    for (final sc in [for (final s in _scopes.values) if (s.channel == channel) s]) {
       _scopes.remove(_scopeKey(sc.kind, sc.accountId));
-      if (!await _destroyNative(sc)) ok = false;
+      if (!await _trackDestroy(sc)) ok = false;
+    }
+    for (final sc in [for (final s in _pendingDestroys.keys) if (s.channel == channel) s]) {
+      if (!await _pendingDestroys[sc]!) ok = false;
+    }
+    for (final sc in [for (final s in _failedDestroys) if (s.channel == channel) s]) {
+      if (!await _trackDestroy(sc)) ok = false;
     }
     return ok;
   }
@@ -316,6 +371,12 @@ abstract final class AccountProfileStoreBridge {
       'channel': account.channel.name,
       'accountId': account.id,
     });
+    // 捕获在途门关/origin 撤销:掩码不落标记,不复活已撤销面。
+    if (!AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw StateError('COOKIE_CAPTURE_GATE_FLIPPED');
+    }
     // H2:非空掩码才算捕获成功;空 cookie 不写标记、不置认证。
     if (mask == null || mask.isEmpty) {
       throw StateError('COOKIE_CAPTURE_EMPTY:未捕获到登录 cookie,请完成登录后再确认');
@@ -493,8 +554,12 @@ abstract final class AccountProfileStoreBridge {
     } finally {
       _scopes.remove(_scopeKey('dom', account.id));
     }
-    if (AccountChannelGate.epoch != epoch0 || !AccountChannelGate.allows(account.channel)) {
-      // 门翻转期间 DOM 结果按未知已提交处理,不当成功供数。
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      // 门翻转/origin 同 epoch 撤销期间 DOM 结果按未知已提交
+      // 处理,不当成功供数(WS/DOM 门不盲于 origin 撤销)。
       throw StateError('POST_DOM_GATE_FLIPPED_UNKNOWN');
     }
     if (r == null) throw StateError('DOM_NATIVE_NO_RESPONSE');

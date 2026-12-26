@@ -325,17 +325,46 @@ abstract final class ChannelFlow {
     if (d == null || !d.isFinite || d != d.roundToDouble()) return null;
     return d.toInt();
   }
+  // 结构分类总工作量预算:success/ok 双分支嵌套指数重入、深列表
+  // 递归都靠预算+深度双帽封顶,耗尽 fail-closed 判协议错误,
+  // 不挂死累加器。最外层 structuredErrorKind 重置预算。
+  static int _structuredBudget = 8192;
+  static bool _spendBudget() => --_structuredBudget >= 0;
+
   // success/ok 语义与 code 相反:0/'0'/false 是失败,不得按良性码放行。
   // '200' 等 2xx 数字串良性;数组全良性(非空)判良性;对象递归
   // 查结构(无结构错误且非空才良性,空对象无成功证据 fail-closed)。
-  static bool _successBenign(Object? v) {
+  // success/type 对象内 message 类字段不被提示门抑制:
+  // success:{message:captcha} 与原生同判,不假成功;status 等
+  // 正常字段不连带误杀。深度+预算双帽。
+  static bool _messageErr(Object? v, [int depth = 0]) {
+    if (depth > 12 || !_spendBudget()) return true;
+    const msgKeys = {'message','detail','reason','name','msg','errmsg','error_msg','errorMsg','err_msg','errMsg','error_message','errorMessage','error_description'};
+    const errBenign = {'','ok','success','none','null','true','false','0','1','200','201','202','204','loading','ack','acknowledged'};
+    if (v is Map) {
+      for (final e in v.entries) {
+        if (msgKeys.contains('${e.key}') && e.value != null && e.value is! Map && e.value is! List &&
+            !errBenign.contains(_normBenign(e.value))) {
+          return true;
+        }
+        if (_messageErr(e.value, depth + 1)) return true;
+      }
+    } else if (v is List) {
+      return v.any((e) => _messageErr(e, depth + 1));
+    }
+    return false;
+  }
+
+  static bool _successBenign(Object? v, [int depth = 0]) {
+    if (depth > 12 || !_spendBudget()) return false;
     if (v == null) return true;
     if (v is bool) return v;
-    if (v is num) return v == 1 || (v >= 200 && v < 300);
-    if (v is List) return v.isNotEmpty && v.every(_successBenign);
+    if (v is num) return v == v.roundToDouble() && (v == 1 || (v >= 200 && v < 300));
+    if (v is List) return v.isNotEmpty && v.every((e) => _successBenign(e, depth + 1));
     if (v is Map) {
       return v.isNotEmpty &&
-          structuredErrorKind(v.cast<String, dynamic>()) == null;
+          structuredErrorKind(v.cast<String, dynamic>()) == null &&
+          !_messageErr(v);
     }
     final n = _numCode(v);
     if (n != null) return n == 1 || (n >= 200 && n < 300);
@@ -344,13 +373,13 @@ abstract final class ChannelFlow {
   }
   static String _normBenign(Object? v) => '$v'.trim().toLowerCase().replaceAll(RegExp(r'[_\-]+'), ' ').replaceAll(RegExp(r'\s+'), ' ');
   static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','dismissed','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived','loading','loaded','ack','acknowledged','heartbeat','connected','connecting','reconnecting','syncing','fetching','typing','received','seen','unread','draft','online','normal','default','alive','ping','pong','subscribed','trial'};
-  static bool _benignValue(Object? v) {
+  static bool _benignValue(Object? v, [int depth = 0]) {
+    if (depth > 12 || !_spendBudget()) return false;
     if (v == null) return true;
-    // bool 本身不作错误证据:error:false/errors:false/type:false
-    // 良性不触发 siblingErr;error:true 由 addField bool 分支在
-    // 错误上下文定错,success/ok 由 _successBenign 单独判。
-    if (v is bool) return true;
-    if (v is List) return v.every(_benignValue);
+    // bool 与原生同判:false 非良性(error:false 触发 siblingErr
+    // 扫 message,不掩盖同级验证码);type:false 由 type 分支单放。
+    if (v is bool) return v;
+    if (v is List) return v.every((e) => _benignValue(e, depth + 1));
     if (v is Map) return v.isEmpty;
     if (v is num) return v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300);
     final t = _normBenign(v);
@@ -378,7 +407,9 @@ abstract final class ChannelFlow {
       decodedJson = true;
       if (v is Map) bodyKind = structuredErrorKind(v.cast<String, dynamic>());
       if (v is List) {
-        for (final e in v) {
+        // 顶层列表广度帽:超量不逐项全扫挂死,协议错误 fail-closed。
+        if (v.length > 512) bodyKind = ChannelErrorKind.protocolChanged;
+        for (final e in v.take(512)) {
           if (e is Map) {
             final k = structuredErrorKind(e.cast<String, dynamic>());
             final bk = bodyKind; if (k != null) bodyKind = bk == null ? k : mergeKind(bk, k);
@@ -409,17 +440,19 @@ abstract final class ChannelFlow {
   // 重入时 addField depth 会重置,靠此计数封顶防栈溢(fail-closed)。
   static int _structuredDepth = 0;
 
-  static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body) {
+  static ChannelErrorKind? structuredErrorKind(Map<String, dynamic> body, {bool errorContext = false}) {
     if (_structuredDepth > 16) return ChannelErrorKind.protocolChanged;
+    if (_structuredDepth == 0) _structuredBudget = 8192;
+    if (!_spendBudget()) return ChannelErrorKind.protocolChanged;
     _structuredDepth++;
     try {
-      return _structuredErrorKindInner(body);
+      return _structuredErrorKindInner(body, errorContext: errorContext);
     } finally {
       _structuredDepth--;
     }
   }
 
-  static ChannelErrorKind? _structuredErrorKindInner(Map<String, dynamic> body) {
+  static ChannelErrorKind? _structuredErrorKindInner(Map<String, dynamic> body, {bool errorContext = false}) {
     final hints = <String>[];
     final codes = <int>[];
     var hasError = false;
@@ -427,27 +460,34 @@ abstract final class ChannelFlow {
     const errBenign = {'','ok','success','none','null','true','0','1','200','201','202','204','loading','ack','acknowledged'};
     const typeKeys = ['type','errorType','error_type','error_kind','errorKind'];
     void addField(Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
-      if (depth > 12) { hasError = true; hints.add('protocol depth'); return; }
+      if (depth > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
       if (v == null) return;
       if (v is Map) {
         // 同级错误证据(success:false/非良性 code/error 键/type 错误词)
         // 使 message/detail 进入错误上下文,不被提示门抑制;无证据的
         // 正常回复 message 仍不扫。error:false/errors:false 良性
         // (_benignValue bool/空集),不触发 siblingErr。
-        bool typeErr(Object? x) {
-          if (x == null || x is bool) return false; // type:false 良性
+        bool typeErr(Object? x, [int d = 0]) {
+          if (d > 12 || !_spendBudget()) return true;
+          if (x == null || x == false) return false; // type:false 良性
+          if (x == true) return true; // type:true 与原生同判错误
           final n = _numCode(x);
           if (n != null) return !(n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300));
-          if (x is List) return x.any(typeErr);
-          if (x is Map) return structuredErrorKind(x.cast<String, dynamic>()) != null;
+          // 非整数数值/数字串(type:429.5)不是良性 type,协议错误。
+          if (x is num) return true;
+          if (x is String && double.tryParse(x.trim()) != null) return true;
+          if (x is List) return x.any((e) => typeErr(e, d + 1));
+          if (x is Map) return structuredErrorKind(x.cast<String, dynamic>()) != null || _messageErr(x);
           final t = '$x'.toLowerCase().replaceAll(RegExp(r'[^a-z]+'), ' ');
           final toks = t.split(' ').toSet();
           return toks.intersection({'error','fail','failed','failure','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
               t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
         }
         final siblingErr = errorContext ||
-            (v.containsKey('error') && !_benignValue(v['error'])) ||
-            (v.containsKey('errors') && !_benignValue(v['errors'])) ||
+            // error_detail/cause/fault 等非良性同级证据同样放行
+            // message 扫描;error_detail:null 良性不触发(RPC 继续)。
+            const {'error','errors','cause','err','exception','error_info','errorInfo','error_detail','errorDetail','fault','failure','problem'}
+                .any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
             (v.containsKey('success') && !_successBenign(v['success'])) ||
             (v.containsKey('ok') && !_successBenign(v['ok'])) ||
             ['code','error_code','errorCode','err_code','errno','status_code','statusCode'].any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
@@ -481,9 +521,10 @@ abstract final class ChannelFlow {
             hints.add('success false');
             // success 对象/数组内层结构 kind 传播,不降 protocolChanged
             // (success:{code:429} 判 rateLimited)。
-            void noteSuccessKind(Object? sv) {
+            void noteSuccessKind(Object? sv, [int d = 0]) {
+              if (d > 12 || !_spendBudget()) return;
               if (sv is Map) {
-                final sk = structuredErrorKind(sv.cast<String, dynamic>());
+                final sk = structuredErrorKind(sv.cast<String, dynamic>(), errorContext: true);
                 if (sk != null) {
                   hints.add(switch (sk) {
                     ChannelErrorKind.captcha => 'captcha',
@@ -496,7 +537,7 @@ abstract final class ChannelFlow {
                   });
                 }
               } else if (sv is List) {
-                for (final e in sv) { noteSuccessKind(e); }
+                for (final e in sv) { noteSuccessKind(e, d + 1); }
               }
             }
             noteSuccessKind(v[k]);
@@ -522,7 +563,7 @@ abstract final class ChannelFlow {
       final n = _numCode(v);
       if (n != null) codes.add(n);
     }
-    addField(body);
+    addField(body, errorContext: errorContext);
     if (!hasError) return null;
     var kind = _kindFrom(hints, null);
     for (final c in codes) { kind = mergeKind(kind, _kindFrom(const [], c)); }

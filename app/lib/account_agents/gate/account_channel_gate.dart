@@ -353,6 +353,11 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
     }
     if (ref.mounted) state = target;
     AccountChannelGate._remember(target, authoritative: true);
+    // 翻转销毁诚实 await:门态已落盘(关态 fail-closed 不回滚),
+    // 但旧 scope 原生销毁未确认时如实抛,不谎报翻转已干净收尾。
+    if (!await AccountChannelGate._settleFlips()) {
+      throw StateError('GATE_FLIP_DESTROY_UNCONFIRMED');
+    }
   });
 
   Future<void> setMaster(bool v) => _save((s) => s.copyWith(master: v));
@@ -380,15 +385,43 @@ abstract final class AccountChannelGate {
   static final _flipListeners = <AccountGateFlipListener>{};
   static void addFlipListener(AccountGateFlipListener l) => _flipListeners.add(l);
   static void removeFlipListener(AccountGateFlipListener l) => _flipListeners.remove(l);
+  // 翻转销毁 settle 钩子(WebView 桥注册):_save 落盘后 await,
+  // 原生销毁未确认回 false,调用方如实报错不吞。
+  static final _flipSettlers = <Future<bool> Function()>{};
+  static void addFlipSettler(Future<bool> Function() s) => _flipSettlers.add(s);
+  static Future<bool> _settleFlips() async {
+    var ok = true;
+    for (final s in List.of(_flipSettlers)) {
+      try {
+        if (!await s()) ok = false;
+      } catch (_) {
+        ok = false;
+      }
+    }
+    return ok;
+  }
+
+  /// 测试/页面 dispose 用:等翻转触发的销毁全部落定,回是否全确认。
+  static Future<bool> settleFlipsForTest() => _settleFlips();
 
   static void _notifyFlip(AccountChannelSwitches? old, AccountChannelSwitches next) {
     if (old == null || _flipListeners.isEmpty) return;
-    if (old.epoch == next.epoch && AccountChannel.values.every((c) => old.allows(c) == next.allows(c))) return;
+    // 同 epoch custom origin 撤销(交集合并/回滚)渠道仍开、epoch
+    // 不变,旧判据早退漏通知,活 scope 不销毁——origin 撤销单列。
+    final originRevoked = old.customOrigins.difference(next.customOrigins).isNotEmpty;
+    if (old.epoch == next.epoch &&
+        !originRevoked &&
+        AccountChannel.values.every((c) => old.allows(c) == next.allows(c))) {
+      return;
+    }
     for (final c in AccountChannel.values) {
       // epoch 变(关后重开也算)或该渠道转关:旧代际 scope 必须销毁。
-      if (old.epoch != next.epoch || (old.allows(c) && !next.allows(c))) {
+      // custom origin 撤销:该渠道 scope 按转关销毁(stillAllowed
+      // 传 false),不因渠道开关仍开而放行已撤销站点活面。
+      final revoked = c == AccountChannel.custom && originRevoked;
+      if (old.epoch != next.epoch || (old.allows(c) && !next.allows(c)) || revoked) {
         for (final l in List.of(_flipListeners)) {
-          try { l(c, old.epoch, next.epoch, next.allows(c)); } catch (_) {}
+          try { l(c, old.epoch, next.epoch, revoked ? false : next.allows(c)); } catch (_) {}
         }
       }
     }

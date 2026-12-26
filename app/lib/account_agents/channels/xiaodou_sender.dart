@@ -68,7 +68,6 @@ class XiaodouSseAccumulator {
   String? errorMsg;
   ChannelErrorKind? structuredKind;
   String _fullText = '';
-  bool _endSeen = false; // 第二 END 不重复终态:迟到 END 不改写已定终态/partial
   final _order = <String>[];
   final _blocks = <String, ({String content, bool isCode, String language})>{};
 
@@ -198,13 +197,15 @@ class XiaodouSseAccumulator {
     if (finished &&
         ev != 'SSE_REPLY_END' &&
         ev != 'FULL_MSG_NOTIFY' &&
+        ev != 'SSE_ACK' &&
         !isErrorEvent) {
       return;
     }
     final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (ev == 'SSE_REPLY_END') {
-      if (_endSeen) return; // 第二 END 吸收:不重复终态、不丢 partial
-      _endSeen = true;
+      // 第二 END 不整帧丢弃:首 END 空载荷后第二 END 的错误码/
+      // 最终文本照常消费(errorCode/errorMsg ??=、全文只增不减),
+      // 终态不重复触发、不丢 partial。
       finished = true;
       // END payload 不吞:内含错误码/结构错误/最终文本照常消费。
       final endData = rawData.trim();
@@ -261,11 +262,13 @@ class XiaodouSseAccumulator {
     }
     if (isHeartbeat) return;
     if (ev == 'SSE_ACK') {
+      // qid/cid 首见冻结:后到 ACK(他轮 post/回声)不得改写本轮
+      // questionId,轮询回退不认错轮;END 后迟到 ACK 只补未设值。
       final q = (val['query_list'] as List?)?.firstOrNull;
       final qid = q is Map ? q['question_id']?.toString().trim() : null;
-      if (qid != null && qid.isNotEmpty) questionId = qid;
+      if (qid != null && qid.isNotEmpty) questionId ??= qid;
       final cid = (val['ack_client_meta'] is Map ? val['ack_client_meta'] as Map : null)?['conversation_id']?.toString().trim();
-      if (cid != null && cid.isNotEmpty) conversationId = cid;
+      if (cid != null && cid.isNotEmpty) conversationId ??= cid;
       return;
     }
     if (isErrorEvent) {

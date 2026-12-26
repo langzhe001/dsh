@@ -333,15 +333,9 @@ final class ApprovalQueue {
     if (raw != null && !await prefs.setString('$key.corrupt', raw)) {
       throw StateError('APPROVAL_QUARANTINE_PERSIST_FAILED');
     }
-    if (!await prefs.remove(key) && prefs.containsKey(key)) {
-      throw StateError('APPROVAL_QUARANTINE_REMOVE_FAILED');
-    }
-    // 损坏隔离持久化:重启仍阻断,不重放已决/待批。
-    if (!await prefs.setBool(_corruptKey, true) || prefs.getBool(_corruptKey) != true) {
-      throw StateError('APPROVAL_CORRUPT_FLAG_PERSIST_FAILED');
-    }
-    // 墓碑打捞:损坏原文里可辨 id 一律记 invalid 墓碑落盘,
-    // 人工恢复清阻断后同 id 不得重入队重放(未知终态 fail-closed)。
+    // 墓碑打捞先于删原键:损坏原文里可辨 id 记 invalid 墓碑
+    // 落盘确认后才删键;墓碑落盘失败保留原文,重启重新打捞,
+    // 人工恢复清阻断后同 id 不得重入队重放(fail-closed)。
     if (raw != null) {
       final ids = <String>{
         for (final m in RegExp(r'"id"\s*:\s*"([^"]+)"').allMatches(raw)) m.group(1)!,
@@ -355,6 +349,13 @@ final class ApprovalQueue {
       }
       if (added) await _persistDecided();
     }
+    if (!await prefs.remove(key) && prefs.containsKey(key)) {
+      throw StateError('APPROVAL_QUARANTINE_REMOVE_FAILED');
+    }
+    // 损坏隔离持久化:重启仍阻断,不重放已决/待批。
+    if (!await prefs.setBool(_corruptKey, true) || prefs.getBool(_corruptKey) != true) {
+      throw StateError('APPROVAL_CORRUPT_FLAG_PERSIST_FAILED');
+    }
   }
   /// salvage 收尾:原文留 .corrupt 备查,阻断决策待人工恢复,
   /// 有效记录重写回原键;任一步失败不抛(内存态已 fail-closed,
@@ -365,11 +366,17 @@ final class ApprovalQueue {
       {bool rewritePending = false, List<Map<String, Object?>>? rewriteAudit}) async {
     _corruptBlocked = true;
     try { await prefs.setString('$key.corrupt', raw); } catch (_) {}
-    try { await _persistDecided(); } catch (_) {}
-    if (rewritePending) {
+    // 墓碑落盘确认后才重写原键:墓碑失败时保留损坏原文,
+    // 重启重新 salvage,不出现原文已清+墓碑丢失+恢复后重放。
+    var tombstoneOk = false;
+    try {
+      await _persistDecided();
+      tombstoneOk = true;
+    } catch (_) {}
+    if (tombstoneOk && rewritePending) {
       try { await _persistPending(); } catch (_) {}
     }
-    if (rewriteAudit != null) {
+    if (tombstoneOk && rewriteAudit != null) {
       try { await prefs.setString(_auditKey, jsonEncode(rewriteAudit)); } catch (_) {}
     }
     try { await prefs.setBool(_corruptKey, true); } catch (_) {}

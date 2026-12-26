@@ -171,43 +171,49 @@ class MuseStreamAccumulator {
     final sid = _str(ev['session_id']).isNotEmpty ? _str(ev['session_id']) : _str(payload['session_id']);
     if (sid.isNotEmpty) sessionId = sid;
 
-    String idOf(Map<String, dynamic> m, [int depth = 0]) {
-      if (depth > 4) return '';
+    // id/status 同节点绑定:不跨子对象拼凑(A 对象 id + B 对象
+    // status 不得合成终态/待批)。多 id 冲突 fail-closed 未知。
+    final bound = <({String id, String status})>[];
+    void collectBound(Map<String, dynamic> m, [int depth = 0]) {
+      if (depth > 4) return;
+      var ownId = '';
       for (final k in ['approval_id', 'approvalId']) {
         final v = m[k];
-        if (v is String && v.trim().isNotEmpty) return v.trim();
-        if (v is num) return '$v';
+        if (v is String && v.trim().isNotEmpty) ownId = v.trim();
+        if (v is num) ownId = '$v';
+        if (ownId.isNotEmpty) break;
       }
-      // 嵌套哨兵:approval/sentinel/data 层内 id 同认。
+      if (ownId.isNotEmpty) {
+        bound.add((id: ownId, status: '${m['status'] ?? ''}'.trim().toLowerCase()));
+      }
       for (final k in ['approval', 'sentinel', 'data']) {
         final nestedAp = m[k];
-        if (nestedAp is Map) {
-          final found = idOf(nestedAp.cast<String, dynamic>(), depth + 1);
-          if (found.isNotEmpty) return found;
-        }
+        if (nestedAp is Map) collectBound(nestedAp.cast<String, dynamic>(), depth + 1);
       }
-      return '';
     }
-    String statusOf(Map<String, dynamic> m, [int depth = 0]) {
-      if (depth > 4) return '';
-      final own = '${m['status'] ?? ''}'.trim().toLowerCase();
-      if (own.isNotEmpty) return own;
-      for (final k in ['approval', 'sentinel', 'data']) {
-        final nestedAp = m[k];
-        if (nestedAp is Map) {
-          final found = statusOf(nestedAp.cast<String, dynamic>(), depth + 1);
-          if (found.isNotEmpty) return found;
-        }
-      }
-      return '';
-    }
-    final hint = idOf(payload).isNotEmpty ? idOf(payload) : idOf(ev);
-    final statusText = statusOf(payload).isNotEmpty ? statusOf(payload) : statusOf(ev);
+
+    collectBound(payload);
+    if (bound.isEmpty) collectBound(ev);
+    final boundIds = bound.map((b) => b.id).toSet();
+    final boundConflict = boundIds.length > 1;
+    final hint = boundConflict ? '' : (bound.isEmpty ? '' : bound.first.id);
+    // 同 id 多 status:非终态优先(fail-closed 不假终态清待批)。
+    const terminalSet0 = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
+    final boundStatuses = [for (final b in bound) if (b.id == hint && b.status.isNotEmpty) b.status];
+    final statusText = boundConflict
+        ? ''
+        : boundStatuses.isEmpty
+            ? ''
+            : boundStatuses.firstWhere((s) => !terminalSet0.contains(s), orElse: () => boundStatuses.first);
     const terminalStatus = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
     final tokens = low.split(RegExp(r'[._\-/ ]+')).toSet();
     final isTerminalApproval = (low.contains('approval') || low.contains('permission') || low.contains('review')) &&
         (terminalStatus.contains(statusText) || (tokens.intersection(terminalStatus).isNotEmpty && !tokens.contains('not')));
-    if (isTerminalApproval) {
+    if (boundConflict && approvalish) {
+      // 多子对象多 id 冲突:不拼凑终态/待批,未知待批 fail-closed。
+      approvalSignal = true;
+      unknownApproval = true;
+    } else if (isTerminalApproval) {
       if (hint.isNotEmpty) {
         decidedApprovalIds.add(hint); // 墓碑:乱序/重放 pending 不复活
         pendingApprovalIds.remove(hint);
@@ -325,27 +331,31 @@ String? firstMuseApprovalId(String? approvalJson) {
   if (approvalJson == null || approvalJson.trim().isEmpty) return null;
   try {
     final v = jsonDecode(approvalJson);
-    String? walk(Object? node, int depth) {
+    String? walk(Object? node, int depth, {bool approvalContext = false}) {
       if (depth > 6) return null;
       if (node is Map) {
         final status = '${node['status'] ?? ''}'.trim().toLowerCase();
         const terminal = {'resolved', 'approved', 'dismissed', 'expired', 'cancelled', 'completed', 'denied'};
         // 终态节点整棵跳过:其嵌套子项不得复活为待审批(墓碑)。
         if (terminal.contains(status)) return null;
-        // 只认 approval 上下文 id,session/user 对象 id 不算待审批;
-        // 通用 id 须 pending 类 status,running 等不算待审批。
+        // 只认 approval 上下文 id,session/user 对象通用 id 不算
+        // 待审批(通用砖):generic id 须在 approvals/items 等
+        // 审批上下文或根节点,且同节点 pending 类 status 绑定;
+        // 父 status 不与子 id 跨对象拼凑。
         final explicit = node['approval_id'] ?? node['approvalId'];
-        final generic = node.containsKey('status') ? node['id'] : null;
+        final generic = (approvalContext || depth == 0) && node.containsKey('status') ? node['id'] : null;
         final idRaw = explicit ?? (const {'pending','waiting','waiting_approval','requires_action','open','created',''}.contains(status) ? generic : null);
         final id = idRaw is num ? '$idRaw' : idRaw;
         if (id is String && id.trim().isNotEmpty) return id.trim();
-        for (final child in node.values) {
-          final found = walk(child, depth + 1);
+        for (final e in node.entries) {
+          final ctx = approvalContext ||
+              const {'approvals','pending_approvals','pending','items','approval','sentinel'}.contains('${e.key}');
+          final found = walk(e.value, depth + 1, approvalContext: ctx);
           if (found != null) return found;
         }
       } else if (node is List) {
         for (final child in node) {
-          final found = walk(child, depth + 1);
+          final found = walk(child, depth + 1, approvalContext: approvalContext);
           if (found != null) return found;
         }
       }

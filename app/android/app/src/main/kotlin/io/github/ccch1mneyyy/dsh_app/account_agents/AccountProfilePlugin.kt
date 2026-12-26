@@ -40,6 +40,25 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+// OAuth IdP 精确主机:只认精确主机,子域一律不通配
+// (evil.accounts.google.com 之类拒绝);login.live.com/
+// login.microsoft.com/idmsa.apple.com 为微软/苹果 OAuth
+// 重定向精确主机,仅登录面放行,DOM 面不放行。Auth0 自定义
+// 域 auth.openai.com、api.manus.im 同样只认精确主机。
+private val IDP_EXACT_HOSTS = setOf(
+    "accounts.google.com", "login.microsoftonline.com", "appleid.apple.com",
+    "login.live.com", "login.microsoft.com", "idmsa.apple.com",
+)
+private val AUTH_EXACT_HOSTS = IDP_EXACT_HOSTS + setOf("auth.openai.com", "api.manus.im")
+
+/** 主机白名单判定:精确主机集只认精确;其余渠道域认精确或子域。 */
+private fun hostAllowed(host: String, allowedHosts: List<String>, includeIdp: Boolean): Boolean {
+    val h = host.lowercase()
+    if (h in AUTH_EXACT_HOSTS) return h in allowedHosts || (includeIdp && h in IDP_EXACT_HOSTS)
+    if (AUTH_EXACT_HOSTS.any { h.endsWith(".$it") }) return false
+    return allowedHosts.any { h == it || h.endsWith(".$it") }
+}
+
 /**
  * ProfileStore 桥+登录面(期1b 接线):原生 PlatformView WebView
  * 经 WebViewCompat.setProfile 绑定每账号独占 profile,弹窗同
@@ -227,8 +246,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val accountId = call.argument<String>("accountId") ?: ""
                 val profileId = call.argument<String>("profileId") ?: ""
                 val epoch = (call.argument<Number>("gateEpoch"))?.toLong() ?: -1L
+                val origin = call.argument<String>("origin")
                 result.success(
-                    WebViewScopeRegistry.destroyMatching(kind, channel, accountId, profileId, epoch),
+                    WebViewScopeRegistry.destroyMatching(kind, channel, accountId, profileId, epoch, origin),
                 )
             }
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
@@ -1179,106 +1199,209 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         // denied/expired 不良性(权限拒/会话过期须停);loading/ack 良性。
         val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","dismissed","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","loading","loaded","ack","acknowledged","heartbeat","connected","connecting","reconnecting","syncing","fetching","typing","received","seen","unread","draft","online","normal","default","alive","ping","pong","subscribed","trial","")
         fun norm(v: Any?): String = v.toString().trim().lowercase().replace(Regex("[_\\-]+"), " ").replace(Regex("\\s+"), " ")
+        // 与 Dart 同表:数值良性码 0/1/10000/2xx(Number 型 200.5
+        // 按 Dart _benignValue 区间判良性);字符串数字须整数形态。
         fun benignNumber(d: Double): Boolean =
-            d == Math.floor(d) && (d == 0.0 || d == 1.0 || d == 10000.0 || d in 200.0..299.0)
-        fun benignValue(v: Any?): Boolean {
+            d == 0.0 || d == 1.0 || d == 10000.0 || (d >= 200.0 && d < 300.0)
+        // 结构分类总工作量预算+深度双帽(与 Dart 8192/12 同表):
+        // success/type/wrapper 嵌套重入耗尽预算 fail-closed 判协议。
+        var budget = 8192
+        fun spend(): Boolean = --budget >= 0
+        fun benignValue(v: Any?, depth: Int = 0): Boolean {
+            if (depth > 12 || !spend()) return false
             if (v == null || v == org.json.JSONObject.NULL) return true
+            // bool 与 Dart 同判:false 非良性(error:false 触发同级
+            // message 扫描,不掩盖验证码);type:false 由 type 分支单放。
             if (v is Boolean) return v
+            if (v is org.json.JSONArray) {
+                if (v.length() > 512) return false
+                for (i in 0 until v.length()) if (!benignValue(v.opt(i), depth + 1)) return false
+                return true
+            }
+            if (v is org.json.JSONObject) return v.length() == 0
             if (v is Number) return benignNumber(v.toDouble())
             val t = norm(v)
-            // 数字串与数值同判:"200.0"/"429.0" 按整数码。
             val d = t.toDoubleOrNull()
             if (d != null && d == Math.floor(d)) return benignNumber(d)
             return t in benign
         }
-        // success/ok 专用:0/"0"/false/"false" 是失败不是成功码,
-        // 不得借 benignValue 的 code 0 白名单假成功。
-        fun successBenign(v: Any?): Boolean = when (v) {
-            null, org.json.JSONObject.NULL -> true
-            is Boolean -> v
-            is Number -> { val d = v.toDouble(); d == Math.floor(d) && (d == 1.0 || d in 200.0..299.0) }
-            // 字符串数字与数值同判:"200"/"201" 等 2xx 良性
-            // (与 Dart 侧同步);0/"0"/false/"false" 仍判失败。
-            else -> {
-                val t = norm(v)
-                val d = t.toDoubleOrNull()
-                if (d != null && d == Math.floor(d)) d == 1.0 || d in 200.0..299.0
-                else t in setOf("","true","1","ok","success","successful","yes")
+        // success/ok 专用:0/"0"/false/"false" 是失败不是成功码;
+        // 数值须整数(200.5 非良性,与 Dart 同表);数组非空全良性,
+        // 对象非空且内层无结构错误(successCheck 带副作用收集)。
+        fun successBenignPure(v: Any?, depth: Int = 0): Boolean {
+            if (depth > 12 || !spend()) return false
+            return when (v) {
+                null, org.json.JSONObject.NULL -> true
+                is Boolean -> v
+                is Number -> { val d = v.toDouble(); d == Math.floor(d) && (d == 1.0 || (d >= 200.0 && d < 300.0)) }
+                is org.json.JSONArray ->
+                    v.length() in 1..512 && (0 until v.length()).all { successBenignPure(v.opt(it), depth + 1) }
+                is org.json.JSONObject -> v.length() > 0
+                else -> {
+                    val t = norm(v)
+                    val d = t.toDoubleOrNull()
+                    if (d != null && d == Math.floor(d)) d == 1.0 || (d >= 200.0 && d < 300.0)
+                    else t in setOf("", "true", "1", "ok", "success", "successful", "yes")
+                }
             }
         }
         fun hintOf(root: Any?): String {
-            val parts = mutableListOf<String>(); var has = false
-            // error:false/errors:false(含字符串 "false")判良性无错误,与 Dart 同步。
-            val errBenign = setOf("","ok","success","none","null","true","false","0","1","200","201","202","204","loading","ack","acknowledged")
-            val msgKeys = setOf("message","detail","reason","name","msg")
-            val typeKeys = setOf("type","errorType","error_type","kind","error_kind","errorKind","category")
-            val wrapperKeys = listOf("error","errors","data","result","payload","response","body","detail","details","cause","credits","freeQuota","free_quota","err","exception","error_info","errorInfo","error_detail","errorDetail","fault","failure","problem","meta","items","list","value","records","info","extra","nested","inner")
-            // msgOnly 第二遍:已有结构错误时才收 message 类字段定类
-            // (200 {code:403,message:captcha} 不漏验证码);无结构
-            // 错误时 message 是正文/提示词回显,不扫防误停。
+            val parts = mutableListOf<String>(); var has = false; var errorEvents = 0
+            fun mark(part: String? = null) {
+                has = true; errorEvents++
+                if (!part.isNullOrEmpty()) parts.add(part)
+            }
+            // error:false(bool)本身不标错但触发同级扫描;字符串
+            // "false" 非良性(与 Dart errBenign 同表,不含 false)。
+            val errBenign = setOf("", "ok", "success", "none", "null", "true", "0", "1", "200", "201", "202", "204", "loading", "ack", "acknowledged")
+            val msgKeys = setOf("message", "detail", "reason", "name", "msg")
+            val typeKeys = setOf("type", "errorType", "error_type", "error_kind", "errorKind")
+            val wrapperKeys = listOf("error", "errors", "data", "result", "payload", "response", "body", "detail", "details", "cause", "credits", "freeQuota", "free_quota", "err", "exception", "error_info", "errorInfo", "error_detail", "errorDetail", "fault", "failure", "problem", "meta", "items", "list", "value", "records", "info", "extra", "nested", "inner")
+            val errorishKeys = setOf("error", "errors", "cause", "err", "exception", "error_info", "errorInfo", "error_detail", "errorDetail", "fault", "failure", "problem")
+            val codeKeys = listOf("code", "error_code", "errorCode", "err_code", "ret_code", "retcode", "errno", "status_code", "statusCode", "http_status", "http_code", "status", "state", "errmsg", "error_message", "errorMessage", "error_description", "error_msg", "errorMsg", "err_msg", "errMsg")
+            fun typeErr(x: Any?, d: Int = 0): Boolean {
+                if (d > 12 || !spend()) return true
+                if (x == null || x == org.json.JSONObject.NULL || x == false) return false
+                if (x == true) return true
+                if (x is org.json.JSONArray) {
+                    if (x.length() > 512) return true
+                    for (i in 0 until x.length()) if (typeErr(x.opt(i), d + 1)) return true
+                    return false
+                }
+                if (x is org.json.JSONObject) {
+                    if (x.length() == 0) return false
+                    return listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode")
+                        .any { x.has(it) && !benignValue(x.opt(it), d + 1) } ||
+                        (x.has("success") && !successBenignPure(x.opt("success"), d + 1)) ||
+                        (x.has("ok") && !successBenignPure(x.opt("ok"), d + 1)) ||
+                        errorishKeys.any { x.has(it) && !benignValue(x.opt(it), d + 1) } ||
+                        typeKeys.any { x.has(it) && typeErr(x.opt(it), d + 1) }
+                }
+                if (x is Number) {
+                    val dv = x.toDouble()
+                    // 非整数数值(type:429.5)不是良性 type,协议错误。
+                    if (dv != Math.floor(dv)) return true
+                    return !benignNumber(dv)
+                }
+                val raw = x.toString().trim()
+                val dv = raw.toDoubleOrNull()
+                if (dv != null) {
+                    if (dv != Math.floor(dv)) return true
+                    return !benignNumber(dv)
+                }
+                val t = raw.lowercase().replace(Regex("[^a-z]+"), " ")
+                val toks = t.split(" ").filter { it.isNotEmpty() }.toSet()
+                return toks.intersect(setOf("error", "fail", "failed", "failure", "rate", "captcha", "banned", "quota", "unauth", "risk", "suspend", "suspended", "forbidden", "expired", "limit", "disabled", "auth", "denied", "waf", "blocked", "challenge", "permission", "verification", "verify", "human", "firewall", "cloudflare", "invalid", "exceeded", "exhausted", "insufficient", "overloaded", "throttle", "throttled", "spam", "abuse", "fraud", "locked", "revoked", "unauthorized", "unauthenticated", "authentication", "maintenance", "unavailable", "timeout", "malformed")).isNotEmpty() ||
+                    t.contains("rate limit") || t.contains("risk control") ||
+                    t.contains("needs auth") || t.contains("login required") ||
+                    t.contains("login wall") || t.contains("security check") ||
+                    t.contains("invalid token") || t.contains("token expired") ||
+                    t.contains("session expired")
+            }
+            var successCheck: (Any?, Int) -> Boolean = { _, _ -> false }
+            // msgOnly 第二遍:已有结构错误时才收 message 类字段定类;
+            // 同级错误证据(siblingErr)第一遍即放行 message 扫描。
             fun add(v: Any?, errCtx: Boolean, depth: Int, statusField: Boolean = false, msgOnly: Boolean = false, typeField: Boolean = false) {
-                // type/kind:字符串词界过滤(良性 type 不停),数值/数字串
-                // 按 code 定类(type:429 与 type:"429" 同判),数组/对象
-                // 标量包装递归逐项过滤,不整串误杀/漏检。
+                if (depth > 12 || !spend()) { if (!msgOnly) mark("protocol depth"); return }
                 if (typeField) {
                     when (v) {
-                        null, org.json.JSONObject.NULL -> return
-                        // type/kind:false 良性无错误,不标 has。
-                        is Boolean -> { if (v) add(v, true, depth + 1); return }
-                        is org.json.JSONArray -> { for (i in 0 until v.length()) add(v.opt(i), true, depth + 1, typeField = true); return }
+                        null, org.json.JSONObject.NULL, false -> return
+                        is org.json.JSONArray -> { for (i in 0 until minOf(v.length(), 512)) add(v.opt(i), true, depth + 1, typeField = true); if (v.length() > 512) mark("protocol breadth"); return }
                         is org.json.JSONObject -> { add(v, true, depth + 1); return }
-                        is Number -> { add(v, true, depth + 1); return }
                         else -> {
-                            val raw = v.toString().trim()
-                            if (raw.toDoubleOrNull()?.let { it == Math.floor(it) } != true) {
-                                val t = raw.lowercase().replace(Regex("[^a-z]+"), " ")
-                                val toks = t.split(" ").filter { it.isNotEmpty() }.toSet()
-                                if (toks.intersect(setOf("error","fail","failed","failure","rate","captcha","banned","quota","unauth","risk","suspend","suspended","forbidden","expired","limit","disabled","auth","denied","waf","blocked","challenge","permission","verification","verify","human","firewall","cloudflare","invalid","exceeded","exhausted","insufficient","overloaded","throttle","throttled","spam","abuse","fraud","locked","revoked","unauthorized","unauthenticated","authentication","maintenance","unavailable","timeout","malformed")).isEmpty() &&
-                                    !t.contains("rate limit") && !t.contains("risk control") &&
-                                    !t.contains("needs auth") && !t.contains("login required") &&
-                                    !t.contains("login wall") && !t.contains("security check") &&
-                                    !t.contains("invalid token") && !t.contains("token expired") &&
-                                    !t.contains("session expired")
-                                ) return
-                            }
-                            add(raw, true, depth + 1); return
+                            if (!typeErr(v, depth)) return
+                            // 非整数数值/数字串只判协议,不冒充 429 定类。
+                            val dv = (v as? Number)?.toDouble() ?: v.toString().trim().toDoubleOrNull()
+                            if (dv != null && dv != Math.floor(dv)) { mark("protocol numeric"); return }
+                            add(v, true, depth + 1); return
                         }
                     }
                 }
-                if (depth > 12) { if (!msgOnly) { has = true; parts.add("protocol depth") }; return }
                 when (v) {
                     null, org.json.JSONObject.NULL -> {}
                     is org.json.JSONObject -> {
+                        // 同级错误证据使 message/detail 进错误上下文;
+                        // error_detail:null 良性不触发(与 Dart 同表)。
+                        val siblingErr = errCtx ||
+                            errorishKeys.any { v.has(it) && !benignValue(v.opt(it), depth) } ||
+                            (v.has("success") && !successBenignPure(v.opt("success"), depth)) ||
+                            (v.has("ok") && !successBenignPure(v.opt("ok"), depth)) ||
+                            listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode")
+                                .any { v.has(it) && !benignValue(v.opt(it), depth) } ||
+                            typeKeys.any { v.has(it) && typeErr(v.opt(it), depth) }
                         if (!msgOnly) {
-                            for (k in listOf("code","error_code","errorCode","err_code","ret_code","retcode","errno","status_code","statusCode","http_status","http_code","status","state","errmsg","error_message","errorMessage","error_description","error_msg","errorMsg","err_msg","errMsg")) {
-                                if (v.has(k)) add(v.opt(k), true, depth + 1, !errCtx && k in setOf("status","state","code","status_code","statusCode"))
+                            for (k in codeKeys) {
+                                if (v.has(k)) add(v.opt(k), true, depth + 1, !errCtx && k in setOf("status", "state", "code", "status_code", "statusCode"))
                             }
                             for (k in typeKeys) if (v.has(k)) add(v.opt(k), true, depth + 1, typeField = true)
-                            for (k in listOf("success","ok")) if (v.has(k)) {
-                                val sv = v.opt(k)
-                                // 空数组/空对象无成功证据 fail-closed(与 Dart 同口径)。
-                                if (sv is org.json.JSONArray && sv.length() > 0 && (0 until sv.length()).all { successBenign(sv.opt(it)) }) Unit
-                                else if (sv is org.json.JSONObject && sv.length() == 0) { has = true; parts.add("success empty") }
-                                else if (sv is org.json.JSONObject || sv is org.json.JSONArray) add(sv, true, depth + 1)
-                                else if (!successBenign(sv)) { has = true; parts.add(norm(sv)) }
+                            for (k in listOf("kind", "category")) {
+                                if (!v.has(k)) continue
+                                val kv = v.opt(k)
+                                val kvNum = (kv as? Number)?.toDouble() ?: kv?.toString()?.trim()?.toDoubleOrNull()
+                                if (!typeErr(kv, depth) && (benignValue(kv, depth) || kvNum == null)) continue
+                                add(kv, true, depth + 1, typeField = true)
                             }
+                            for (k in listOf("success", "ok")) if (v.has(k)) successCheck(v.opt(k), depth + 1)
                         }
                         for (k in msgKeys) {
                             if (!v.has(k)) continue
-                            if (msgOnly || errCtx) add(v.opt(k), true, depth + 1)
+                            if (msgOnly || siblingErr) add(v.opt(k), true, depth + 1)
                         }
                         for (k in wrapperKeys) {
-                            if (v.has(k)) add(v.opt(k), errCtx || k in setOf("error","errors","cause","err","exception","error_info","errorInfo","fault","failure","problem"), depth + 1, msgOnly = msgOnly)
+                            if (v.has(k)) add(v.opt(k), siblingErr || k in errorishKeys, depth + 1, msgOnly = msgOnly)
                         }
                     }
-                    is org.json.JSONArray -> for (i in 0 until v.length()) add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
-                    is Boolean -> if (v && errCtx && !msgOnly) has = true
+                    is org.json.JSONArray -> {
+                        if (v.length() > 512) mark("protocol breadth")
+                        for (i in 0 until minOf(v.length(), 512)) add(v.opt(i), errCtx, depth + 1, msgOnly = msgOnly)
+                    }
+                    is Boolean -> if (v && errCtx && !msgOnly) mark()
                     else -> {
                         if (msgOnly && !errCtx) return
-                        val b = if (statusField) benignValue(v)
-                            else if (errCtx) (norm(v) in errBenign || (v is Number && benignValue(v)))
-                            else benignValue(v)
-                        if (!b) { has = true; parts.add(norm(v)) }
+                        val b = if (statusField) benignValue(v, depth)
+                            else if (errCtx) (norm(v) in errBenign || (v is Number && benignValue(v, depth)))
+                            else benignValue(v, depth)
+                        if (!b) {
+                            // 非整数数值/数字串(code:429.5)只判协议,
+                            // 不经 429 子串冒充限流定类(与 Dart 同表)。
+                            val dv = (v as? Number)?.toDouble() ?: norm(v).toDoubleOrNull()
+                            mark(if (dv != null && dv != Math.floor(dv)) "protocol numeric" else norm(v))
+                        }
+                    }
+                }
+            }
+            // success/ok 带副作用核查:数组逐项、对象按错误上下文
+            // 递归(success:{message:captcha}/success:[false]/
+            // success:[] 均停,不假成功);标量失败带原文定类
+            // (success:429 判限流,success:"captcha" 判验证码)。
+            successCheck = { v, depth ->
+                if (depth > 12 || !spend()) { mark("protocol depth"); false } else
+                when (v) {
+                    null, org.json.JSONObject.NULL -> true
+                    is org.json.JSONArray -> {
+                        if (v.length() == 0 || v.length() > 512) { mark("success empty"); false }
+                        else {
+                            var ok = true
+                            for (i in 0 until v.length()) if (!successCheck(v.opt(i), depth + 1)) ok = false
+                            ok
+                        }
+                    }
+                    is org.json.JSONObject -> {
+                        if (v.length() == 0) { mark("success empty"); false }
+                        else {
+                            val before = errorEvents
+                            add(v, true, depth + 1)
+                            errorEvents == before
+                        }
+                    }
+                    else -> {
+                        if (successBenignPure(v, depth)) true
+                        else {
+                            // 非整数数值不冒充具体码定类。
+                            val dv = (v as? Number)?.toDouble() ?: norm(v).toDoubleOrNull()
+                            mark(if (dv != null && dv != Math.floor(dv)) "protocol numeric" else norm(v))
+                            false
+                        }
                     }
                 }
             }
@@ -1299,11 +1422,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     org.json.JSONTokener(trimmed).nextValue()
                 else -> null
             }
-        } catch (e: Exception) { null }
+        } catch (e: Throwable) { null }
         val hint = when {
             parsed == null -> ""
             parsed == false -> "false"
-            parsed is org.json.JSONObject || parsed is org.json.JSONArray -> hintOf(parsed)
             else -> hintOf(parsed)
         }
         if (status in 200..299) {
@@ -2522,7 +2644,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (bound == null || prompt.isBlank() || prompt.length > 20000 || uri == null ||
             uri.scheme != "https" || uri.userInfo != null || !portOk ||
             host == null || isPrivateHost(host) || !hostsOk ||
-            allowedHosts.none { host == it || host.endsWith(".$it") } ||
+            !hostAllowed(host, allowedHosts, false) ||
             composerSel.isEmpty() || assistantSel.isEmpty()
         ) {
             result.error("PRE_DOM_REQUEST_REJECTED", null, null); return
@@ -2554,12 +2676,17 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val wv = WebView(appContext)
             var uninstallSw: (() -> Unit)? = null
             var scopeKey: String? = null
-            fun finish(value: String?, error: String?) {
-                if (!done.compareAndSet(false, true)) return
-                WebViewScopeRegistry.unregister(scopeKey)
-                try { uninstallSw?.invoke() } catch (_: Exception) { }
-                try { wv.stopLoading(); wv.destroy() } catch (_: Exception) { }
+            val domDestroyed = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun finish(value: String?, error: String?): Boolean {
+                if (!done.compareAndSet(false, true)) return domDestroyed.get()
+                var ok = true
+                try { uninstallSw?.invoke() } catch (_: Exception) { ok = false }
+                try { wv.stopLoading(); wv.destroy(); domDestroyed.set(true) } catch (_: Exception) { ok = false }
+                if (ok && domDestroyed.get()) WebViewScopeRegistry.markDestroyed(
+                    scopeKey, if (bound.second.channel == "custom") originOf(loginUrl) else null,
+                ) else WebViewScopeRegistry.unregister(scopeKey)
                 if (error != null) result.error(error, error, domPartial.take(20000)) else result.success(value ?: "")
+                return ok && domDestroyed.get()
             }
             try {
                 WebViewCompat.setProfile(wv, profileId)
@@ -2592,7 +2719,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val h = u.host?.lowercase() ?: return false
                 return u.scheme == "https" && u.userInfo == null &&
                     (u.port == -1 || u.port == 443) && !isPrivateHost(h) &&
-                    allowedHosts.any { h == it || h.endsWith(".$it") }
+                    hostAllowed(h, allowedHosts, false)
             }
             // WS/fetch/SW 逃拦截守卫:document-start 全 frame 注入+
             // SW 客户端同门同白名单;不支持注入的 WebView fail-closed。
@@ -2615,11 +2742,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 WebViewScopeRegistry.Entry(
                     "dom", bound.second.channel,
                     call.argument<String>("accountId") ?: "", profileId, gate.epoch,
+                    origin = if (bound.second.channel == "custom") originOf(loginUrl) else null,
                 ) {
-                    if (done.get()) true else {
+                    if (done.get()) domDestroyed.get() else
                         finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
-                        true
-                    }
                 },
             )
             wv.webViewClient = object : WebViewClient() {
@@ -2666,40 +2792,103 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // position:fixed 跳过 overflow 裁剪(固定定位逃出普通
             // 祖先裁剪),不误判;其余祖先样式检查照常。
             val domHelpers = """
+                  function alphaOf(color){var m=String(color||'').match(/rgba?\(([^)]+)\)/);if(!m)return 1;var parts=m[1].split(',');if(parts.length<4)return 1;var a=parseFloat(parts[3]);return isNaN(a)?1:a;}
+                  function maskFullyTransparent(st){
+                    var img=((st.maskImage||st.webkitMaskImage||'')+'').toLowerCase();
+                    if(!img||img==='none')return false;
+                    var size=((st.maskSize||st.webkitMaskSize||'')+'').toLowerCase();
+                    if(size==='0px'||size==='0%'||size==='0px 0px'||size==='0% 0%')return true;
+                    if(img.indexOf('gradient')<0)return false;
+                    var stops=img.match(/transparent|rgba\([^)]+\)|#[0-9a-f]{3,8}/g);
+                    if(!stops||!stops.length)return false;
+                    for(var i=0;i<stops.length;i++){
+                      var s=stops[i];
+                      if(s==='transparent')continue;
+                      if(s.indexOf('rgba')===0){if(alphaOf(s)===0)continue;return false;}
+                      if(s.length===9&&s.slice(7)==='00')continue;
+                      if(s.length===5&&s.charAt(4)==='0')continue;
+                      return false;
+                    }
+                    return true;
+                  }
+                  function clipFully(st,r){
+                    var clip=((st.clipPath||st.webkitClipPath||'')+'').toLowerCase();
+                    var im=clip.match(/inset\(\s*([^)]+)\)/);
+                    if(im){
+                      var toks=im[1].replace(/\s+round[\s\S]*/,'').trim().split(/\s+/);
+                      var vals=toks.map(function(tok){
+                        var v=parseFloat(tok);
+                        if(isNaN(v))return 0;
+                        return tok.indexOf('%')>=0?v:null;
+                      });
+                      var px=toks.map(function(tok){var v=parseFloat(tok);return isNaN(v)?0:v;});
+                      var t=vals[0],rt=vals.length>1?vals[1]:t,b=vals.length>2?vals[2]:t,l=vals.length>3?vals[3]:rt;
+                      var tp=px[0],rp=px.length>1?px[1]:tp,bp=px.length>2?px[2]:tp,lp=px.length>3?px[3]:rp;
+                      var tPx=t===null?tp:t*r.height/100,bPx=b===null?bp:b*r.height/100;
+                      var lPx=l===null?lp:l*r.width/100,rPx=rt===null?rp:rt*r.width/100;
+                      if(tPx+bPx>=r.height||lPx+rPx>=r.width)return true;
+                    }
+                    if(/circle\(\s*0(px|%)?[\s)]/.test(clip))return true;
+                    if(/ellipse\(\s*0(px|%)?\s/.test(clip))return true;
+                    var pm=clip.match(/polygon\(([^)]+)\)/);
+                    if(pm){
+                      var nums=pm[1].match(/-?[0-9.]+/g);
+                      if(nums&&nums.length>=4){
+                        var xs=[],ys=[];
+                        for(var i=0;i+1<nums.length;i+=2){xs.push(parseFloat(nums[i]));ys.push(parseFloat(nums[i+1]));}
+                        if(Math.max.apply(null,xs)<=Math.min.apply(null,xs)||Math.max.apply(null,ys)<=Math.min.apply(null,ys))return true;
+                      }
+                    }
+                    var rm=clip.match(/rect\(\s*([0-9.]+)px[ ,]+([0-9.]+)px[ ,]+([0-9.]+)px[ ,]+([0-9.]+)px\s*\)/);
+                    if(rm&&(parseFloat(rm[2])<=parseFloat(rm[4])||parseFloat(rm[3])<=parseFloat(rm[1])))return true;
+                    var legacy=((st.clip||'')+'').toLowerCase();
+                    var lm=legacy.match(/rect\(\s*([0-9.]+)px[ ,]+([0-9.]+)px[ ,]+([0-9.]+)px[ ,]+([0-9.]+)px\s*\)/);
+                    if(lm&&(parseFloat(lm[2])<=parseFloat(lm[4])||parseFloat(lm[3])<=parseFloat(lm[1])))return true;
+                    return false;
+                  }
                   function shown(e){try{
                     if(!e)return false;
-                    var win=(e.ownerDocument&&e.ownerDocument.defaultView)||window;
                     var r0=e.getBoundingClientRect();
                     if(r0.width<=0||r0.height<=0)return false;
-                    if(r0.right<=0||r0.bottom<=0||r0.left>=win.innerWidth||r0.top>=win.innerHeight)return false;
-                    var r={left:r0.left,right:r0.right,top:r0.top,bottom:r0.bottom};
-                    var fixed=false;
-                    try{fixed=win.getComputedStyle(e).position==='fixed';}catch(x){}
-                    var opacity=1,node=e,guard=0;
+                    var r={left:r0.left,right:r0.right,top:r0.top,bottom:r0.bottom,width:r0.width,height:r0.height};
+                    var epos='';
+                    try{epos=((e.ownerDocument&&e.ownerDocument.defaultView)||window).getComputedStyle(e).position||'';}catch(x){}
+                    var opacity=1,node=e,guard=0,reachedRoot=false;
                     while(node&&guard++<300){
                       var nwin=(node.ownerDocument&&node.ownerDocument.defaultView)||window;
                       var st=nwin.getComputedStyle(node);
-                      if(node.hidden===true)return false;
+                      if(node.hidden===true||node.inert===true)return false;
                       if(node.getAttribute&&(node.getAttribute('hidden')!==null||node.getAttribute('aria-hidden')==='true'))return false;
-                      if(st.display==='none'||st.visibility==='hidden'||st.visibility==='collapse')return false;
+                      if(st.display==='none'||st.visibility==='hidden'||st.visibility==='collapse'||st.contentVisibility==='hidden')return false;
                       var op=parseFloat(st.opacity||'1');
-                      if(!isNaN(op)){opacity*=op;if(opacity===0)return false;}
-                      var clip=((st.clipPath||st.webkitClipPath||'')+'').toLowerCase();
-                      var im=clip.match(/inset\(\s*([0-9.]+)%(?:\s+([0-9.]+)%)?(?:\s+([0-9.]+)%)?(?:\s+([0-9.]+)%)?\s*(?:round[^)]*)?\)/);
-                      if(im){
-                        var t=parseFloat(im[1]),rt=im[2]===undefined?t:parseFloat(im[2]);
-                        var b=im[3]===undefined?t:parseFloat(im[3]),l=im[4]===undefined?rt:parseFloat(im[4]);
-                        if(t+b>=100||l+rt>=100)return false;
+                      if(!isNaN(op)){opacity*=op;if(opacity<=0.02)return false;}
+                      var fm=((st.filter||'')+'').toLowerCase().match(/opacity\(\s*([0-9.]+)(%?)\s*\)/);
+                      if(fm){var fv=parseFloat(fm[1]);if(fm[2]==='%')fv/=100;if(fv<=0.02)return false;}
+                      if(maskFullyTransparent(st))return false;
+                      if(clipFully(st,r))return false;
+                      if(node===e){
+                        if(epos==='fixed'&&(r.right<=0||r.bottom<=0||r.left>=nwin.innerWidth||r.top>=nwin.innerHeight))return false;
+                        if((epos==='absolute'||epos==='fixed')&&(r.right<=0||r.bottom<=0))return false;
                       }
-                      if(node!==e&&!fixed){
+                      if(node!==e){
                         var ox=st.overflowX||'',oy=st.overflowY||'';
-                        if(ox==='hidden'||ox==='auto'||ox==='scroll'||ox==='clip'||
-                           oy==='hidden'||oy==='auto'||oy==='scroll'||oy==='clip'){
+                        var clipX=(ox==='hidden'||ox==='clip'),clipY=(oy==='hidden'||oy==='clip');
+                        if(epos==='fixed'){
+                          var cb=(st.transform&&st.transform!=='none')||(st.filter&&st.filter!=='none')||
+                            (st.perspective&&st.perspective!=='none')||/transform|filter|perspective/.test(st.willChange||'')||
+                            /paint|layout|strict|content/.test(st.contain||'');
+                          if(!cb){clipX=false;clipY=false;}
+                        }
+                        if(clipX||clipY){
                           var cr=node.getBoundingClientRect();
-                          if(r.right<=cr.left||r.left>=cr.right||r.bottom<=cr.top||r.top>=cr.bottom)return false;
+                          if(clipX&&(r.right<=cr.left||r.left>=cr.right))return false;
+                          if(clipY&&(r.bottom<=cr.top||r.top>=cr.bottom))return false;
                         }
                       }
-                      var parent=node.parentElement||null;
+                      if(node.assignedSlot===null&&node.parentElement&&node.parentElement.shadowRoot)return false;
+                      var parent=null;
+                      try{parent=node.assignedSlot||null;}catch(x){}
+                      if(!parent)parent=node.parentElement||null;
                       if(!parent){
                         var root=null;
                         try{root=node.getRootNode?node.getRootNode():null;}catch(x){}
@@ -2709,46 +2898,118 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                           try{fe=node.ownerDocument&&node.ownerDocument.defaultView?node.ownerDocument.defaultView.frameElement:null;}catch(x){}
                           if(fe){
                             var fr=fe.getBoundingClientRect();
-                            r={left:r.left+fr.left,right:r.right+fr.left,top:r.top+fr.top,bottom:r.bottom+fr.top};
-                            var pwin=(fe.ownerDocument&&fe.ownerDocument.defaultView)||window;
-                            if(r.right<=0||r.bottom<=0||r.left>=pwin.innerWidth||r.top>=pwin.innerHeight)return false;
+                            r={left:r.left+fr.left,right:r.right+fr.left,top:r.top+fr.top,bottom:r.bottom+fr.top,width:r.width,height:r.height};
                             parent=fe;
-                          }
+                          }else{reachedRoot=true;}
                         }
                       }
                       node=parent;
                     }
-                    return true;
+                    if(node)return false;
+                    return reachedRoot;
                   }catch(x){return false;}}
-                  function docs(d,acc,dep){dep=dep||0;if(dep>2||acc.length>8)return acc;acc.push(d);var f=d.querySelectorAll('iframe');for(var i=0;i<f.length&&acc.length<8;i++){try{var cd=f[i].contentDocument;if(cd&&cd.location&&cd.location.origin===location.origin&&shown(f[i]))docs(cd,acc,dep+1);}catch(e){}}var all=d.querySelectorAll('*');for(var i=0;i<all.length&&i<3000&&acc.length<8;i++){if(all[i].shadowRoot)acc.push(all[i].shadowRoot);}return acc;}
-                  function allShown(sels){var ds=docs(document,[]);var out=[];for(var i=0;i<sels.length;i++){for(var j=0;j<ds.length;j++){var els=ds[j].querySelectorAll(sels[i]);for(var k=0;k<els.length;k++){if(shown(els[k]))out.push(els[k]);}}}return out;}
+                  function docs(d,acc,dep){
+                    dep=dep||0;
+                    if(dep>3||acc.length>16)return acc;
+                    if(acc.indexOf(d)<0)acc.push(d);
+                    var f=[];
+                    try{f=d.querySelectorAll('iframe');}catch(e){}
+                    for(var i=0;i<f.length&&acc.length<16;i++){
+                      try{
+                        var cd=f[i].contentDocument;
+                        if(cd&&cd.location&&cd.location.origin===location.origin&&shown(f[i]))docs(cd,acc,dep+1);
+                      }catch(e){}
+                    }
+                    var all=[];
+                    try{all=d.querySelectorAll('*');}catch(e){}
+                    for(var j=0;j<all.length&&j<3000&&acc.length<16;j++){
+                      if(all[j].shadowRoot&&acc.indexOf(all[j].shadowRoot)<0){
+                        acc.push(all[j].shadowRoot);
+                        docs(all[j].shadowRoot,acc,dep+1);
+                      }
+                    }
+                    return acc;
+                  }
+                  function allShown(sels){
+                    var ds=docs(document,[]),out=[];
+                    for(var i=0;i<sels.length;i++){
+                      for(var j=0;j<ds.length;j++){
+                        var els=[];
+                        try{els=ds[j].querySelectorAll(sels[i]);}catch(e){}
+                        for(var k=0;k<els.length;k++){
+                          if(out.indexOf(els[k])<0&&shown(els[k]))out.push(els[k]);
+                        }
+                      }
+                    }
+                    return out;
+                  }
                   function first(sels){var a=allShown(sels);return a.length?a[0]:null;}
                   function firstEnabled(sels){var a=allShown(sels);for(var i=0;i<a.length;i++){if(!a[i].disabled&&a[i].getAttribute('aria-disabled')!=='true')return a[i];}return null;}
+                  function domId(e){
+                    try{
+                      if(!window.__dshDomIds){
+                        Object.defineProperty(window,'__dshDomIds',{value:new WeakMap(),writable:false,configurable:false});
+                      }
+                      var m=window.__dshDomIds;
+                      if(!m.has(e)){
+                        var n=(m.get(window)||0)+1;
+                        m.set(window,n);
+                        m.set(e,'d'+n);
+                      }
+                      return m.get(e);
+                    }catch(x){return '';}
+                  }
                   function captchaShown(){
-                    var els=allShown(['iframe[src*="captcha"]','iframe[src*="challenge"]','[class*="captcha"]','[id*="captcha"]','[class*="turnstile"]','[class*="hcaptcha"]','[class*="recaptcha"]']);
+                    var sels=['iframe[src*="captcha"]','iframe[src*="challenge"]','iframe[src*="arkoselabs"]',
+                      'iframe[src*="funcaptcha"]','iframe[src*="geetest"]','iframe[src*="hcaptcha"]',
+                      'iframe[src*="recaptcha"]','iframe[src*="turnstile"]',
+                      '[class*="captcha"]','[id*="captcha"]','[class*="turnstile"]','[class*="hcaptcha"]',
+                      '[class*="recaptcha"]','[class*="arkose"]','[id*="arkose"]','[class*="funcaptcha"]',
+                      '[class*="geetest"]','[id*="geetest"]','.cf-turnstile','.g-recaptcha','.h-captcha'];
+                    var els=allShown(sels);
                     for(var i=0;i<els.length;i++){
                       var e=els[i],r=e.getBoundingClientRect();
+                      var cls=((e.className&&e.className.baseVal!==undefined?e.className.baseVal:e.className)||'')+' '+(e.id||'');
+                      if(/grecaptcha-badge|turnstile.*badge|captcha.*badge/i.test(cls))continue;
                       if(r.width<40||r.height<20)continue;
-                      if((e.tagName||'').toLowerCase()==='iframe')return true;
-                      if(e.querySelector&&e.querySelector('iframe,input,button'))return true;
-                      if(/验证|verify|human/i.test(e.innerText||e.textContent||''))return true;
+                      var tag=(e.tagName||'').toLowerCase();
+                      if(tag==='iframe')return true;
+                      if(e.querySelector&&e.querySelector('iframe,input,button,[class*="slider"],[class*="geetest"]'))return true;
+                      if(/验证|verify|human|滑块|拖动|drag|slide/i.test(e.innerText||e.textContent||''))return true;
+                    }
+                    var alerts=allShown(['[role="alert"]','[role="dialog"]','[aria-modal="true"]']);
+                    for(var j=0;j<alerts.length;j++){
+                      if(/verify you are human|complete the captcha|滑块验证|人机验证|拖动滑块|drag the slider/i.test(alerts[j].innerText||''))return true;
                     }
                     return false;
                   }
                   function loginModalShown(hasComposer){
                     var dialogs=allShown(['[role="dialog"]','[aria-modal="true"]']);
-                    var dialogLogin=dialogs.some(function(e){return /log in|sign in|登录|登入|password|密码/i.test(e.innerText||'');});
+                    var loginText=/log in|sign in|sign up|create account|continue with (google|apple|microsoft|facebook)|continue as guest|guest mode|sso|single sign|登录|登入|注册|游客|访客|单点登录|password|密码/i;
+                    var dialogLogin=dialogs.some(function(e){return loginText.test(e.innerText||'');});
                     var pw=allShown(['input[type="password"]']);
                     if(pw.length){
                       if(!hasComposer)return true;
                       for(var i=0;i<pw.length;i++){
                         if(pw[i].closest&&pw[i].closest('[role="dialog"],[aria-modal="true"]'))return true;
                         for(var j=0;j<dialogs.length;j++){if(dialogs[j].contains&&dialogs[j].contains(pw[i]))return true;}
+                        var form=pw[i].closest?pw[i].closest('form'):null;
+                        if(form&&loginText.test(form.innerText||''))return true;
                       }
                       if(dialogLogin)return true;
                       return false;
                     }
                     return dialogLogin;
+                  }
+                  function loginCtaShown(){
+                    var els=allShown(['a','button','[role="button"]','h1','h2']);
+                    for(var i=0;i<els.length&&i<200;i++){
+                      var t=((els[i].innerText||els[i].textContent||'')+'').trim();
+                      if(t.length>80)continue;
+                      var ctas=['log in','sign in','sign up','create account','continue as guest','continue with google','continue with apple','continue with microsoft','continue with facebook','登录','登入','注册','游客登录','访客登录'];
+                      if(ctas.indexOf(t.toLowerCase())>=0)return true;
+                    }
+                    return false;
                   }
             """.trimIndent()
             val probeJs = """
@@ -2756,20 +3017,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var comp=${jsArray(composerSel)}, asst=${jsArray(assistantSel)}, stop=${jsArray(stopSel)};
                   $domHelpers
                   var compEl=first(comp);
-                  var texts=[],truncated=false;
+                  var texts=[],items=[],truncated=false;
                   for(var i=0;i<asst.length;i++){var els=allShown([asst[i]]);
-                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){if(t.length>=24000)truncated=true;texts.push(t.slice(0,24000));}}if(texts.length)break;}
+                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){if(t.length>=24000)truncated=true;var tt=t.slice(0,24000);texts.push(tt);items.push({id:domId(els[j]),text:tt});}}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   var alerts=allShown(['[role="alert"]','[role="banner"]']);
                   var alertText=alerts.map(function(e){return e.innerText||'';}).join(' ');
                   var loginModal=loginModalShown(!!compEl);
-                  return JSON.stringify({composer:!!compEl,texts:texts.slice(-30),truncated:truncated,
+                  return JSON.stringify({composer:!!compEl,texts:texts.slice(-30),items:items.slice(-30),truncated:truncated,
                     stopping:!!first(stop),
                     captcha:captchaShown(),
                     loginModal:loginModal,ready:document.readyState,
                     rateLimited:/rate limit|too many requests|请求过于频繁/i.test(alertText)||(!compEl&&/rate limit|too many requests|请求过于频繁/i.test(body.slice(0,1000))),
                     banned:/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(alertText)||(!compEl&&/account (has been )?(suspended|disabled|banned)|账号已被封|账号已停用/i.test(body.slice(0,1000))),
-                    loginWall:loginModal||(/log in|sign in|登录|登入/i.test(body.slice(0,2000))&&!compEl)});
+                    loginWall:loginModal||(!compEl&&loginCtaShown())});
                 })()
             """.trimIndent()
             val fillJs = """
@@ -2799,8 +3060,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 })()
             """.trimIndent()
             var baseline = listOf<String>()
+            var baselineItems = mapOf<String, String>()
             var baselineStable = 0
             var lastBaseline = listOf<String>()
+            var lastBaselineItems = mapOf<String, String>()
             var phase = 0 // 0 等 composer,1 等回复
             var stable = 0
             var sawStopping = false
@@ -2844,14 +3107,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         baseline = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                         }
+                        val itemArr = json.optJSONArray("items")
+                        baselineItems = buildMap {
+                            if (itemArr != null) for (i in 0 until itemArr.length()) {
+                                val o = itemArr.optJSONObject(i) ?: continue
+                                val id = o.optString("id")
+                                if (id.isNotEmpty()) put(id, o.optString("text"))
+                            }
+                        }
                         // 基线竞态:ready=complete 后基线稳定(精确相等)
                         // 再填,旧回复未渲染完不抢填误认新回复;未
                         // complete 不计稳定。空基线(旧回复可能尚未
                         // 渲染)稳定轮数加倍:空 <5、非空 <2。
                         if (json.optString("ready") != "complete") baselineStable = 0
-                        else if (baseline == lastBaseline) baselineStable++
-                        else { baselineStable = 0; lastBaseline = baseline }
-                        val baselineNeed = if (baseline.isEmpty()) 5 else 2
+                        else if (baseline == lastBaseline && baselineItems == lastBaselineItems) baselineStable++
+                        else { baselineStable = 0; lastBaseline = baseline; lastBaselineItems = baselineItems }
+                        val baselineNeed = if (baseline.isEmpty()) 5 else 3
                         if (baselineStable < baselineNeed) { handler.postDelayed({ tick() }, 900); return@evaluateJavascript }
                         try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
@@ -2873,13 +3144,41 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val texts = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
                         }
-                        // 基线计数精确匹配:新回复与旧回复同文时按出现
-                        // 次数认新,不因 exact 命中基线而永等。
+                        val itemArr = json.optJSONArray("items")
+                        val items = buildList {
+                            if (itemArr != null) for (i in 0 until itemArr.length()) {
+                                val o = itemArr.optJSONObject(i) ?: continue
+                                add(o.optString("id") to o.optString("text"))
+                            }
+                        }
+                        // 基线身份+文本多重集双判:同节点文本变化
+                        // (占位节点复用)认新;新节点同文按出现次数
+                        // 超基线认新;虚拟列表回收旧文冒充新节点时
+                        // 多重集计数抵扣,不误认旧回复为新回复。
                         val counts = baseline.groupingBy { it }.eachCount().toMutableMap()
                         var fresh = ""
-                        for (t in texts) {
-                            val c = counts[t] ?: 0
-                            if (c > 0) counts[t] = c - 1 else if (t.isNotEmpty()) fresh = t
+                        if (items.isNotEmpty()) {
+                            for ((id, t) in items) {
+                                if (t.isEmpty()) continue
+                                val baseText = if (id.isNotEmpty()) baselineItems[id] else null
+                                val c = counts[t] ?: 0
+                                when {
+                                    baseText != null && t != baseText -> {
+                                        if (c > 0) counts[t] = c - 1
+                                        // 节点回收换成另一条旧文不误认;
+                                        // 占位节点长出新文/续写才认新。
+                                        if (t.startsWith(baseText) || baseline.none { it == t }) fresh = t
+                                    }
+                                    baseText != null -> if (c > 0) counts[t] = c - 1
+                                    c > 0 -> counts[t] = c - 1
+                                    else -> fresh = t
+                                }
+                            }
+                        } else {
+                            for (t in texts) {
+                                val c = counts[t] ?: 0
+                                if (c > 0) counts[t] = c - 1 else if (t.isNotEmpty()) fresh = t
+                            }
                         }
                         if (fresh.isNotEmpty()) domPartial = fresh
                         val stoppingNow = json.optBoolean("stopping")
@@ -2898,8 +3197,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             lastText = fresh
                             handler.postDelayed({ tick() }, 900); return@evaluateJavascript
                         }
-                        // 无 stop 选择器时宽限更长,流式停顿不截断收尾。
-                        val stableNeed = if (stopSel.isEmpty()) 5 else 3
+                        // 稳定宽限:见过 stopping 又消失 3 轮收尾;
+                        // 有 stop 选择器但从未见过(生成太快/选择器
+                        // 失效)8 轮,无选择器 10 轮,流式停顿不截断。
+                        val stableNeed = when {
+                            sawStopping -> 3
+                            stopSel.isNotEmpty() -> 8
+                            else -> 10
+                        }
                         if (fresh.isNotEmpty() && fresh == lastText && !stoppingNow) {
                             if (++stable >= stableNeed) {
                                 finish(fresh.take(24000), null); return@evaluateJavascript
@@ -2919,10 +3224,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 try { requireGate(submitted.get(), gate) } catch (e: Exception) {
                     finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED"); return
                 }
-                handler.postDelayed({ watchdog() }, 1000)
+                handler.postDelayed({ watchdog() }, 250)
             }
             try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@post }
-            handler.postDelayed({ watchdog() }, 1000)
+            handler.postDelayed({ watchdog() }, 250)
             handler.postDelayed({ if (!done.get()) finish(null, if (submitted.get()) "POST_DOM_TIMEOUT" else "PRE_DOM_COMPOSER_TIMEOUT") }, 185000)
             wv.loadUrl(loginUrl)
             handler.postDelayed({ tick() }, 1500)
@@ -3028,10 +3333,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 private object WebViewScopeRegistry {
     data class Entry(
         val kind: String, val channel: String, val accountId: String,
-        val profileId: String, val epoch: Long, val destroy: () -> Boolean,
+        val profileId: String, val epoch: Long, val origin: String? = null,
+        val destroy: () -> Boolean,
     )
     private val entries = mutableMapOf<String, Entry>()
-    private fun key(e: Entry) = "${e.kind}:${e.accountId}:${e.profileId}:${e.epoch}"
+    // 已确认销毁墓碑:destroyMatching 空匹配时只认墓碑回 true,
+    // 无登记又无墓碑回 false 诚实报告,不冒充已销毁。墓碑有界。
+    private val destroyedKeys = linkedSetOf<String>()
+    private fun key(kind: String, channel: String, accountId: String, profileId: String, epoch: Long) =
+        "$kind:$channel:$accountId:$profileId:$epoch"
+    private fun key(e: Entry) = key(e.kind, e.channel, e.accountId, e.profileId, e.epoch)
 
     fun register(entry: Entry): String {
         val stale: List<Entry>
@@ -3039,20 +3350,47 @@ private object WebViewScopeRegistry {
             stale = entries.values.filter { it.kind == entry.kind && it.accountId == entry.accountId }
             stale.forEach { entries.remove(key(it)) }
             entries[key(entry)] = entry
+            destroyedKeys.removeAll { it.startsWith(key(entry) + "|") }
         }
-        stale.forEach { try { it.destroy() } catch (_: Exception) { } }
+        stale.forEach {
+            try {
+                if (it.destroy()) markDestroyed(key(it), it.origin)
+            } catch (_: Exception) { }
+        }
         return key(entry)
     }
-    fun unregister(key: String?) {
-        if (key == null) return
-        synchronized(entries) { entries.remove(key) }
+    fun unregister(key: String?): Boolean {
+        if (key == null) return false
+        return synchronized(entries) { entries.remove(key) != null }
     }
-    fun destroyMatching(kind: String, channel: String, accountId: String, profileId: String, epoch: Long): Boolean {
+    /** 本地销毁确认后记墓碑(看门狗/dispose 路径)。 */
+    fun markDestroyed(key: String?, origin: String? = null) {
+        if (key == null) return
+        synchronized(entries) {
+            entries.remove(key)
+            destroyedKeys.add(key + "|" + (origin ?: ""))
+            while (destroyedKeys.size > 128) destroyedKeys.remove(destroyedKeys.first())
+        }
+    }
+    fun destroyMatching(
+        kind: String, channel: String, accountId: String,
+        profileId: String, epoch: Long, origin: String? = null,
+    ): Boolean {
         val mine: List<Entry>
+        val wantKey = key(kind, channel, accountId, profileId, epoch)
         synchronized(entries) {
             mine = entries.values.filter {
                 it.kind == kind && it.channel == channel && it.accountId == accountId &&
-                    it.profileId == profileId && it.epoch == epoch
+                    it.profileId == profileId && it.epoch == epoch &&
+                    // custom origin 撤销销毁只毁该 origin 的面;origin
+                    // 不符的活面不误毁,回 false 诚实报告未匹配。
+                    (origin == null || it.origin == origin)
+            }
+            if (mine.isEmpty()) {
+                // 同 key 仍有活面(origin 不符)不得冒充已销毁。
+                if (entries.containsKey(wantKey)) return false
+                return destroyedKeys.contains(wantKey + "|" + (origin ?: "")) ||
+                    destroyedKeys.contains(wantKey + "|")
             }
             mine.forEach { entries.remove(key(it)) }
         }
@@ -3060,12 +3398,15 @@ private object WebViewScopeRegistry {
         for (e in mine) {
             try { if (!e.destroy()) ok = false } catch (_: Exception) { ok = false }
         }
+        if (ok) markDestroyed(wantKey, origin ?: mine.firstOrNull()?.origin)
         return ok
     }
     fun destroyAll() {
         val all: List<Entry>
         synchronized(entries) { all = entries.values.toList(); entries.clear() }
-        all.forEach { try { it.destroy() } catch (_: Exception) { } }
+        all.forEach {
+            try { if (it.destroy()) markDestroyed(key(it), it.origin) } catch (_: Exception) { }
+        }
     }
 }
 
@@ -3076,130 +3417,312 @@ private object WebViewScopeRegistry {
  * 白名单 https/wss(custom 精确 origin),Worker/RTC/SW 注册一律拒,
  * 已有 SW 注册注销。无凭据入脚本,只有主机白名单。
  */
-private fun trafficGuardJs(allowedHosts: List<String>, exactOrigin: String?): String {
+private fun trafficGuardJs(allowedHosts: List<String>, exactOrigin: String?, includeIdp: Boolean = false): String {
     val hosts = allowedHosts.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
-    val exact = if (exactOrigin == null) "null" else org.json.JSONObject.quote(exactOrigin)
+    val exact = AUTH_EXACT_HOSTS.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
+    val idp = IDP_EXACT_HOSTS.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
+    val exactOriginJs = if (exactOrigin == null) "null" else org.json.JSONObject.quote(exactOrigin)
     return """
         (function(){
-          if(window.__dshTrafficGuard)return;window.__dshTrafficGuard=1;
-          var hosts=$hosts,exact=$exact;
-          function ok(u,ws){
+          var HOSTS=$hosts,EXACT=$exact,IDP=$idp,EXACTORIGIN=$exactOriginJs,INCLUDEIDP=$includeIdp;
+          function install(win){
             try{
-              var x=new URL(u,location.href);
-              if(x.protocol==='data:'||x.protocol==='blob:'||x.protocol==='about:')return true;
-              if(ws){if(x.protocol!=='wss:')return false;}
-              else if(x.protocol!=='https:')return false;
-              if(x.username||x.password)return false;
-              if(exact){var e=new URL(exact);return x.hostname===e.hostname&&((x.port||'443')===(e.port||'443'));}
-              if(x.port&&x.port!=='443')return false;
-              var h=x.hostname.toLowerCase();
-              for(var i=0;i<hosts.length;i++){if(h===hosts[i]||h.endsWith('.'+hosts[i]))return true;}
-              return false;
-            }catch(e){return false;}
-          }
-          // 锁定包装入口防页面恢复/覆盖原生构造器:defineProperty
-          // 不可写不可配置;个别属性不可定义时退回普通赋值。
-          function lock(obj,name,value){
-            try{Object.defineProperty(obj,name,{value:value,writable:false,configurable:false});}
-            catch(e){try{obj[name]=value;}catch(x){}}
-          }
-          var blocked=function(){throw new DOMException('blocked by traffic guard','SecurityError');};
-          var OW=window.WebSocket;
-          if(OW){
-            var NW=function(u,protocols){
-              if(!ok(u,true))throw new DOMException('blocked by traffic guard','SecurityError');
-              var inst=protocols===undefined?new OW(u):new OW(u,protocols);
-              try{Object.setPrototypeOf(inst,NW.prototype);}catch(e){}
-              return inst;
-            };
-            // 原型绕防堵:不用 NW.prototype=OW.prototype(页面可经
-            // WebSocket.prototype.constructor 拿原生构造器连任意
-            // wss);Object.create 隔一层且 constructor 锁定为 NW。
-            NW.prototype=Object.create(OW.prototype);
-            lock(NW.prototype,'constructor',NW);
-            NW.CONNECTING=OW.CONNECTING;NW.OPEN=OW.OPEN;NW.CLOSING=OW.CLOSING;NW.CLOSED=OW.CLOSED;
-            lock(window,'WebSocket',NW);
-          }
-          if(window.fetch){
-            var OF=window.fetch;
-            var NF=function(input,init){
-              var u=(input&&input.url)?input.url:input;
-              if(!ok(u,false))return Promise.reject(new TypeError('blocked by traffic guard'));
-              // 强制 redirect:'error'(未指定/follow/manual 一律改
-              // error;manual 返回 opaque 无法验 Location):防
-              // 307/308 带 body 跳白名单外主机。原生
-              // shouldInterceptRequest 仍拦重定向目标作第二层。
-              try{
-                var merged={},k;
-                if(init)for(k in init)merged[k]=init[k];
-                merged.redirect='error';
-                if(typeof Request!=='undefined'&&input instanceof Request){
-                  return OF.call(window,new Request(input,merged));
+              if(!win||win.__dshTrafficGuard)return;
+              var O=win.Object,U=win.URL,P=win.Promise,DE=win.DOMException||Error;
+              function lock(obj,name,value){
+                try{O.defineProperty(obj,name,{value:value,writable:false,configurable:false});return true;}
+                catch(e){try{obj[name]=value;}catch(x){}return false;}
+              }
+              lock(win,'__dshTrafficGuard',1);
+              function ok(u,ws){
+                try{
+                  if(u===undefined||u===null||u==='')return !ws;
+                  var x=new U(u,win.location.href);
+                  if(x.protocol==='data:'||x.protocol==='blob:'||x.protocol==='about:')return !ws;
+                  if(ws){if(x.protocol!=='wss:')return false;}
+                  else if(x.protocol!=='https:')return false;
+                  if(x.username||x.password)return false;
+                  if(EXACTORIGIN){var e=new U(EXACTORIGIN);return x.hostname===e.hostname&&((x.port||'443')===(e.port||'443'));}
+                  if(x.port&&x.port!=='443')return false;
+                  var h=x.hostname.toLowerCase(),i;
+                  if(EXACT.indexOf(h)>=0)return HOSTS.indexOf(h)>=0||(INCLUDEIDP&&IDP.indexOf(h)>=0);
+                  for(i=0;i<EXACT.length;i++){if(h.endsWith('.'+EXACT[i]))return false;}
+                  for(i=0;i<HOSTS.length;i++){if(h===HOSTS[i]||h.endsWith('.'+HOSTS[i]))return true;}
+                  return false;
+                }catch(e){return false;}
+              }
+              function blocked(){throw new DE('blocked by traffic guard','SecurityError');}
+              try{lock(blocked.prototype,'constructor',blocked);}catch(e){}
+              function rejected(){return P.reject(new TypeError('blocked by traffic guard'));}
+              // 原型链断裂:包装器 prototype 为 null 原型对象,只拷贝原生
+              // 方法描述符(不链到原生 prototype),constructor 锁定为包装器。
+              // Object.getPrototypeOf(WebSocket.prototype)===null,拿不到原生构造器。
+              function severProto(Native,W){
+                var proto=O.create(null),seen={},cur=Native.prototype;
+                while(cur&&cur!==O.prototype){
+                  var names=O.getOwnPropertyNames(cur);
+                  if(O.getOwnPropertySymbols)names=names.concat(O.getOwnPropertySymbols(cur));
+                  for(var i=0;i<names.length;i++){
+                    var name=names[i];
+                    if(name==='constructor'||seen[name])continue;
+                    seen[name]=1;
+                    try{
+                      var d=O.getOwnPropertyDescriptor(cur,name);
+                      if(d){if('value' in d)d.writable=false;d.configurable=false;O.defineProperty(proto,name,d);}
+                    }catch(e){}
+                  }
+                  cur=O.getPrototypeOf(cur);
                 }
-                return OF.call(window,input,merged);
-              }catch(e){return Promise.reject(e);}
-            };
-            lock(window,'fetch',NF);
-          }
-          if(window.XMLHttpRequest){
-            var OX=window.XMLHttpRequest.prototype.open;
-            // XHR 无法在 JS 层禁重定向,靠原生 shouldInterceptRequest
-            // 拦重定向目标(第二层);此处只验初始 URL 并锁定 open。
-            var NX=function(method,url){
-              if(!ok(url,false))throw new DOMException('blocked by traffic guard','SecurityError');
-              return OX.apply(this,arguments);
-            };
-            lock(window.XMLHttpRequest.prototype,'open',NX);
-          }
-          if(window.EventSource){
-            var OE=window.EventSource;
-            var NE=function(u,init){
-              if(!ok(u,false))throw new DOMException('blocked by traffic guard','SecurityError');
-              var inst=new OE(u,init);
-              try{Object.setPrototypeOf(inst,NE.prototype);}catch(e){}
-              return inst;
-            };
-            // 同 WebSocket:原型隔层+constructor 锁定,防经
-            // EventSource.prototype.constructor 拿原生构造器。
-            NE.prototype=Object.create(OE.prototype);
-            lock(NE.prototype,'constructor',NE);
-            NE.CONNECTING=OE.CONNECTING;NE.OPEN=OE.OPEN;NE.CLOSED=OE.CLOSED;
-            lock(window,'EventSource',NE);
-          }
-          if(navigator.sendBeacon){
-            var OB=navigator.sendBeacon.bind(navigator);
-            lock(navigator,'sendBeacon',function(u,data){return ok(u,false)?OB(u,data):false;});
-          }
-          lock(window,'Worker',blocked);
-          lock(window,'SharedWorker',blocked);
-          lock(window,'RTCPeerConnection',blocked);
-          // 未包传输一律 blocked 锁定(存在才锁,不新增属性误导
-          // 特性探测):WebTransport/fetchLater/厂商前缀 RTC。
-          // RTCDataChannel 若存在也 blocked:合法页面若用 RTC
-          // 数据通道会被误伤,但 RTCPeerConnection 已一律拒,
-          // fail-closed 取舍一致,不留原型绕口。
-          if('WebTransport' in window)lock(window,'WebTransport',blocked);
-          if('webkitRTCPeerConnection' in window)lock(window,'webkitRTCPeerConnection',blocked);
-          if('mozRTCPeerConnection' in window)lock(window,'mozRTCPeerConnection',blocked);
-          if('RTCDataChannel' in window)lock(window,'RTCDataChannel',blocked);
-          if(document&&'fetchLater' in document)lock(document,'fetchLater',blocked);
-          if(navigator.serviceWorker){
-            try{
-              lock(navigator.serviceWorker,'register',function(){return Promise.reject(new TypeError('blocked by traffic guard'));});
-              if(navigator.serviceWorker.getRegistrations){
-                navigator.serviceWorker.getRegistrations().then(function(rs){
-                  rs.forEach(function(r){try{r.unregister();}catch(e){}});
-                }).catch(function(){});
+                lock(proto,'constructor',W);
+                try{O.defineProperty(W,'prototype',{value:proto,writable:false,configurable:false});}
+                catch(e){try{W.prototype=proto;}catch(x){}}
+                return proto;
+              }
+              function wrapCtor(name,ws){
+                var Native=win[name];
+                if(!Native)return;
+                var W=function(u,arg){
+                  if(!ok(u,ws))throw new DE('blocked by traffic guard','SecurityError');
+                  var inst=arg===undefined?new Native(u):new Native(u,arg);
+                  try{O.setPrototypeOf(inst,W.prototype);}catch(e){}
+                  return inst;
+                };
+                severProto(Native,W);
+                ['CONNECTING','OPEN','CLOSING','CLOSED'].forEach(function(k){if(k in Native)lock(W,k,Native[k]);});
+                lock(win,name,W);
+                if(win.Window&&win.Window.prototype&&name in win.Window.prototype)lock(win.Window.prototype,name,W);
+              }
+              wrapCtor('WebSocket',true);
+              wrapCtor('EventSource',false);
+              if(win.fetch){
+                var OF=win.fetch;
+                var NF=function(input,init){
+                  var u=(input&&input.url)?input.url:input;
+                  if(!ok(u,false))return rejected();
+                  try{
+                    var merged={},k;
+                    if(init)for(k in init)merged[k]=init[k];
+                    merged.redirect='error';
+                    if(typeof win.Request!=='undefined'&&input instanceof win.Request){
+                      return OF.call(win,new win.Request(input,merged));
+                    }
+                    return OF.call(win,input,merged);
+                  }catch(e){return P.reject(e);}
+                };
+                lock(win,'fetch',NF);
+                if(win.Window&&win.Window.prototype)lock(win.Window.prototype,'fetch',NF);
+              }
+              if(win.XMLHttpRequest&&win.XMLHttpRequest.prototype){
+                var OX=win.XMLHttpRequest.prototype.open;
+                var NX=function(method,url){
+                  if(!ok(url,false))throw new DE('blocked by traffic guard','SecurityError');
+                  return OX.apply(this,arguments);
+                };
+                lock(win.XMLHttpRequest.prototype,'open',NX);
+              }
+              if(win.navigator&&win.navigator.sendBeacon){
+                var OB=win.navigator.sendBeacon.bind(win.navigator);
+                var NB=function(u,data){return ok(u,false)?OB(u,data):false;};
+                lock(win.navigator,'sendBeacon',NB);
+                if(win.Navigator&&win.Navigator.prototype)lock(win.Navigator.prototype,'sendBeacon',NB);
+              }
+              ['Worker','SharedWorker','RTCPeerConnection','WebTransport','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel'].forEach(function(name){
+                if(name in win){
+                  lock(win,name,blocked);
+                  if(win.Window&&win.Window.prototype&&name in win.Window.prototype)lock(win.Window.prototype,name,blocked);
+                }
+              });
+              if(win.document&&'fetchLater' in win.document){
+                lock(win.document,'fetchLater',blocked);
+                if(win.Document&&win.Document.prototype)lock(win.Document.prototype,'fetchLater',blocked);
+              }
+              if('fetchLater' in win)lock(win,'fetchLater',blocked);
+              // Cache API:add/addAll/open 可绕 fetch 守卫拉任意 URL,一律拒。
+              try{
+                if(win.CacheStorage&&win.CacheStorage.prototype)lock(win.CacheStorage.prototype,'open',rejected);
+                if(win.Cache&&win.Cache.prototype){
+                  lock(win.Cache.prototype,'add',rejected);
+                  lock(win.Cache.prototype,'addAll',rejected);
+                  lock(win.Cache.prototype,'put',rejected);
+                }
+              }catch(e){}
+              // ServiceWorker:原型 register 锁定(防 ServiceWorkerContainer
+              // .prototype.register 绕实例锁),已有注册全注销,update/
+              // postMessage 拒,controller 恒 null,持久 SW 不得续跑流量。
+              try{
+                var swc=win.navigator&&win.navigator.serviceWorker;
+                if(swc){
+                  var nativeGetRegs=swc.getRegistrations?swc.getRegistrations.bind(swc):null;
+                  if(nativeGetRegs){
+                    nativeGetRegs().then(function(rs){
+                      rs.forEach(function(r){try{r.unregister();}catch(e){}});
+                    }).catch(function(){});
+                  }
+                  lock(swc,'register',rejected);
+                  lock(swc,'getRegistration',function(){return P.resolve(undefined);});
+                  lock(swc,'getRegistrations',function(){return P.resolve([]);});
+                  if(win.ServiceWorkerContainer&&win.ServiceWorkerContainer.prototype){
+                    lock(win.ServiceWorkerContainer.prototype,'register',rejected);
+                    lock(win.ServiceWorkerContainer.prototype,'getRegistration',function(){return P.resolve(undefined);});
+                    lock(win.ServiceWorkerContainer.prototype,'getRegistrations',function(){return P.resolve([]);});
+                    try{O.defineProperty(win.ServiceWorkerContainer.prototype,'controller',{get:function(){return null;},configurable:false,enumerable:true});}catch(e){}
+                  }
+                  if(win.ServiceWorkerRegistration&&win.ServiceWorkerRegistration.prototype){
+                    lock(win.ServiceWorkerRegistration.prototype,'update',rejected);
+                  }
+                  if(win.ServiceWorker&&win.ServiceWorker.prototype){
+                    lock(win.ServiceWorker.prototype,'postMessage',blocked);
+                  }
+                }
+              }catch(e){}
+              // iframe realm:contentWindow/contentDocument 访问前先注入
+              // 守卫;src 只许白名单/about:blank,srcdoc 一律拒;插入 API
+              // 同步扫描新 iframe 注入,MutationObserver 兜底解析插入。
+              var nativeCW=null,nativeCD=null;
+              function installFrame(frame){
+                try{
+                  if(!frame||!nativeCW)return;
+                  var w=nativeCW.call(frame);
+                  if(w)install(w);
+                }catch(e){}
+              }
+              function scanFrames(root){
+                try{
+                  if(!root)return;
+                  if(root.tagName&&root.tagName.toLowerCase()==='iframe')installFrame(root);
+                  if(root.querySelectorAll){
+                    var fs=root.querySelectorAll('iframe');
+                    for(var i=0;i<fs.length;i++)installFrame(fs[i]);
+                  }
+                }catch(e){}
+              }
+              function htmlBlocked(html){
+                try{
+                  var s=String(html);
+                  if(/<iframe[^>]*\ssrcdoc\s*=/i.test(s))return true;
+                  var re=/<iframe[^>]*\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,m;
+                  while((m=re.exec(s))!==null){
+                    var src=m[1]||m[2]||m[3]||'';
+                    if(src&&src!=='about:blank'&&!ok(src,false))return true;
+                  }
+                  return false;
+                }catch(e){return true;}
+              }
+              try{
+                var IF=win.HTMLIFrameElement;
+                if(IF&&IF.prototype){
+                  var cwDesc=O.getOwnPropertyDescriptor(IF.prototype,'contentWindow');
+                  if(cwDesc&&cwDesc.get){
+                    nativeCW=cwDesc.get;
+                    try{O.defineProperty(IF.prototype,'contentWindow',{get:function(){var w=nativeCW.call(this);try{install(w);}catch(e){}return w;},configurable:false,enumerable:cwDesc.enumerable});}catch(e){}
+                  }
+                  var cdDesc=O.getOwnPropertyDescriptor(IF.prototype,'contentDocument');
+                  if(cdDesc&&cdDesc.get){
+                    nativeCD=cdDesc.get;
+                    try{O.defineProperty(IF.prototype,'contentDocument',{get:function(){var d=nativeCD.call(this);try{if(d)install(d.defaultView);}catch(e){}return d;},configurable:false,enumerable:cdDesc.enumerable});}catch(e){}
+                  }
+                  var srcDesc=O.getOwnPropertyDescriptor(IF.prototype,'src');
+                  if(srcDesc&&srcDesc.set){
+                    var nativeSrcSet=srcDesc.set,nativeSrcGet=srcDesc.get;
+                    try{O.defineProperty(IF.prototype,'src',{get:nativeSrcGet,set:function(v){if(v&&v!=='about:blank'&&!ok(v,false))return;return nativeSrcSet.call(this,v);},configurable:false,enumerable:srcDesc.enumerable});}catch(e){}
+                  }
+                  var sdDesc=O.getOwnPropertyDescriptor(IF.prototype,'srcdoc');
+                  if(sdDesc&&sdDesc.set){
+                    try{O.defineProperty(IF.prototype,'srcdoc',{get:sdDesc.get,set:function(v){return;},configurable:false,enumerable:sdDesc.enumerable});}catch(e){}
+                  }
+                }
+                if(win.Element&&win.Element.prototype){
+                  var EP=win.Element.prototype;
+                  var nativeSetAttr=EP.setAttribute;
+                  if(nativeSetAttr){
+                    lock(EP,'setAttribute',function(name,value){
+                      var n=String(name).toLowerCase();
+                      if(this&&this.tagName&&this.tagName.toLowerCase()==='iframe'){
+                        if(n==='srcdoc')return;
+                        if(n==='src'&&value&&value!=='about:blank'&&!ok(value,false))return;
+                      }
+                      return nativeSetAttr.apply(this,arguments);
+                    });
+                  }
+                  ['innerHTML','outerHTML'].forEach(function(prop){
+                    var d=O.getOwnPropertyDescriptor(EP,prop);
+                    if(d&&d.set){
+                      var nativeSet=d.set;
+                      try{O.defineProperty(EP,prop,{get:d.get,set:function(v){if(htmlBlocked(v))return;nativeSet.call(this,v);scanFrames(this);},configurable:false,enumerable:d.enumerable});}catch(e){}
+                    }
+                  });
+                  if(EP.insertAdjacentHTML){
+                    var nativeIAH=EP.insertAdjacentHTML;
+                    lock(EP,'insertAdjacentHTML',function(pos,html){
+                      if(htmlBlocked(html))return;
+                      var r=nativeIAH.apply(this,arguments);scanFrames(this);return r;
+                    });
+                  }
+                  ['append','prepend'].forEach(function(m){
+                    if(EP[m]){
+                      var nativeM=EP[m];
+                      lock(EP,m,function(){var r=nativeM.apply(this,arguments);for(var i=0;i<arguments.length;i++)scanFrames(arguments[i]);scanFrames(this);return r;});
+                    }
+                  });
+                }
+                if(win.Node&&win.Node.prototype){
+                  var NP=win.Node.prototype;
+                  ['appendChild','insertBefore','replaceChild'].forEach(function(m){
+                    if(NP[m]){
+                      var nativeM=NP[m];
+                      lock(NP,m,function(){var r=nativeM.apply(this,arguments);scanFrames(arguments[0]);return r;});
+                    }
+                  });
+                }
+                if(win.Document&&win.Document.prototype){
+                  var DP=win.Document.prototype;
+                  ['write','writeln'].forEach(function(m){
+                    if(DP[m]){
+                      var nativeM=DP[m];
+                      lock(DP,m,function(){
+                        for(var i=0;i<arguments.length;i++){if(htmlBlocked(arguments[i]))return;}
+                        return nativeM.apply(this,arguments);
+                      });
+                    }
+                  });
+                }
+                if(win.HTMLFormElement&&win.HTMLFormElement.prototype){
+                  var FP=win.HTMLFormElement.prototype;
+                  ['submit','requestSubmit'].forEach(function(m){
+                    if(FP[m]){
+                      var nativeM=FP[m];
+                      lock(FP,m,function(){
+                        var action=this&&this.action;
+                        if(action&&!ok(action,false))throw new DE('blocked by traffic guard','SecurityError');
+                        return nativeM.apply(this,arguments);
+                      });
+                    }
+                  });
+                }
+                if(win.MutationObserver&&win.document){
+                  var mo=new win.MutationObserver(function(records){
+                    for(var i=0;i<records.length;i++){
+                      var added=records[i].addedNodes;
+                      for(var j=0;j<added.length;j++)scanFrames(added[j]);
+                    }
+                  });
+                  mo.observe(win.document,{childList:true,subtree:true});
+                }
+              }catch(e){}
+              if(win.open){
+                var OO=win.open;
+                var NO=function(u){
+                  if(u&&u!=='about:blank'&&!ok(u,false))return null;
+                  var w=OO.apply(win,arguments);
+                  try{if(w)install(w);}catch(e){}
+                  return w;
+                };
+                lock(win,'open',NO);
+                if(win.Window&&win.Window.prototype)lock(win.Window.prototype,'open',NO);
               }
             }catch(e){}
           }
-          var OO=window.open;
-          if(OO){
-            window.open=function(u){
-              if(u&&!ok(u,false))return null;
-              return OO.apply(window,arguments);
-            };
-          }
+          install(window);
         })();
     """.trimIndent()
 }
@@ -3276,22 +3799,36 @@ private class AccountLoginView(
         override fun run() {
             if (webView == null && children.isEmpty()) return
             if (!gateOpenNow()) { destroyForGate(); return }
-            handler.postDelayed(this, 1000)
+            handler.postDelayed(this, 250)
         }
     }
-    private fun destroyForGate() {
+    private var loginDestroyed = false
+    private fun destroyForGate(): Boolean {
+        if (loginDestroyed) return true
         handler.removeCallbacks(gateWatchdog)
-        WebViewScopeRegistry.unregister(scopeKey); scopeKey = null
-        try { uninstallSw?.invoke() } catch (_: Exception) { }
+        var ok = true
+        try { uninstallSw?.invoke() } catch (_: Exception) { ok = false }
         uninstallSw = null
-        for (c in children) { c.stopLoading(); container.removeView(c); c.destroy() }
+        for (c in children) {
+            try { c.stopLoading(); container.removeView(c); c.destroy() } catch (_: Exception) { ok = false }
+        }
         children.clear()
-        webView?.let { it.stopLoading(); container.removeView(it); it.destroy() }
+        webView?.let {
+            try { it.stopLoading(); container.removeView(it); it.destroy() } catch (_: Exception) { ok = false }
+        }
         webView = null
+        if (ok) {
+            loginDestroyed = true
+            WebViewScopeRegistry.markDestroyed(scopeKey, gateOrigin)
+        } else {
+            WebViewScopeRegistry.unregister(scopeKey)
+        }
+        scopeKey = null
         container.addView(TextView(context).apply {
             text = "渠道门已关闭,登录页已销毁。"
             setPadding(48, 48, 48, 48)
         })
+        return ok
     }
     private fun allowedUrl(url: String?, allowedHosts: List<String>): Boolean {
         val scheme = try { URI(url ?: "").scheme?.lowercase() } catch (e: Exception) { null }
@@ -3301,9 +3838,11 @@ private class AccountLoginView(
         }
         val uri = try { URI(url ?: "") } catch (e: Exception) { return false }
         val host = uri.host?.lowercase() ?: return false
+        // IdP 精确主机(子域不通配)+渠道域;第三方 CDN/重定向目标
+        // 不在白名单一律拦(shouldIntercept/shouldOverride 双层)。
         return uri.scheme == "https" && uri.userInfo == null &&
             (uri.port == -1 || uri.port == 443) &&
-            allowedHosts.any { host == it || host.endsWith(".$it") }
+            hostAllowed(host, allowedHosts, true)
     }
 
     // 登录面门快照:创建参数无 gateEpoch,故构造时读 gate prefs
@@ -3395,7 +3934,7 @@ private class AccountLoginView(
                     boundDomains.singleOrNull() == loginHost
             } else {
                 (loginUri.port == -1 || loginUri.port == 443) &&
-                    allowedHosts.any { loginHost == it || loginHost.endsWith(".$it") }
+                    hostAllowed(loginHost, allowedHosts, false)
             }
         gateChannel = channel
         gateOrigin = originOfLogin(loginUrl)
@@ -3418,13 +3957,14 @@ private class AccountLoginView(
             scopeKey = WebViewScopeRegistry.register(
                 WebViewScopeRegistry.Entry(
                     "login", channel ?: "", accountId ?: "", profileId!!, gateEpochAtStart,
-                ) { destroyForGate(); true },
+                    origin = gateOrigin,
+                ) { destroyForGate() },
             )
             val wv = makeWebView(profileId!!, allowedHosts)
             webView = wv
             container.addView(wv, FrameLayout.LayoutParams(-1, -1))
             wv.loadUrl(loginUrl!!)
-            handler.postDelayed(gateWatchdog, 1000)
+            handler.postDelayed(gateWatchdog, 250)
         }
     }
 
@@ -3437,6 +3977,7 @@ private class AccountLoginView(
         val guardJs = trafficGuardJs(
             if (gateChannel == "custom") emptyList() else allowedHosts,
             if (gateChannel == "custom") gateOrigin else null,
+            includeIdp = gateChannel != "custom",
         )
         WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
         wv.settings.apply {
@@ -3505,12 +4046,23 @@ private class AccountLoginView(
 
     override fun dispose() {
         handler.removeCallbacks(gateWatchdog)
-        WebViewScopeRegistry.unregister(scopeKey); scopeKey = null
-        try { uninstallSw?.invoke() } catch (_: Exception) { }
+        var ok = true
+        try { uninstallSw?.invoke() } catch (_: Exception) { ok = false }
         uninstallSw = null
-        for (c in children) { c.stopLoading(); container.removeView(c); c.destroy() }
+        for (c in children) {
+            try { c.stopLoading(); container.removeView(c); c.destroy() } catch (_: Exception) { ok = false }
+        }
         children.clear()
-        webView?.let { it.stopLoading(); container.removeView(it); it.destroy() }
+        webView?.let {
+            try { it.stopLoading(); container.removeView(it); it.destroy() } catch (_: Exception) { ok = false }
+        }
         webView = null
+        if (ok) {
+            loginDestroyed = true
+            WebViewScopeRegistry.markDestroyed(scopeKey, gateOrigin)
+        } else {
+            WebViewScopeRegistry.unregister(scopeKey)
+        }
+        scopeKey = null
     }
 }

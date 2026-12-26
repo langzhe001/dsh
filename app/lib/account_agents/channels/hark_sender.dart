@@ -62,6 +62,9 @@ class _Msg {
   bool? streaming;
   String pendingDeltas = '';
   bool placeholder = false;
+  // delta 占位出身:全文 patch 清 placeholder 后 role 仍可能空,
+  // 候选资格不因此丢失(非 user 即本轮 delta 流)。
+  bool deltaOrigin = false;
   // final 吸收:显式终态+非空内容后,迟到 delta/全文/streaming 不再改写。
   bool isFinal = false;
 }
@@ -384,15 +387,42 @@ abstract final class HarkSender {
       parsed.add(v);
     }
     if (requireSnapshot && !parsed.any((v) => v['type'] == 'snapshot')) return false;
-    // 整帧重放去重按累计计数:sync/poll 每轮回累计帧表,同帧在
-    // 本轮出现次数超过历史最大次数才应用新增的那几份——合法重复
-    // delta 帧(累计表增长)不误杀,整表重放不双计。
-    final inThisPoll = <String, int>{};
+    // 单元级重放去重按累计计数:帧表无序重打包(同 patch 拆/并
+    // 帧、键序、帧序变化)指纹不变,不双计 delta;合法重复
+    // delta(累计表增长)按出现次数放行新增份。应用序:patches
+    // 先于 snapshot(delta 占位 pending 与 snapshot 全文合并去重,
+    // snapshot 终态吸收迟到 delta),同类保持帧表原序。
+    final units = <({int rank, int seq, Map<String, dynamic> frame})>[];
+    var seq = 0;
     for (final v in parsed) {
-      final key = _canonicalJson(v); // 重打包键序不同仍同指纹,不双计 delta
+      if (v['type'] == 'snapshot') {
+        final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
+        final msgs = data['messages'];
+        if (msgs is List) {
+          for (final m in msgs) {
+            if (m is Map) {
+              units.add((rank: 1, seq: seq++, frame: {'type': 'snapshot', 'data': {'messages': [m]}}));
+            }
+          }
+        } else if (msgs is Map) {
+          for (final e in msgs.entries) {
+            units.add((rank: 1, seq: seq++, frame: {'type': 'snapshot', 'data': {'messages': {e.key: e.value}}}));
+          }
+        }
+      } else {
+        final patches = v['data'] is List ? v['data'] as List : (v['patches'] as List? ?? const []);
+        for (final p in patches) {
+          units.add((rank: 0, seq: seq++, frame: {'type': 'patches', 'data': [p]}));
+        }
+      }
+    }
+    units.sort((a, b) => a.rank != b.rank ? a.rank.compareTo(b.rank) : a.seq.compareTo(b.seq));
+    final inThisPoll = <String, int>{};
+    for (final u in units) {
+      final key = _canonicalJson(u.frame);
       final occurrence = (inThisPoll[key] = (inThisPoll[key] ?? 0) + 1);
       if (seenFrameCounts != null && occurrence <= (seenFrameCounts[key] ?? 0)) continue;
-      _applyFrame(v, messages);
+      _applyFrame(u.frame, messages);
     }
     if (seenFrameCounts != null) {
       inThisPoll.forEach((k, n) {
@@ -402,12 +432,13 @@ abstract final class HarkSender {
     return true;
   }
 
-  static String _canonicalJson(Object? v) {
+  static String _canonicalJson(Object? v, [int depth = 0]) {
+    if (depth > 16) return '"#deep"'; // 深嵌套指纹封顶防栈溢
     if (v is Map) {
       final keys = v.keys.map((e) => '$e').toList()..sort();
-      return '{${keys.map((k) => '${jsonEncode(k)}:${_canonicalJson(v[k])}').join(',')}}';
+      return '{${keys.map((k) => '${jsonEncode(k)}:${_canonicalJson(v[k], depth + 1)}').join(',')}}';
     }
-    if (v is List) return '[${v.map(_canonicalJson).join(',')}]';
+    if (v is List) return '[${v.map((e) => _canonicalJson(e, depth + 1)).join(',')}]';
     if (v is num && v == v.roundToDouble()) return '${v.toInt()}';
     return jsonEncode(v);
   }
@@ -475,6 +506,7 @@ abstract final class HarkSender {
       keepFinal ? false : (explicitStreaming ?? prev?.streaming),
     );
     if (msg.streaming == false && msg.content.trim().isNotEmpty) msg.isFinal = true;
+    msg.deltaOrigin = prev?.deltaOrigin ?? false;
     // pending 已合并进 content;占位在 base 到达后解除。
     messages[mid] = msg;
   }
@@ -512,7 +544,9 @@ abstract final class HarkSender {
                   fields['delta'] is String && (fields['delta'] as String).isNotEmpty ||
                   fields['isStreaming'] is bool;
               if (existing == null && id != null && hasPayload) {
-                existing = _Msg('', '', null)..placeholder = true;
+                existing = _Msg('', '', null)
+                  ..placeholder = true
+                  ..deltaOrigin = true;
                 messages[id] = existing;
               }
               if (existing != null && existing.isFinal) {
@@ -568,10 +602,15 @@ abstract final class HarkSender {
     }
   }
 
-  // 基线长文指纹:新 id 携带与基线完全相同的长文(重放/换 id)
-  // 不认作本轮回复,防最长文本冒充;短文重复回复仍可认。
+  // 基线长文指纹:新 id 携带基线长文原文/包含基线长文/被基线
+  // 长文包含(重放换 id、加前后缀冒充)不认作本轮回复;
+  // 短文重复回复仍可认。
   static bool _isBaselineLongText(String text, Map<String, String> beforeText) =>
-      text.length >= 80 && beforeText.values.any((b) => b.trim() == text);
+      text.length >= 80 &&
+      beforeText.values.any((b) {
+        final base = b.trim();
+        return base.length >= 80 && (base == text || text.contains(base) || base.contains(text));
+      });
 
   static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId,
       [Map<String, String> beforeText = const {}]) {
@@ -602,7 +641,8 @@ abstract final class HarkSender {
     }
     // direct 占位未终态不独占:别的新 assistant 终态可先认,
     // 占位本身留作兜底候选(delta-only 无 entry 靠稳定轮数收尾)。
-    // 候选取最完整者:终态最长优先,其次未知/流式最长,不认首到截断段。
+    // 候选按首见序取终态首个,不取最长——他端/基线重打包长文
+    // 不得凭长度冒充本轮回复;同 id 更新靠消息自身合并完整。
     (String, bool?)? finalCandidate;
     (String, bool?)? streamingCandidate;
     for (final e in messages.entries) {
@@ -611,13 +651,13 @@ abstract final class HarkSender {
       // 基线已有 id 一律不认(别端续写防冒充);新 id 携带基线
       // 长文原文(换 id 重放)同样不认,不以最长文本冒充本轮。
       if (_isBaselineLongText(m.content.trim(), beforeText)) continue;
-      final eligible = m.role == 'assistant' || (m.placeholder && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
+      final eligible = m.role == 'assistant' || ((m.placeholder || m.deltaOrigin) && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
       if (!eligible) continue;
       final cand = (m.content.trim(), m.streaming);
       if (m.streaming == false) {
-        if (finalCandidate == null || cand.$1.length > finalCandidate.$1.length) finalCandidate = cand;
-      } else if (streamingCandidate == null || cand.$1.length > streamingCandidate.$1.length) {
-        streamingCandidate = cand;
+        finalCandidate ??= cand;
+      } else {
+        streamingCandidate ??= cand;
       }
     }
     if (finalCandidate != null) return finalCandidate;

@@ -88,16 +88,30 @@ class CueStreamAccumulator {
   void pushTextFrame(String frame, String sessionUid) {
     if (!frame.startsWith('42')) return;
     final start = frame.indexOf('[');
-    if (start < 0) return;
+    if (start < 0) {
+      // 信封畸形不静默丢:42 帧无数组载荷记协议错误。
+      if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+      return;
+    }
     Object? decoded;
     try {
       decoded = jsonDecode(frame.substring(start));
     } catch (_) {
+      if (frame.contains('"message"') && !_terminalSuccess) {
+        _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+      }
       return;
     }
-    if (decoded is! List || decoded.length < 2 || decoded[0] != 'message') return;
-    final payload = decoded[1];
-    if (payload is Map) pushFrame(payload.cast<String, dynamic>(), sessionUid);
+    if (decoded is! List || decoded.isEmpty) {
+      if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+      return;
+    }
+    if (decoded[0] != 'message') return; // 他 Socket.IO 事件良性忽略
+    if (decoded.length < 2 || decoded[1] is! Map) {
+      if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+      return;
+    }
+    pushFrame((decoded[1] as Map).cast<String, dynamic>(), sessionUid);
   }
 
   bool get _terminalSuccess => settled && errorMsg == null && _streams.isNotEmpty;
@@ -109,11 +123,11 @@ class CueStreamAccumulator {
     return sendStartedMs > 100000000000 && v > 1000000000 && v < 100000000000 ? v * 1000 : v;
   }
 
+  int _notifyItemsSeen = 0;
+
   void pushFrame(Map<String, dynamic> obj, String sessionUid, {int depth = 0}) {
-    // 深度帽:eventsNotifyEventsAfter 嵌套递归封顶,超深丢弃并记
-    // 协议错误,防恶意/畸形帧栈溢出。
-    if (depth > 4) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
-    final sid = obj['sessionId']?.toString() ?? '';
+    // sid 先核再记深度/结构:他会话深嵌套帧不污染本轮分类。
+    final sid = obj['sessionId']?.toString().trim() ?? '';
     if (sid.isNotEmpty && sessionUid.isNotEmpty && sid != sessionUid) return;
     // 终态吸收:错误已 settled 后迟到帧不得 unset/覆盖终态
     // (sid 已核,他会话帧不污染结构分类)。
@@ -133,20 +147,45 @@ class CueStreamAccumulator {
     }
     if (topType != 'event') { _noteStructured(obj); return; }
     final ev = obj['event'];
-    if (ev is! Map) return;
+    if (ev is! Map) {
+      // 信封结构丢弃不静默:event 非对象记协议错误。
+      if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+      return;
+    }
     final evMap = ev.cast<String, dynamic>();
     // 嵌套 sid:内层非空 sid 与会话不符即拒,空 sid 不掩盖外层不符。
     // evSid 核实前不 note 外层:他会话 inner 结构字段不污染本轮。
     final evSid = evMap['sessionId']?.toString().trim() ?? '';
     if (evSid.isNotEmpty && sessionUid.isNotEmpty && evSid != sessionUid) return;
+    // 深度帽在 sid 核实后:超深记协议错误,防畸形帧栈溢出。
+    if (depth > 4) { _noteStructured({'type': 'error', 'message': 'protocol depth'}); return; }
     if (evMap['type'] == 'eventsNotifyEventsAfter') {
       // notify 帧不 note 外层(全嵌套含他会话 item);只在逐 item
       // sid 过滤后由 _pushSingle/递归 note 本会话 inner。
       final arr = evMap['events'] ?? evMap['items'];
-      if (arr is List) {
-        // 数量帽:单帧超 200 只处理前 200,防畸形大帧拖死累加器。
+      if (arr is! List) {
+        if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+        return;
+      }
+      {
+        // 数量帽不静默截断:超 200 记协议错误(终态帧可能被截),
+        // 总量帽防多帧累计拖死;只处理帽内 item。
+        if (arr.length > 200 && !_terminalSuccess) {
+          _noteStructured({'type': 'error', 'message': 'protocol notify cap'});
+        }
         for (final item in arr.take(200)) {
-          if (item is! Map) continue;
+          if (++_notifyItemsSeen > 2000) {
+            if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol notify cap'});
+            break;
+          }
+          if (item is! Map) {
+            if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+            continue;
+          }
+          if (item.containsKey('event') && item['event'] is! Map) {
+            if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol envelope'});
+            continue;
+          }
           final inner = item['event'] is Map ? (item['event'] as Map).cast<String, dynamic>() : item.cast<String, dynamic>();
           final innerSid = inner['sessionId']?.toString().trim() ?? '';
           final itemSid = item['sessionId']?.toString().trim() ?? '';
@@ -182,7 +221,15 @@ class CueStreamAccumulator {
       final isAckChat = type == 'chat' && ev['sender']?.toString() == 'user';
       final isError = type == 'agent_error' ||
           (type == 'statusUpdate' && ev['agentStatus']?.toString() == 'error');
-      if (!isAckChat && !isError) { _preAck.add(ev); return; }
+      if (!isAckChat && !isError) {
+        // ack 前缓冲帽:超量记协议错误不无限积压。
+        if (_preAck.length >= 200) {
+          _noteStructured({'type': 'error', 'message': 'protocol preack cap'});
+          return;
+        }
+        _preAck.add(ev);
+        return;
+      }
     }
     if (ev['type'] == 'agent_error') {
       if (_terminalSuccess) return; // settled 吸收迟到错误
@@ -342,6 +389,11 @@ abstract final class CueSender {
       throw CueSendException(
           outcome == TurnOutcome.notSubmitted ? 'Cue 提交前失败: $s' : 'Cue 发送失败(不重发): $s',
           outcome: outcome, kind: mergedKind, partialText: partial);
+    }
+    // 会话 uid 空:帧 sid 无从核实,任意会话帧不得认作本轮回复。
+    if (result.sessionUid.trim().isEmpty) {
+      throw CueSendException('Cue 原生未回会话 uid(已提交,不重发)',
+          outcome: TurnOutcome.submitted, kind: ChannelErrorKind.protocolChanged);
     }
     final acc = CueStreamAccumulator(expectedUserMsgId: msgId, sendStartedMs: sentAtMs);
     for (final frame in result.frames) {

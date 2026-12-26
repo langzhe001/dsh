@@ -92,7 +92,7 @@ void main() {
     final kt = File(
             'android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/account_agents/AccountProfilePlugin.kt')
         .readAsStringSync();
-    expect(kt.contains('Object.create(OW.prototype)'), isTrue);
+    expect(kt.contains('O.create(null)'), isTrue);
     expect(kt.contains('NW.prototype=OW.prototype;'), isFalse);
     expect(kt.contains('WebTransport'), isTrue);
     expect(kt.contains('fetchLater'), isTrue);
