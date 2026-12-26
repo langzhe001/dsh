@@ -164,7 +164,7 @@ void main() {
     expect(acc.combinedText, isEmpty);
     acc.pushFrame(ev({'type': 'chat', 'id': 'u1', 'sender': 'user', 'timestamp': 10002}), 's1');
     expect(acc.combinedText, '你好');
-    acc.pushFrame(ev({'type': 'statusUpdate', 'agentStatus': 'stopped', 'timestamp': 10006}), 's1');
+    acc.pushFrame({'type':'event','sessionId':'s1','event':{'type': 'statusUpdate', 'agentStatus': 'stopped', 'timestamp': 10006}}, 's1');
     expect(acc.settled, isTrue);
     // settled 成功后迟到错误吸收
     acc.pushFrame({'type': 'agent_error', 'message': 'late boom', 'timestamp': 10007}, 's1');
@@ -205,7 +205,7 @@ void main() {
     expect(
       findXiaodouReplyInRecent([
         {'user_type': 2, 'conversation_id': 'c1', 'reply_id': 'other', 'create_time': 1000, 'content': '别轮'},
-        {'user_type': 2, 'conversation_id': 'rotated', 'reply_id': 'q1', 'create_time': 900, 'content': '本轮'},
+        {'user_type': 2, 'conversation_id': 'c1', 'reply_id': 'q1', 'create_time': 1001, 'content': '本轮'},
       ], questionId: 'q1', conversationId: 'c1', startedSec: 950),
       '本轮',
     );

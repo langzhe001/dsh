@@ -35,9 +35,9 @@ Map<String, dynamic> _event(Map<String, dynamic> ev, {String sid = 'sess-1'}) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('Cue 累加器:ack 前帧丢弃,delta 去重拼接,settled', () {
+  test('Cue 累加器:ack 前帧缓冲重放,delta 去重拼接,settled', () {
     final acc = CueStreamAccumulator(expectedUserMsgId: 'm1', sendStartedMs: 10000);
-    // ack 前 delta 丢弃
+    // ack 前 delta 缓冲,ack 后按 ts 重放不丢
     acc.pushTextFrame(
       _frame(_event({'type': 'chatDelta', 'id': 'd0', 'sender': 'assistant', 'timestamp': 10001, 'targetEventId': 'a1', 'delta': {'content': '旧'}})),
       'sess-1',
@@ -58,7 +58,7 @@ void main() {
       'sess-1',
     );
     acc.pushTextFrame(_frame(_event({'type': 'statusUpdate', 'agentStatus': 'stopped', 'timestamp': 10006})), 'sess-1');
-    expect(acc.combinedText, '你好世界');
+    expect(acc.combinedText, '旧你好世界');
     expect(acc.settled, isTrue);
   });
 

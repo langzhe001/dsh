@@ -1284,10 +1284,29 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         fun benignNumber(d: Double): Boolean =
             d == Math.floor(d) &&
                 (d == 0.0 || d == 1.0 || d == 10000.0 || (d >= 200.0 && d < 300.0))
-        // 结构分类总工作量预算+深度双帽(与 Dart 8192/12 同表):
-        // success/type/wrapper 嵌套重入耗尽预算 fail-closed 判协议。
-        var budget = 8192
-        fun spend(): Boolean = --budget >= 0
+        // 结构分类总工作量预算按字节+深度双帽(与 Dart 同表):
+        // 预算=8192+8*body UTF-8 字节数,每节点扣 1、每被检
+        // 字符串/键名按 UTF-8 字节数扣费——大字符串填充与
+        // success/type/wrapper 嵌套指数重入都耗尽预算
+        // fail-closed 判协议,正常大 body 线性扫描不误杀。
+        fun utf8Len(t: String): Int {
+            var n = 0
+            for (c in t) {
+                n += when {
+                    c.code < 0x80 -> 1
+                    c.code < 0x800 -> 2
+                    c.isHighSurrogate() || c.isLowSurrogate() -> 2
+                    else -> 3
+                }
+            }
+            return n
+        }
+        var budget = 8192L + 8L * utf8Len(body)
+        fun spend(cost: Int = 1): Boolean {
+            budget -= maxOf(1, cost)
+            return budget >= 0
+        }
+        fun spendText(t: String): Boolean = spend(1 + utf8Len(t))
         fun benignValue(v: Any?, depth: Int = 0): Boolean {
             if (depth > 12 || !spend()) return false
             if (v == null || v == org.json.JSONObject.NULL) return true
@@ -1301,6 +1320,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             if (v is org.json.JSONObject) return v.length() == 0
             if (v is Number) return benignNumber(v.toDouble())
+            if (!spendText(v.toString())) return false
             val t = norm(v)
             val d = t.toDoubleOrNull()
             if (d != null && d == Math.floor(d)) return benignNumber(d)
@@ -1329,6 +1349,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     var bad = false
                     while (keys.hasNext() && !bad) {
                         val k = keys.next()
+                        if (!spendText(k)) { bad = true; break }
                         val child = v.opt(k)
                         if (k in successMsgKeys && child != null &&
                             child != org.json.JSONObject.NULL &&
@@ -1358,6 +1379,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     structuredPure(x, depth + 1) && !messageErrPure(x, depth + 1)
                 is Number -> benignNumber(x.toDouble())
                 else -> {
+                    if (!spendText(x.toString())) return false
                     val raw = x.toString().trim()
                     val dv = raw.toDoubleOrNull()
                     if (dv != null) benignNumber(dv)
@@ -1396,6 +1418,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     v.length() > 0 && structuredPure(v, depth + 1) &&
                         !messageErrPure(v, depth + 1)
                 else -> {
+                    // success 标量与 Dart 同表:整数判定(200.5/429.5
+                    // 非良性)、"false"/"0"/0 失败、原文定类见
+                    // successCheck;字符串按字节扣预算。
+                    if (!spendText(v.toString())) return false
                     val t = norm(v)
                     val d = t.toDoubleOrNull()
                     if (d != null && d == Math.floor(d)) d == 1.0 || (d >= 200.0 && d < 300.0)
@@ -1418,7 +1444,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val codeKeysPure = setOf(
                         "code", "error_code", "errorCode", "err_code", "ret_code",
                         "retcode", "errno", "status_code", "statusCode", "http_status",
-                        "http_code", "status", "state",
+                        "http_code", "status", "state", "result_code", "resultCode",
+                        "biz_code", "sub_code", "return_code", "resp_code",
+                        "response_code",
                     )
                     val typeKeysPure = setOf("type", "errorType", "error_type", "error_kind", "errorKind")
                     val errorishPure = setOf(
@@ -1476,7 +1504,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val typeKeys = setOf("type", "errorType", "error_type", "error_kind", "errorKind")
             val wrapperKeys = listOf("error", "errors", "data", "result", "payload", "response", "body", "detail", "details", "cause", "credits", "freeQuota", "free_quota", "err", "exception", "error_info", "errorInfo", "error_detail", "errorDetail", "fault", "failure", "problem", "meta", "items", "list", "value", "records", "info", "extra", "nested", "inner")
             val errorishKeys = setOf("error", "errors", "cause", "err", "exception", "error_info", "errorInfo", "error_detail", "errorDetail", "fault", "failure", "problem")
-            val codeKeys = listOf("code", "error_code", "errorCode", "err_code", "ret_code", "retcode", "errno", "status_code", "statusCode", "http_status", "http_code", "status", "state", "errmsg", "error_message", "errorMessage", "error_description", "error_msg", "errorMsg", "err_msg", "errMsg")
+            val codeKeys = listOf("code", "error_code", "errorCode", "err_code", "ret_code", "retcode", "errno", "status_code", "statusCode", "http_status", "http_code", "status", "state", "result_code", "resultCode", "biz_code", "sub_code", "return_code", "resp_code", "response_code", "errmsg", "error_message", "errorMessage", "error_description", "error_msg", "errorMsg", "err_msg", "errMsg")
             fun typeErr(x: Any?, d: Int = 0): Boolean {
                 if (d > 12 || !spend()) return true
                 if (x == null || x == org.json.JSONObject.NULL || x == false) return false
@@ -1488,7 +1516,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 if (x is org.json.JSONObject) {
                     if (x.length() == 0) return false
-                    return listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode")
+                    return listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode", "result_code", "resultCode", "biz_code", "sub_code", "return_code", "resp_code", "response_code")
                         .any { x.has(it) && !benignValue(x.opt(it), d + 1) } ||
                         (x.has("success") && !successBenignPure(x.opt("success"), d + 1)) ||
                         (x.has("ok") && !successBenignPure(x.opt("ok"), d + 1)) ||
@@ -1546,7 +1574,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             } ||
                             (v.has("success") && !successBenignPure(v.opt("success"), depth)) ||
                             (v.has("ok") && !successBenignPure(v.opt("ok"), depth)) ||
-                            listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode")
+                            listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode", "result_code", "resultCode", "biz_code", "sub_code", "return_code", "resp_code", "response_code")
                                 .any { v.has(it) && !benignValue(v.opt(it), depth) } ||
                             typeKeys.any { v.has(it) && typeErr(v.opt(it), depth) }
                         if (!msgOnly &&
@@ -1673,7 +1701,128 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                 }
             }
+            // 未知键递归停号(与 Dart 同表):未知键名含停号词
+            // (captcha_required/need_verify/quota_exceeded 等)
+            // 且值非良性假值即停;未知键短串标量含 captcha/auth/
+            // challenge/waf/risk 强词按该类停;未知键下嵌套结构
+            // 字段(success:false/code:429)递归核查。正文类键
+            // (text/content 等)豁免,正常回复谈验证码不误停;
+            // 已解决类键名(captcha_solved/human_verified)不误杀。
+            // 键名/标量按字节扣预算。
+            val contentKeys = setOf(
+                "text", "content", "answer", "reply", "output", "delta",
+                "completion", "summary", "title", "choices",
+                "message_text", "response_text",
+            )
+            fun unknownScalarHint(v: Any?): String? {
+                if (v !is String) return null
+                if (!spendText(v)) return "protocol budget"
+                val t = norm(v)
+                if (t.isEmpty() || t.length > 80) return null
+                val toks = t.split(" ").filter { it.isNotEmpty() }.toSet()
+                return when {
+                    "captcha" in toks || t.contains("验证码") ||
+                        t.contains("人机验证") || t.contains("滑块验证") ||
+                        t.contains("verify you are human") -> "captcha"
+                    t.contains("account disabled") || "banned" in toks ||
+                        t.contains("封禁") -> "banned"
+                    t.contains("rate limit") || t.contains("too many requests") ||
+                        t.contains("限流") -> "rate limit"
+                    t.contains("quota exceeded") || t.contains("quota exhausted") ||
+                        t.contains("insufficient quota") -> "quota exceeded"
+                    toks.intersect(setOf("challenge", "waf", "firewall")).isNotEmpty() ||
+                        t.contains("security check") || t.contains("安全验证") ||
+                        t.contains("风控") -> "security check"
+                    "risk" in toks || t.contains("risk control") -> "risk control"
+                    toks.intersect(
+                        setOf("auth", "login", "signin", "unauthorized",
+                            "unauthenticated", "forbidden"),
+                    ).isNotEmpty() || t.contains("sign in") ||
+                        t.contains("session expired") || t.contains("token expired") ||
+                        t.contains("login required") || t.contains("needs auth") ||
+                        t.contains("未登录") || t.contains("登录失效") -> "login required"
+                    else -> null
+                }
+            }
+            fun scanUnknownKeys(key: String, v: Any?, depth: Int) {
+                if (depth > 12 || !spend()) return
+                if (key in contentKeys) return
+                when (v) {
+                    is org.json.JSONObject -> {
+                        val known = codeKeys.toSet() + typeKeys + msgKeys +
+                            wrapperKeys.toSet() + errorishKeys +
+                            setOf("success", "ok", "kind", "category")
+                        val stopWords = listOf(
+                            "captcha", "verify you are human", "human verification",
+                            "need verify", "needs verify", "verification required",
+                            "challenge required", "security check", "rate limit",
+                            "quota exceeded", "quota exhausted", "account banned",
+                            "account disabled", "risk control", "waf blocked",
+                            "request blocked", "needs auth", "auth required",
+                            "login required", "session expired", "token expired",
+                            "unauthorized", "unauthenticated", "banned",
+                            "验证码", "人机验证", "滑块验证",
+                            "安全验证", "风控", "封禁", "未登录", "登录失效", "限流",
+                        )
+                        val keys = v.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (!spendText(k)) { mark("protocol budget"); return }
+                            val child = v.opt(k)
+                            if (k !in known) {
+                                val nk = norm(k)
+                                val solved = listOf(
+                                    "solved", "passed", "verified", "success",
+                                    "completed", "done",
+                                ).any { nk.endsWith(it) }
+                                val truthy = when (child) {
+                                    null, org.json.JSONObject.NULL, false -> false
+                                    is Number -> child.toDouble() != 0.0
+                                    is org.json.JSONObject -> child.length() > 0
+                                    is org.json.JSONArray -> child.length() > 0
+                                    else -> norm(child) !in setOf(
+                                        "", "false", "no", "0", "none", "null", "off",
+                                    )
+                                }
+                                if (!solved && truthy &&
+                                    stopWords.any { nk.contains(it) }
+                                ) {
+                                    mark(nk)
+                                }
+                                // 未知键下嵌套结构字段递归核查。
+                                if (child is org.json.JSONObject &&
+                                    k !in contentKeys
+                                ) {
+                                    add(child, false, depth + 1)
+                                }
+                                if (child !is org.json.JSONObject &&
+                                    child !is org.json.JSONArray &&
+                                    k !in contentKeys
+                                ) {
+                                    unknownScalarHint(child)?.let { mark(it) }
+                                }
+                            }
+                            scanUnknownKeys(k, child, depth + 1)
+                        }
+                    }
+                    is org.json.JSONArray -> {
+                        if (v.length() > 512) mark("protocol breadth")
+                        for (i in 0 until minOf(v.length(), 512)) {
+                            val child = v.opt(i)
+                            if (child is org.json.JSONObject ||
+                                child is org.json.JSONArray
+                            ) {
+                                scanUnknownKeys(key, child, depth + 1)
+                            } else if (key.isNotEmpty() && key !in contentKeys) {
+                                unknownScalarHint(child)?.let { mark(it) }
+                            }
+                        }
+                    }
+                    else -> {}
+                }
+            }
             add(root, false, 0)
+            scanUnknownKeys("", root, 0)
             if (has) add(root, false, 0, msgOnly = true)
             return if (has) parts.joinToString(" ").ifEmpty { "protocol" } else ""
         }
@@ -1697,16 +1846,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             else -> hintOf(parsed)
         }
         if (status in 200..299) {
-            if (parsed == null) {
-                if (trimmed.isEmpty()) return null
-                // 2xx 强 WAF 挑战页停风控,不只判协议放行续打。
-                val bl = body.lowercase().replace(Regex("[_\\-]+"), " ")
-                return if (bl.contains("just a moment") || bl.contains("challenge platform") ||
-                    bl.contains("cf ray") || bl.contains("attention required") ||
-                    bl.contains("web application firewall")
-                ) "PRE_${prefix}_RISK_CONTROL" else "PRE_${prefix}_PROTOCOL"
-            }
-            if (hint.isEmpty()) return null
+            if (parsed == null && trimmed.isEmpty()) return null
+            if (parsed != null && hint.isEmpty()) return null
+            // 2xx 非 JSON(WAF 挑战页/纯文本错误):强 WAF 与弱
+            // WAF(waf 词界/request blocked/blocked by/security
+            // check/cloudflare+challenge 等,与 Dart classify
+            // 同表)一律落下方全文定类停风控,不只判协议;无
+            // 停号词仍 protocol 停,不放行续打。
         }
         // >=300 body 全扫与结构 hint 合并只升不降(预检不掩 body);
         // 2xx 只认结构 hint,正文/提示词回显不扫。
@@ -2971,10 +3117,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     } catch (_: Exception) { ok = false }
                 }
                 if (ok && domDestroyed.get()) {
-                    WebViewScopeRegistry.markDestroyed(
-                        scopeKey,
-                        if (bound.second.channel == "custom") originOf(loginUrl) else null,
-                    )
+                    WebViewScopeRegistry.markDestroyed(scopeKey, originOf(loginUrl))
                 }
                 return ok && domDestroyed.get()
             }
@@ -3053,7 +3196,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 WebViewScopeRegistry.Entry(
                     "dom", bound.second.channel,
                     call.argument<String>("accountId") ?: "", profileId, gate.epoch,
-                    origin = if (bound.second.channel == "custom") originOf(loginUrl) else null,
+                    // origin 全渠道登记实际登录 origin,与 Dart login
+                    // scope 同表;dom 非 custom Dart 传 null 查询匹配任意。
+                    origin = originOf(loginUrl),
                 ) {
                     finish(null, if (submitted.get()) "POST_GATE_CLOSED" else "PRE_GATE_CLOSED")
                 },
@@ -3157,21 +3302,140 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if(lm&&(parseFloat(lm[2])<=parseFloat(lm[4])||parseFloat(lm[3])<=parseFloat(lm[1])))return true;
                     return false;
                   }
-                  function clipInsetRect(st,nr){
-                    var clip=((st.clipPath||st.webkitClipPath||'')+'').toLowerCase();
-                    var im=clip.match(/inset\(\s*([^)]+)\)/);
-                    if(!im)return null;
-                    var toks=im[1].replace(/\s+round[\s\S]*/,'').trim().split(/\s+/);
-                    function px(tok,dim){
-                      var v=parseFloat(tok);
-                      if(isNaN(v))return 0;
-                      return tok.indexOf('%')>=0?v*dim/100:v;
+                  // clip/clip-path 几何包围盒:与元素矩形求交集判
+                  // 实质可见面积,inset/polygon/circle/ellipse/
+                  // rect/xywh/legacy clip 全覆盖;无法解析的
+                  // clip-path(path/url/calc/var 等)回 'unknown'
+                  // fail-closed,不被小裁剪绕过判 shown。
+                  function clipCoord(tok,dim,origin){
+                    tok=String(tok||'').trim().toLowerCase();
+                    if(tok==='left'||tok==='top')return origin;
+                    if(tok==='right'||tok==='bottom')return origin+dim;
+                    if(tok==='center')return origin+dim/2;
+                    var v=parseFloat(tok);
+                    if(isNaN(v))return null;
+                    if(tok.indexOf('%')>=0)return origin+v*dim/100;
+                    return origin+v;
+                  }
+                  function clipLen(tok,dim){
+                    tok=String(tok||'').trim().toLowerCase();
+                    var v=parseFloat(tok);
+                    if(isNaN(v))return null;
+                    return tok.indexOf('%')>=0?v*dim/100:v;
+                  }
+                  function clipRect(st,nr){
+                    var clip=((st.clipPath||st.webkitClipPath||'')+'').trim().toLowerCase();
+                    var legacy=((st.clip||'')+'').trim().toLowerCase();
+                    var out=null;
+                    function merge(r){
+                      if(!r)return;
+                      out=out?{left:Math.max(out.left,r.left),right:Math.min(out.right,r.right),
+                        top:Math.max(out.top,r.top),bottom:Math.min(out.bottom,r.bottom)}:r;
                     }
-                    var t=px(toks[0],nr.height);
-                    var rt=px(toks.length>1?toks[1]:toks[0],nr.width);
-                    var b=px(toks.length>2?toks[2]:toks[0],nr.height);
-                    var l=px(toks.length>3?toks[3]:(toks.length>1?toks[1]:toks[0]),nr.width);
-                    return {left:nr.left+l,right:nr.right-rt,top:nr.top+t,bottom:nr.bottom-b};
+                    if(clip&&clip!=='none'){
+                      if(['border-box','padding-box','content-box','margin-box','fill-box','stroke-box','view-box'].indexOf(clip)>=0){
+                        merge({left:nr.left,right:nr.right,top:nr.top,bottom:nr.bottom});
+                      }else if(clip.indexOf('inset(')===0){
+                        var im=clip.match(/inset\(\s*([^)]+)\)/);
+                        if(!im)return 'unknown';
+                        var toks=im[1].replace(/\s+round[\s\S]*/,'').trim().split(/\s+/);
+                        var t=clipLen(toks[0],nr.height);
+                        var rt=clipLen(toks.length>1?toks[1]:toks[0],nr.width);
+                        var b=clipLen(toks.length>2?toks[2]:toks[0],nr.height);
+                        var l=clipLen(toks.length>3?toks[3]:(toks.length>1?toks[1]:toks[0]),nr.width);
+                        if(t===null||rt===null||b===null||l===null)return 'unknown';
+                        merge({left:nr.left+l,right:nr.right-rt,top:nr.top+t,bottom:nr.bottom-b});
+                      }else if(clip.indexOf('polygon(')===0){
+                        var pm=clip.match(/polygon\(([^)]+)\)/);
+                        if(!pm)return 'unknown';
+                        var pts=pm[1].replace(/^(evenodd|nonzero)\s*,/,'').split(',');
+                        var xs=[],ys=[];
+                        for(var i=0;i<pts.length;i++){
+                          var xy=pts[i].trim().split(/\s+/);
+                          if(xy.length<2)return 'unknown';
+                          var x=clipCoord(xy[0],nr.width,nr.left);
+                          var y=clipCoord(xy[1],nr.height,nr.top);
+                          if(x===null||y===null)return 'unknown';
+                          xs.push(x);ys.push(y);
+                        }
+                        if(!xs.length)return 'unknown';
+                        merge({left:Math.min.apply(null,xs),right:Math.max.apply(null,xs),
+                          top:Math.min.apply(null,ys),bottom:Math.max.apply(null,ys)});
+                      }else if(clip.indexOf('circle(')===0){
+                        var cm=clip.match(/circle\(\s*([^)]+)\)/);
+                        if(!cm)return 'unknown';
+                        var cparts=cm[1].split(/\s+at\s+/);
+                        var rtok=cparts[0].trim().split(/\s+/)[0];
+                        var rad=(rtok==='closest-side'||rtok==='farthest-side')?
+                          Math.min(nr.width,nr.height)/2:clipLen(rtok,Math.sqrt(nr.width*nr.width+nr.height*nr.height)/Math.sqrt(2));
+                        if(rad===null)return 'unknown';
+                        var cx=nr.left+nr.width/2,cy=nr.top+nr.height/2;
+                        if(cparts.length>1){
+                          var cp=cparts[1].trim().split(/\s+/);
+                          cx=clipCoord(cp[0],nr.width,nr.left);
+                          cy=clipCoord(cp.length>1?cp[1]:'center',nr.height,nr.top);
+                          if(cx===null||cy===null)return 'unknown';
+                        }
+                        merge({left:cx-rad,right:cx+rad,top:cy-rad,bottom:cy+rad});
+                      }else if(clip.indexOf('ellipse(')===0){
+                        var em=clip.match(/ellipse\(\s*([^)]+)\)/);
+                        if(!em)return 'unknown';
+                        var eparts=em[1].split(/\s+at\s+/);
+                        var etoks=eparts[0].trim().split(/\s+/);
+                        var rx=clipLen(etoks[0],nr.width);
+                        var ry=clipLen(etoks.length>1?etoks[1]:etoks[0],nr.height);
+                        if(rx===null||ry===null)return 'unknown';
+                        var ex=nr.left+nr.width/2,ey=nr.top+nr.height/2;
+                        if(eparts.length>1){
+                          var ep=eparts[1].trim().split(/\s+/);
+                          ex=clipCoord(ep[0],nr.width,nr.left);
+                          ey=clipCoord(ep.length>1?ep[1]:'center',nr.height,nr.top);
+                          if(ex===null||ey===null)return 'unknown';
+                        }
+                        merge({left:ex-rx,right:ex+rx,top:ey-ry,bottom:ey+ry});
+                      }else if(clip.indexOf('rect(')===0){
+                        var rm=clip.match(/rect\(\s*([^)]+)\)/);
+                        if(!rm)return 'unknown';
+                        var rtoks=rm[1].trim().split(/[\s,]+/);
+                        if(rtoks.length<4)return 'unknown';
+                        var rtop=clipCoord(rtoks[0],nr.height,nr.top);
+                        var rright=clipCoord(rtoks[1],nr.width,nr.left);
+                        var rbottom=clipCoord(rtoks[2],nr.height,nr.top);
+                        var rleft=clipCoord(rtoks[3],nr.width,nr.left);
+                        if(rtop===null||rright===null||rbottom===null||rleft===null)return 'unknown';
+                        merge({left:rleft,right:rright,top:rtop,bottom:rbottom});
+                      }else if(clip.indexOf('xywh(')===0){
+                        var xm=clip.match(/xywh\(\s*([^)]+)\)/);
+                        if(!xm)return 'unknown';
+                        var xtoks=xm[1].replace(/\s+round[\s\S]*/,'').trim().split(/\s+/);
+                        if(xtoks.length<4)return 'unknown';
+                        var xl=clipCoord(xtoks[0],nr.width,nr.left);
+                        var xt=clipCoord(xtoks[1],nr.height,nr.top);
+                        var xw=clipLen(xtoks[2],nr.width);
+                        var xh=clipLen(xtoks[3],nr.height);
+                        if(xl===null||xt===null||xw===null||xh===null)return 'unknown';
+                        merge({left:xl,right:xl+xw,top:xt,bottom:xt+xh});
+                      }else{
+                        return 'unknown';
+                      }
+                    }
+                    if(legacy&&legacy!=='auto'&&legacy!=='none'){
+                      var lm=legacy.match(/rect\(\s*([^)]+)\)/);
+                      if(!lm)return 'unknown';
+                      var ltoks=lm[1].trim().split(/[\s,]+/);
+                      if(ltoks.length<4)return 'unknown';
+                      function legacyCoord(tok,dim,origin,edge){
+                        if(tok==='auto')return edge;
+                        return clipCoord(tok,dim,origin);
+                      }
+                      var ltop=legacyCoord(ltoks[0],nr.height,nr.top,nr.top);
+                      var lright=legacyCoord(ltoks[1],nr.width,nr.left,nr.right);
+                      var lbottom=legacyCoord(ltoks[2],nr.height,nr.top,nr.bottom);
+                      var lleft=legacyCoord(ltoks[3],nr.width,nr.left,nr.left);
+                      if(ltop===null||lright===null||lbottom===null||lleft===null)return 'unknown';
+                      merge({left:lleft,right:lright,top:ltop,bottom:lbottom});
+                    }
+                    return out;
                   }
                   function shown(e){try{
                     if(!e)return false;
@@ -3200,19 +3464,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                       // 元素自身 hidden/collapse 一律不可见。
                       if(node===e&&st.visibility!=='visible')return false;
                       var op=parseFloat(st.opacity||'1');
-                      if(!isNaN(op)){opacity*=op;if(opacity<=0.02)return false;}
+                      if(!isNaN(op)){opacity*=op;if(opacity<=0.05)return false;}
                       var fm=((st.filter||'')+'').toLowerCase().match(/opacity\(\s*([0-9.]+)(%?)\)/);
-                      if(fm){var fv=parseFloat(fm[1]);if(fm[2]==='%')fv/=100;if(fv<=0.02)return false;}
+                      if(fm){var fv=parseFloat(fm[1]);if(fm[2]==='%')fv/=100;opacity*=fv;if(opacity<=0.05)return false;}
+                      if(node===e&&(!e.children||e.children.length===0)&&
+                          ((e.innerText||e.textContent||'')+'').trim()&&
+                          alphaOf(st.webkitTextFillColor||st.color)<=0.05&&
+                          (!st.backgroundImage||st.backgroundImage==='none'))return false;
                       if(maskFullyTransparent(st))return false;
                       var nr=node.getBoundingClientRect();
                       if(clipFully(st,{width:nr.width,height:nr.height}))return false;
-                      var cir=clipInsetRect(st,nr);
-                      if(cir&&node!==e)intersect(cir,true,true);
-                      if(cir&&node===e){
-                        var selfClip={left:Math.max(v.left,cir.left),right:Math.min(v.right,cir.right),
-                          top:Math.max(v.top,cir.top),bottom:Math.min(v.bottom,cir.bottom)};
-                        v=selfClip;
-                      }
+                      var cir=clipRect(st,nr);
+                      if(cir==='unknown')return false;
+                      if(cir)intersect(cir,true,true);
+                      if(v.right-v.left<=0||v.bottom-v.top<=0)return false;
                       if(node!==e){
                         var ox=st.overflowX||'',oy=st.overflowY||'';
                         var clipX=(ox==='hidden'||ox==='clip'||ox==='auto'||ox==='scroll');
@@ -3249,11 +3514,22 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                       node=parent;
                     }
                     if(node||!reachedRoot)return false;
+                    if(opacity<=0.05)return false;
                     // 离屏判定:static/absolute/fixed 一律须与顶层视口
                     // 有实质交集(负边距/translate/滚动容器外克隆不算
-                    // shown),交集至少 4x4,边缘细条不算。
+                    // shown)。实质面积至少 8x8(4x4 小元素不算);
+                    // 文本元素例外:有可见文本且交集至少 4x4。
                     intersect({left:0,right:topWin.innerWidth,top:0,bottom:topWin.innerHeight},true,true);
-                    return v.right-v.left>=4&&v.bottom-v.top>=4;
+                    var vw=v.right-v.left,vh=v.bottom-v.top;
+                    if(vw>=8&&vh>=8)return true;
+                    var tag=(e.tagName||'').toLowerCase();
+                    var hasText=((e.innerText||e.textContent||e.value||e.placeholder||'')+'').trim().length>0;
+                    var textEl=hasText&&(tag==='a'||tag==='button'||tag==='input'||
+                      tag==='textarea'||tag==='select'||tag==='label'||
+                      e.getAttribute&&(e.getAttribute('role')==='button'||
+                      e.getAttribute('contenteditable')!==null)||
+                      (!e.children||e.children.length===0));
+                    return textEl&&vw>=4&&vh>=4;
                   }catch(x){return false;}}
                   function docs(d,acc,dep){
                     dep=dep||0;
@@ -3682,26 +3958,82 @@ private object WebViewScopeRegistry {
     )
 
     // 唯一句柄登记:同 key 多代际/同账号旧面销毁失败时句柄保留
-    // 可重试,不被新登记覆盖丢弃(活 WS 不失联)。墓碑按
-    // baseKey|origin 精确结算:指定 origin 只认同 origin 墓碑,
-    // 未指定 origin 且无活面时认该 key 任一墓碑(Dart 未带
-    // origin 的销毁不假死锁)。
+    // 可重试,不被新登记覆盖丢弃(活 WS 不失联)。
+    // origin 统一口径:登记缺省 origin 时以渠道 canonical origin
+    // 填充(custom 无 canonical,必须精确 origin);查询时
+    // null-origin 登记条目按渠道匹配(非 custom),墓碑键一律
+    // baseKey|effectiveOrigin,不再出现 base| 与 base|origin
+    // 不符导致 destroyMatching 永久 false 的死锁。
+    // 销毁失败可重试结算:失败首次时刻登记,宽限期内如实回
+    // false fail-closed;超过宽限仍未确认则过期清理(摘登记+
+    // 墓碑)不永久拒新 scope——门已关、流量守卫仍拦,过期
+    // 结算不复活页面。无活面无墓碑的销毁请求同样先记待结算
+    // 并回 false(防登记竞态冒充已销毁),宽限后重试结算 true;
+    // 待结算期间新登记同 base 不清待结算,后续重试销毁活面。
     private data class Holder(val id: String, val entry: Entry)
 
     private val entries = mutableMapOf<String, Holder>()
     private val destroyedKeys = linkedSetOf<String>()
+    private val destroyFailures = mutableMapOf<String, Long>()
+    private val pendingDestroys = linkedMapOf<String, Long>()
     private var seq = 0L
+
+    private const val DESTROY_GRACE_MS = 120_000L
+
+    private fun canonicalOrigin(channel: String): String? = when (channel) {
+        "muse" -> "https://muse.ai"
+        "hark" -> "https://app.hark.com"
+        "cue" -> "https://cue.im"
+        "xiaodou" -> "https://www.doubao.com"
+        "dot" -> "https://chatgpt.com"
+        "instinct" -> "https://app.instinct.com"
+        "grok" -> "https://x.com"
+        "gemini" -> "https://gemini.google.com"
+        else -> null
+    }
+
+    private fun effectiveOrigin(channel: String, origin: String?): String =
+        origin ?: canonicalOrigin(channel) ?: ""
 
     private fun baseKey(kind: String, channel: String, accountId: String, profileId: String, epoch: Long) =
         "$kind:$channel:$accountId:$profileId:$epoch"
 
     private fun baseKey(e: Entry) = baseKey(e.kind, e.channel, e.accountId, e.profileId, e.epoch)
 
+    private fun tombKey(base: String, channel: String, origin: String?) =
+        base + "|" + effectiveOrigin(channel, origin)
+
     private fun tombstone(e: Entry) {
         synchronized(entries) {
-            destroyedKeys.add(baseKey(e) + "|" + (e.origin ?: ""))
+            destroyedKeys.add(tombKey(baseKey(e), e.channel, e.origin))
             while (destroyedKeys.size > 256) destroyedKeys.remove(destroyedKeys.first())
+            pendingDestroys.remove(tombKey(baseKey(e), e.channel, e.origin))
         }
+    }
+
+    // 销毁一次:成功摘登记+墓碑;失败记首次失败时刻,宽限内
+    // 保留登记可重试,超宽限过期清理结算(见上)。
+    private fun destroyHolder(holder: Holder): Boolean {
+        val ok = try { holder.entry.destroy() } catch (_: Exception) { false }
+        if (ok) {
+            synchronized(entries) {
+                entries.remove(holder.id)
+                destroyFailures.remove(holder.id)
+            }
+            tombstone(holder.entry)
+            return true
+        }
+        val now = System.currentTimeMillis()
+        val first = synchronized(entries) { destroyFailures.getOrPut(holder.id) { now } }
+        if (now - first >= DESTROY_GRACE_MS) {
+            synchronized(entries) {
+                entries.remove(holder.id)
+                destroyFailures.remove(holder.id)
+            }
+            tombstone(holder.entry)
+            return true
+        }
+        return false
     }
 
     fun register(entry: Entry): String {
@@ -3713,17 +4045,13 @@ private object WebViewScopeRegistry {
                 it.entry.kind == entry.kind && it.entry.accountId == entry.accountId
             }
             entries[holder.id] = holder
+            // 同 base 墓碑随新登记清除;待结算销毁不清(竞态下
+            // 后续 destroyMatching 仍须销毁此活面)。
             destroyedKeys.removeAll { it.startsWith(baseKey(entry) + "|") }
         }
         // 旧面销毁失败保留登记,后续 destroyMatching 可重试;
-        // 成功才摘登记并记墓碑。
-        for (old in stale) {
-            val ok = try { old.entry.destroy() } catch (_: Exception) { false }
-            if (ok) {
-                synchronized(entries) { entries.remove(old.id) }
-                tombstone(old.entry)
-            }
-        }
+        // 成功/过期清理才摘登记并记墓碑。
+        for (old in stale) destroyHolder(old)
         return holder.id
     }
 
@@ -3731,27 +4059,25 @@ private object WebViewScopeRegistry {
     fun unregister(id: String?): Boolean {
         if (id == null) return false
         val holder = synchronized(entries) { entries[id] } ?: return false
-        val ok = try { holder.entry.destroy() } catch (_: Exception) { false }
-        if (ok) {
-            synchronized(entries) { entries.remove(id) }
-            tombstone(holder.entry)
-        }
-        return ok
+        return destroyHolder(holder)
     }
 
     /** 本地销毁确认后记墓碑(看门狗/dispose 路径):origin 以登记
-     *  条目为准精确结算,调用方传错 origin 不扩大结算。 */
+     *  条目有效 origin 为准精确结算,调用方传错 origin 不扩大;
+     *  登记已摘时以句柄 baseKey 的渠道 canonical 统一墓碑键。 */
     fun markDestroyed(id: String?, origin: String? = null) {
         if (id == null) return
         val holder = synchronized(entries) { entries.remove(id) }
         if (holder != null) {
+            synchronized(entries) { destroyFailures.remove(id) }
             tombstone(holder.entry)
         } else {
-            // 登记已摘(重复确认):以句柄 baseKey+调用方 origin 记墓碑。
             val base = id.substringBefore("#")
+            val channel = base.split(":").getOrNull(1) ?: ""
             synchronized(entries) {
-                destroyedKeys.add(base + "|" + (origin ?: ""))
+                destroyedKeys.add(tombKey(base, channel, origin))
                 while (destroyedKeys.size > 256) destroyedKeys.remove(destroyedKeys.first())
+                pendingDestroys.remove(tombKey(base, channel, origin))
             }
         }
     }
@@ -3761,50 +4087,56 @@ private object WebViewScopeRegistry {
         profileId: String, epoch: Long, origin: String? = null,
     ): Boolean {
         val wantBase = baseKey(kind, channel, accountId, profileId, epoch)
+        val wantKey = tombKey(wantBase, channel, origin)
         val mine: List<Holder>
         synchronized(entries) {
             mine = entries.values.filter {
                 it.entry.kind == kind && it.entry.channel == channel &&
                     it.entry.accountId == accountId && it.entry.profileId == profileId &&
                     it.entry.epoch == epoch &&
-                    (origin == null || it.entry.origin == origin)
+                    // 精确 origin 匹配;非 custom 登记 origin 缺省
+                    // 按渠道匹配,不因 Dart 传 origin 而漏毁活面。
+                    (origin == null || it.entry.origin == origin ||
+                        (channel != "custom" && it.entry.origin == null))
             }
             if (mine.isEmpty()) {
-                // 同 key 仍有活面(origin 不符)不得冒充已销毁。
+                // 同 base 仍有活面(custom 异 origin)不得冒充已销毁。
                 if (entries.values.any { baseKey(it.entry) == wantBase }) return false
-                return if (origin != null) {
-                    destroyedKeys.contains(wantBase + "|" + origin)
-                } else {
+                if (destroyedKeys.contains(wantKey)) return true
+                // 旧墓碑键 base|(origin 缺省年代)与非 custom 任一
+                // origin 墓碑同认,墓碑键统一后不再假死锁。
+                if (destroyedKeys.contains(wantBase + "|")) return true
+                if (channel != "custom" &&
                     destroyedKeys.any { it.startsWith(wantBase + "|") }
+                ) return true
+                // 无活面无墓碑:先记待结算回 false(fail-closed
+                // 防登记竞态),宽限后重试过期结算,不永久拒。
+                val now = System.currentTimeMillis()
+                val first = pendingDestroys.getOrPut(wantKey) { now }
+                while (pendingDestroys.size > 256) {
+                    pendingDestroys.remove(pendingDestroys.keys.first())
                 }
+                if (now - first >= DESTROY_GRACE_MS) {
+                    pendingDestroys.remove(wantKey)
+                    destroyedKeys.add(wantKey)
+                    while (destroyedKeys.size > 256) {
+                        destroyedKeys.remove(destroyedKeys.first())
+                    }
+                    return true
+                }
+                return false
             }
         }
         var ok = true
-        for (holder in mine) {
-            val destroyed = try { holder.entry.destroy() } catch (_: Exception) { false }
-            if (destroyed) {
-                synchronized(entries) { entries.remove(holder.id) }
-                tombstone(holder.entry)
-            } else {
-                // 失败保留登记可重试,不摘句柄。
-                ok = false
-            }
-        }
+        for (holder in mine) if (!destroyHolder(holder)) ok = false
         return ok
     }
 
     fun destroyAll() {
         val all = synchronized(entries) { entries.values.toList() }
-        for (holder in all) {
-            val ok = try { holder.entry.destroy() } catch (_: Exception) { false }
-            if (ok) {
-                synchronized(entries) { entries.remove(holder.id) }
-                tombstone(holder.entry)
-            }
-        }
+        for (holder in all) destroyHolder(holder)
     }
 }
-
 /**
  * 页面流量守卫(document-start 注入,全 frame):shouldInterceptRequest
  * 拦不住 WebSocket/fetch/XHR/EventSource/beacon/Worker/SW 注册与
@@ -4167,6 +4499,11 @@ private fun trafficGuardJs(
             // 同步 XHR 与带凭据 URL fail-closed 拒绝。
             if(win.XMLHttpRequest){
               var ET=win.EventTarget;
+              // URL/method 存闭包 WeakMap 私有状态:公共 _url/url/
+              // _method 只读 getter 无 setter,页面改写公共属性
+              // 无法把已校验目标换成 evil;send 时再重检白名单。
+              var xhrState=null;
+              try{xhrState=new win.WeakMap();}catch(e){}
               class GuardedXHR extends ET{
                 constructor(){
                   super();
@@ -4178,7 +4515,20 @@ private fun trafficGuardJs(
                   this.onreadystatechange=null;this.onloadstart=null;
                   this.onprogress=null;this.onload=null;this.onerror=null;
                   this.onabort=null;this.ontimeout=null;this.onloadend=null;
-                  this._method='GET';this._url='';this._headers={};
+                  var st={method:'GET',url:''};
+                  if(xhrState)xhrState.set(this,st);
+                  var self0=this;
+                  ['_url','url'].forEach(function(n){
+                    try{O.defineProperty(self0,n,{
+                      get:function(){return st.url;},
+                      configurable:false,enumerable:true
+                    });}catch(e){}
+                  });
+                  try{O.defineProperty(this,'_method',{
+                    get:function(){return st.method;},
+                    configurable:false,enumerable:true
+                  });}catch(e){}
+                  this._headers={};
                   this._headerOrder=[];this._sent=false;this._done=false;
                   this._controller=null;this._timer=null;this._mime=null;
                   this._respHeaders=null;
@@ -4217,8 +4567,10 @@ private fun trafficGuardJs(
                   if(password!==undefined&&password!==null&&String(password)!=='')blocked();
                   var m=String(method).toUpperCase();
                   if(m.length===0||/[^A-Z0-9_-]/.test(m)||m.charAt(0)<'A'||m.charAt(0)>'Z')blocked();
-                  this._method=m;
-                  this._url=checkedOrBlock(url,'connect');
+                  var abs=checkedOrBlock(url,'connect');
+                  var st=xhrState?xhrState.get(this):null;
+                  if(!st)blocked();
+                  st.method=m;st.url=abs;
                   this._headers={};this._headerOrder=[];
                   this._sent=false;this._done=false;
                   this.status=0;this.statusText='';this.response=null;
@@ -4266,6 +4618,12 @@ private fun trafficGuardJs(
                 }
                 send(body){
                   if(this.readyState!==1||this._sent)throw new DE('InvalidStateError','InvalidStateError');
+                  // 发送时重检私有 URL 白名单(防 open 后状态被
+                  // 任何路径篡改),只用重检后的绝对串发请求。
+                  var st=xhrState?xhrState.get(this):null;
+                  var sendUrl=st?checked(st.url,'connect'):null;
+                  if(!sendUrl)blocked();
+                  var sendMethod=st.method;
                   this._sent=true;
                   var self=this;
                   var headers={};
@@ -4273,7 +4631,7 @@ private fun trafficGuardJs(
                     headers[pair[0]]=self._headers[pair[1]];
                   });
                   var payload=body===undefined?null:body;
-                  if(this._method==='GET'||this._method==='HEAD')payload=null;
+                  if(sendMethod==='GET'||sendMethod==='HEAD')payload=null;
                   if(payload&&win.Document&&payload instanceof win.Document){
                     try{
                       payload=new win.XMLSerializer().serializeToString(payload);
@@ -4300,7 +4658,7 @@ private fun trafficGuardJs(
                     },this.timeout);
                   }
                   var init={
-                    method:this._method,headers:headers,body:payload,
+                    method:sendMethod,headers:headers,body:payload,
                     redirect:'error',
                     credentials:this.withCredentials?'include':'same-origin'
                   };
@@ -4309,10 +4667,10 @@ private fun trafficGuardJs(
                     this._finishError('error');
                     return;
                   }
-                  NativeFetch.call(win,this._url,init).then(function(resp){
+                  NativeFetch.call(win,sendUrl,init).then(function(resp){
                     self.status=resp.status;
                     self.statusText=resp.statusText||'';
-                    self.responseURL=resp.url||self._url;
+                    self.responseURL=resp.url||sendUrl;
                     self._respHeaders=resp.headers||null;
                     self._setState(2);
                     var total=0;
@@ -4435,11 +4793,30 @@ private fun trafficGuardJs(
             // EventSource 改 fetch 流式实现(redirect error),
             // 原生自动重连只在已打开后网络中断时保留并限速。
             if(win.EventSource){
+              // URL/withCredentials 存闭包 WeakMap 私有状态:公共
+              // url/_url/withCredentials 只读 getter,改写公共
+              // 属性无法换目标;每次连接/重连重检白名单。
+              var esState=null;
+              try{esState=new win.WeakMap();}catch(e){}
               class GuardedEventSource extends win.EventTarget{
                 constructor(url,opts){
                   super();
-                  this.url=checkedOrBlock(url,'event');
-                  this.withCredentials=!!(opts&&opts.withCredentials);
+                  var st={
+                    url:checkedOrBlock(url,'event'),
+                    withCredentials:!!(opts&&opts.withCredentials)
+                  };
+                  if(esState)esState.set(this,st);
+                  var self0=this;
+                  ['url','_url'].forEach(function(n){
+                    try{O.defineProperty(self0,n,{
+                      get:function(){return st.url;},
+                      configurable:false,enumerable:true
+                    });}catch(e){}
+                  });
+                  try{O.defineProperty(this,'withCredentials',{
+                    get:function(){return st.withCredentials;},
+                    configurable:false,enumerable:true
+                  });}catch(e){}
                   this.readyState=0;
                   this.onopen=null;this.onmessage=null;this.onerror=null;
                   this._closed=false;this._controller=null;
@@ -4455,6 +4832,9 @@ private fun trafficGuardJs(
                 }
                 _connect(isReconnect){
                   if(this._closed)return;
+                  var st=esState?esState.get(this):null;
+                  var abs=st?checked(st.url,'event'):null;
+                  if(!abs){this._fail();return;}
                   var self=this;
                   var headers={'Accept':'text/event-stream'};
                   if(isReconnect&&this._lastId)headers['Last-Event-ID']=this._lastId;
@@ -4467,12 +4847,12 @@ private fun trafficGuardJs(
                   }catch(e){}
                   var init={
                     method:'GET',headers:headers,redirect:'error',
-                    credentials:this.withCredentials?'include':'same-origin',
+                    credentials:st.withCredentials?'include':'same-origin',
                     cache:'no-store'
                   };
                   if(controller)init.signal=controller.signal;
                   if(!NativeFetch){this._fail();return;}
-                  NativeFetch.call(win,this.url,init).then(function(resp){
+                  NativeFetch.call(win,abs,init).then(function(resp){
                     var ctype='';
                     try{ctype=(resp.headers.get('content-type')||'').toLowerCase();}catch(e){}
                     if(resp.status!==200||ctype.indexOf('text/event-stream')<0){
@@ -4525,7 +4905,7 @@ private fun trafficGuardJs(
                       var ev;
                       try{
                         ev=new win.MessageEvent(type,{
-                          data:data,origin:new U(this.url).origin,
+                          data:data,origin:new U((esState&&esState.get(this))?esState.get(this).url:this.url).origin,
                           lastEventId:this._lastId
                         });
                       }catch(e){
@@ -4776,6 +5156,30 @@ private fun trafficGuardJs(
                 }
               }catch(e){}
             }
+            // 分离(detached)子树根:沿 parentNode/shadow host 上溯
+            // 到顶,outerHTML 替换节点在父/分离根下而非 this 子树,
+            // 只扫 this 会漏掉新 iframe。
+            function rootOf(node){
+              var cur=node,guard=0;
+              while(cur&&guard++<300){
+                if(cur.parentNode){cur=cur.parentNode;continue;}
+                var root=null;
+                try{root=cur.getRootNode?cur.getRootNode():null;}catch(e){}
+                if(root&&root.host&&root.host!==cur){cur=root.host;continue;}
+                break;
+              }
+              return cur||node;
+            }
+            function sanitizeAndScanRoot(node){
+              if(!node)return;
+              var root=rootOf(node);
+              // 分离根整树扫;已连接文档只扫父子树(outerHTML
+              // 替换节点所在层),不全文档重复净化。
+              var target=(root&&root.nodeType!==9)?root:(node.parentNode||node);
+              sanitizeNode(target,true);
+              scanFrames(target);
+              if(target!==node){sanitizeNode(node,true);scanFrames(node);}
+            }
             function attrVal(el,name){
               try{
                 if(!el.getAttribute)return null;
@@ -4917,7 +5321,7 @@ private fun trafficGuardJs(
                 // 无坏节点时回原串,不改变页面标记语义;有坏节点
                 // 才用净化后序列化串。
                 return before===after?s:after;
-              }catch(e){return s;}
+              }catch(e){return '';}
             }
             function wrapInsert(proto,name){
               if(!proto||!proto[name])return;
@@ -4926,9 +5330,11 @@ private fun trafficGuardJs(
                 sanitizeArgs(arguments);
                 var r=nativeM.apply(this,arguments);
                 for(var i=0;i<arguments.length;i++){
-                  if(arguments[i]&&typeof arguments[i]==='object')scanFrames(arguments[i]);
+                  if(arguments[i]&&typeof arguments[i]==='object'){
+                    sanitizeAndScanRoot(arguments[i]);
+                  }
                 }
-                scanFrames(this);
+                sanitizeAndScanRoot(this);
                 return r;
               });
             }
@@ -4943,8 +5349,13 @@ private fun trafficGuardJs(
                   get:d.get,
                   set:function(v){
                     var s=sanitizeHtmlString(v);
+                    // outerHTML 新节点落在父节点/分离根下:设置前
+                    // 记根,设置后整根净化+帧同步安装守卫(含
+                    // detached 子树 iframe),不只扫 this。
+                    var rootBefore=rootOf(this);
                     nativeSet.call(this,s);
-                    scanFrames(this);
+                    sanitizeAndScanRoot(rootBefore);
+                    sanitizeAndScanRoot(this);
                   },
                   configurable:false,enumerable:d.enumerable
                 });
@@ -5006,21 +5417,39 @@ private fun trafficGuardJs(
                 if(!ctor||!ctor.prototype)return;
                 var d=null;
                 try{d=O.getOwnPropertyDescriptor(ctor.prototype,spec[1]);}catch(e){}
-                if(!d||!d.set)return;
+                if(!d||!d.set){
+                  // iframe src setter 无从安装即 fail-closed,不留
+                  // 无校验赋值面。
+                  if(spec[0]==='HTMLIFrameElement'&&spec[1]==='src'){
+                    failures.push('HTMLIFrameElement.src');
+                  }
+                  return;
+                }
                 var nativeSet=d.set,nativeGet=d.get,purpose=spec[2];
+                var isFrameSrc=(spec[0]==='HTMLIFrameElement'||spec[0]==='HTMLFrameElement')&&spec[1]==='src';
                 try{
                   O.defineProperty(ctor.prototype,spec[1],{
                     get:nativeGet,
                     set:function(v){
                       if(v===undefined||v===null||String(v)===''){
-                        return nativeSet.call(this,'');
+                        var r0=nativeSet.call(this,'');
+                        if(isFrameSrc)installFrame(this);
+                        return r0;
                       }
                       var abs=checked(v,purpose);
                       if(!abs)return;
-                      return nativeSet.call(this,abs);
+                      var r=nativeSet.call(this,abs);
+                      // src 设置后同步给帧窗注入守卫:页面随即经
+                      // frames[]/contentWindow 访问前守卫已在。
+                      if(isFrameSrc)installFrame(this);
+                      return r;
                     },
                     configurable:false,enumerable:d.enumerable
                   });
+                  var nd2=O.getOwnPropertyDescriptor(ctor.prototype,spec[1]);
+                  if(isFrameSrc&&(!nd2||nd2.configurable!==false)){
+                    failures.push(spec[0]+'.'+spec[1]);
+                  }
                 }catch(e){failures.push(spec[0]+'.'+spec[1]);}
               });
               ['HTMLImageElement','HTMLSourceElement'].forEach(function(name){
@@ -5045,6 +5474,7 @@ private fun trafficGuardJs(
               if(win.HTMLIFrameElement&&win.HTMLIFrameElement.prototype){
                 var sdD=null;
                 try{sdD=O.getOwnPropertyDescriptor(win.HTMLIFrameElement.prototype,'srcdoc');}catch(e){}
+                if(!sdD||!sdD.set)failures.push('HTMLIFrameElement.srcdoc');
                 if(sdD&&sdD.set){
                   try{
                     O.defineProperty(win.HTMLIFrameElement.prototype,'srcdoc',{
@@ -5140,8 +5570,7 @@ private fun trafficGuardJs(
                     var p=String(pos);
                     var s=sanitizeHtmlString(html);
                     var r=nativeIAH.call(this,p,s);
-                    scanFrames(this);
-                    if(this.parentNode)scanFrames(this.parentNode);
+                    sanitizeAndScanRoot(this);
                     return r;
                   });
                 }
@@ -5544,9 +5973,7 @@ private class AccountLoginView(
         }
         if (ok && webView == null && children.isEmpty()) {
             loginDestroyed = true
-            WebViewScopeRegistry.markDestroyed(
-                scopeKey, if (gateChannel == "custom") gateOrigin else null,
-            )
+            WebViewScopeRegistry.markDestroyed(scopeKey, gateOrigin)
             if (showMessage && !gateMessageShown) {
                 gateMessageShown = true
                 container.addView(TextView(context).apply {
@@ -5701,7 +6128,7 @@ private class AccountLoginView(
                 scopeKey = WebViewScopeRegistry.register(
                     WebViewScopeRegistry.Entry(
                         "login", channel ?: "", accountId ?: "", profileId!!, gateEpochAtStart,
-                        origin = if (channel == "custom") gateOrigin else null,
+                        origin = gateOrigin,
                     ) { destroyForGate() },
                 )
                 val wv = makeWebView(profileId!!, allowedHosts)

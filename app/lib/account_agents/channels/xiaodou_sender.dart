@@ -61,8 +61,67 @@ class XiaodouSendException implements Exception {
 /// FULL_MSG_NOTIFY 全文覆盖,patch_op 增量(前缀替换/追加),
 /// content_block 文本/代码块按 block_id 累加。
 class XiaodouSseAccumulator {
+  XiaodouSseAccumulator({this.prompt});
+  // 本轮 prompt:用户回声(FULL/END 镜像用户消息)排除用。
+  final String? prompt;
   String? questionId;
   String? conversationId;
+  // FULL/END 全文的 qid 绑定:全文只认同 qid,别轮更长全文
+  // 不覆盖本轮。qid 未知时带 id 的全文先挂起,ACK 冻结后
+  // 同 qid 才应用,异 qid 丢弃。
+  String? _fullQid;
+  ({String text, List<dynamic>? blocks, String qid})? _pendingFull;
+
+  String? _boundQid(Map<String, dynamic> m) {
+    for (final k in const ['reply_id', 'question_id', 'questionId', 'query_id', 'parent_id']) {
+      final v = m[k]?.toString().trim() ?? '';
+      if (v.isNotEmpty) return v;
+    }
+    final msg = m['message'];
+    if (msg is Map) return _boundQid(msg.cast<String, dynamic>());
+    return null;
+  }
+
+  bool _isUserEcho(String text, int? userType) =>
+      userType != 2 &&
+      prompt != null &&
+      prompt!.trim().isNotEmpty &&
+      text.trim() == prompt!.trim();
+
+  /// 全文应用门:返回 true 已应用/可应用,false 挂起或丢弃。
+  bool _applyFullBound(String? boundQid, String text, List<dynamic>? blocks) {
+    final known = questionId ?? pendingQuestionId;
+    if (boundQid != null && known != null && boundQid != known) {
+      return false; // 别轮 FULL/END 更长也不认
+    }
+    if (boundQid != null && _fullQid != null && boundQid != _fullQid) {
+      return false; // 已绑定本轮 qid 的全文不被异 qid 全文覆盖
+    }
+    if (boundQid != null && known == null) {
+      _pendingFull = (text: text, blocks: blocks, qid: boundQid);
+      return false;
+    }
+    if (boundQid != null) _fullQid = boundQid;
+    if (text.trim().isNotEmpty && text.trim().length >= _fullText.trim().length) {
+      _fullText = text;
+    }
+    if (blocks != null) _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+    return true;
+  }
+
+  void _flushPendingFull() {
+    final p = _pendingFull;
+    if (p == null) return;
+    _pendingFull = null;
+    final known = questionId ?? pendingQuestionId;
+    if (known != null && p.qid == known) {
+      _fullQid = p.qid;
+      if (p.text.trim().length >= _fullText.trim().length) _fullText = p.text;
+      if (p.blocks != null) {
+        _applyBlocks(p.blocks!, overwrite: true, prefixReplace: true);
+      }
+    }
+  }
   // 半对 ACK 的 qid 只作轮询 reply_id 精确匹配证据,不与后到
   // cid 拼对冻结;cid 半对不单独采信(轮询 cid 以原生结果为准)。
   String? pendingQuestionId;
@@ -100,15 +159,14 @@ class XiaodouSseAccumulator {
     if (errorCode == null || (specific.contains(code) && !specific.contains(errorCode))) {
       errorCode = code;
     }
+    // 裸 END/错误帧带任意非良性错误码(500 等)一律分类停:
+    // 具体码定类,通用码 protocolChanged fail-closed,不当成功。
     final kind = switch (code) {
       429 => ChannelErrorKind.rateLimited,
       401 || 403 || 710012001 || 710012002 => ChannelErrorKind.auth,
-      426 => ChannelErrorKind.protocolChanged,
-      _ => null,
+      _ => ChannelErrorKind.protocolChanged,
     };
-    if (kind != null) {
-      structuredKind = structuredKind == null ? kind : ChannelFlow.mergeKind(structuredKind!, kind);
-    }
+    structuredKind = structuredKind == null ? kind : ChannelFlow.mergeKind(structuredKind!, kind);
   }
 
   void _upsert(String blockId, String text, {required bool overwrite, required bool prefixReplace, bool isCode = false, String language = ''}) {
@@ -216,7 +274,14 @@ class XiaodouSseAccumulator {
   }
 
   void pushEvent(String eventName, String rawData) {
-    final ev = eventName.trim();
+    var ev = eventName.trim();
+    // END/FULL 别名归一:别名 END 同样定终态消费错误码,
+    // 不因事件名别名漏终态或把镜像补丁当增量继续拼接。
+    if (const {'REPLY_END', 'MSG_END', 'MESSAGE_END', 'STREAM_END', 'END'}.contains(ev)) {
+      ev = 'SSE_REPLY_END';
+    } else if (const {'FULL_MESSAGE_NOTIFY', 'FULL_MSG', 'MESSAGE_NOTIFY'}.contains(ev)) {
+      ev = 'FULL_MSG_NOTIFY';
+    }
     // END 后宽限:全文通知与错误帧仍收(END 常先于 FULL_MSG 到达);
     // 其余增量帧终态吸收,不再拼接改写。
     final isErrorEvent = ev == 'STREAM_ERROR' || ev == 'gateway-error' ||
@@ -240,6 +305,24 @@ class XiaodouSseAccumulator {
       if (endData.isNotEmpty) {
         try {
           final decodedEnd = jsonDecode(endData);
+          if (decodedEnd is num || decodedEnd is String) {
+            // 裸 END 载荷:纯错误码(500/"500")分类停,纯错误词
+            // (captcha_required 等)按分类停,不当成功收尾。
+            final code = decodedEnd is num
+                ? (decodedEnd == decodedEnd.roundToDouble() ? decodedEnd.toInt() : null)
+                : int.tryParse(decodedEnd.trim());
+            if (code != null) {
+              _noteErrorCode(code);
+            } else if (decodedEnd is String && decodedEnd.trim().isNotEmpty) {
+              final kind = ChannelFlow.classifyResponse(200, jsonEncode(decodedEnd.trim()));
+              if (kind != ChannelErrorKind.unknown && kind != ChannelErrorKind.network) {
+                structuredKind = structuredKind == null
+                    ? kind
+                    : ChannelFlow.mergeKind(structuredKind!, kind);
+                errorMsg ??= decodedEnd.trim();
+              }
+            }
+          }
           if (decodedEnd is Map) {
             final val = decodedEnd.cast<String, dynamic>();
             final sk = ChannelFlow.structuredErrorKind(val);
@@ -248,8 +331,8 @@ class XiaodouSseAccumulator {
             }
             final errObj = val['error'] is Map ? (val['error'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
             _noteErrorCode(int.tryParse('${val['error_code'] ?? val['errorCode'] ?? ''}') ??
-                int.tryParse('${val['code'] ?? ''}') ??
-                int.tryParse('${errObj['error_code'] ?? errObj['code'] ?? ''}'));
+                int.tryParse('${val['code'] ?? val['result_code'] ?? val['resultCode'] ?? val['status_code'] ?? val['statusCode'] ?? val['biz_code'] ?? ''}') ??
+                int.tryParse('${errObj['error_code'] ?? errObj['code'] ?? errObj['result_code'] ?? ''}'));
             final msgText = [val['error_msg'], val['error_message'], errObj['error_msg'], errObj['message'], errObj['detail'], val['message'] is String ? val['message'] : null]
                 .map((e) => e is String ? e.trim() : '')
                 .firstWhere((x) => x.isNotEmpty, orElse: () => '');
@@ -258,11 +341,11 @@ class XiaodouSseAccumulator {
             void takeFinal(Map<String, dynamic> m, int? ut) {
               if (ut != 2 && ut != null) return; // 畸形/自己/系统不认 bot
               final txt = extractMessageText(m);
-              if (txt.trim().isNotEmpty && txt.trim().length >= _fullText.trim().length) {
-                _fullText = txt;
-              }
+              if (_isUserEcho(txt, ut)) return; // 用户回声不认最终文本
               final blocks = m['content_block'];
-              if (blocks is List) _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+              // END 全文只认同 qid:别轮镜像全文更长也不覆盖。
+              _applyFullBound(_boundQid(m) ?? _boundQid(val), txt,
+                  blocks is List ? blocks : null);
             }
             final msg = val['message'];
             if (msg is Map) {
@@ -324,6 +407,7 @@ class XiaodouSseAccumulator {
         } else if (qid != null && qid.isNotEmpty) {
           pendingQuestionId ??= qid;
         }
+        _flushPendingFull();
       }
       return;
     }
@@ -346,9 +430,13 @@ class XiaodouSseAccumulator {
       final msgUt = strictUserType(msg['user_type']);
       if (msgUt == 2 || (msgUt == null && (userType == 2 || userType == null))) {
         final txt = extractMessageText(msg);
-        if (txt.trim().isNotEmpty && txt.trim().length >= _fullText.trim().length) _fullText = txt;
-        final blocks = msg['content_block'];
-        if (blocks is List) _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+        if (!_isUserEcho(txt, msgUt ?? userType)) {
+          final blocks = msg['content_block'];
+          // FULL 只认同 qid:别轮全文更长不覆盖本轮,无 id 全文
+          // 按既有相序认;带 id 且 qid 未知先挂起待 ACK 配对。
+          _applyFullBound(_boundQid(msg) ?? _boundQid(val), txt,
+              blocks is List ? blocks : null);
+        }
       }
       return;
     }
@@ -361,6 +449,10 @@ class XiaodouSseAccumulator {
         final p = raw.cast<String, dynamic>();
         final prefixReplace = (p['patch_type'] is num ? (p['patch_type'] as num).toInt() : int.tryParse('${p['patch_type'] ?? ''}')) != 1;
         final pv = (p['patch_value'] is Map ? p['patch_value'] as Map : null)?.cast<String, dynamic>() ?? const <String, dynamic>{};
+        // 镜像补丁只认同 qid:补丁带异 qid 不拼入本轮。
+        final patchQid = _boundQid(p) ?? _boundQid(pv);
+        final knownQid = questionId ?? pendingQuestionId;
+        if (patchQid != null && knownQid != null && patchQid != knownQid) continue;
         final topId = _fallbackBlockId(p['patch_object']?.toString() ?? '');
         final blocks = pv['content_block'];
         if (blocks is List) _applyBlocks(blocks, overwrite: false, prefixReplace: prefixReplace);
@@ -385,12 +477,20 @@ class XiaodouSseAccumulator {
       final msgUt = msg is Map ? strictUserType(msg['user_type']) : null;
       if (msg is Map && (msgUt == 2 || msgUt == null)) {
         final m = msg.cast<String, dynamic>();
-        final blocks = m['content_block'];
-        if (blocks is List) {
-          _applyBlocks(blocks, overwrite: true, prefixReplace: true);
-        } else if (_blocks.isEmpty) {
-          final txt = extractMessageText(m);
-          if (txt.trim().isNotEmpty) _upsert('message', txt, overwrite: false, prefixReplace: true);
+        final bound = _boundQid(m) ?? _boundQid(val);
+        final known = questionId ?? pendingQuestionId;
+        if (bound == null || known == null || bound == known) {
+          final blocks = m['content_block'];
+          if (blocks is List) {
+            if (!_isUserEcho(extractMessageText(m), msgUt)) {
+              _applyBlocks(blocks, overwrite: true, prefixReplace: true);
+            }
+          } else if (_blocks.isEmpty) {
+            final txt = extractMessageText(m);
+            if (txt.trim().isNotEmpty && !_isUserEcho(txt, msgUt)) {
+              _upsert('message', txt, overwrite: false, prefixReplace: true);
+            }
+          }
         }
       }
       final blocks = val['content_block'];
@@ -406,23 +506,52 @@ String? findXiaodouReplyInRecent(
   String? questionId,
   String? conversationId,
   required int startedSec,
+  String? prompt,
 }) {
   int userType(Map<String, dynamic> m) =>
       XiaodouSseAccumulator.strictUserType(m['user_type']) ?? -1;
   int createTime(Map<String, dynamic> m) =>
       (m['create_time'] is num ? (m['create_time'] as num).toInt() : int.tryParse('${m['create_time'] ?? ''}')) ?? 0;
+  bool cidOk(Map<String, dynamic> m) {
+    final cid = m['conversation_id']?.toString().trim() ??
+        m['conversationId']?.toString().trim() ?? '';
+    return conversationId == null ||
+        conversationId.isEmpty ||
+        cid.isEmpty ||
+        cid == conversationId;
+  }
+  bool timeOk(Map<String, dynamic> m) {
+    final t = createTime(m);
+    // 有时间戳须落在发送窗内;缺时间戳靠 qid+cid 配对证据。
+    return t <= 0 || (t >= startedSec - 2 && t <= startedSec + 3600);
+  }
+  bool isEcho(Map<String, dynamic> m) {
+    // 用户回声排除:消息 id 本身就是 qid(用户消息)或文本与
+    // prompt 原文相同且非明确 bot,都不认作回复。
+    final mid = (m['id'] ?? m['message_id'])?.toString().trim() ?? '';
+    if (questionId != null && questionId.isNotEmpty && mid == questionId &&
+        userType(m) != 2) {
+      return true;
+    }
+    if (prompt != null && prompt.trim().isNotEmpty && userType(m) != 2) {
+      return XiaodouSseAccumulator.extractMessageText(m).trim() == prompt.trim();
+    }
+    return false;
+  }
   final indexed = [for (var i = 0; i < messages.length; i++) (i, messages[i])];
-  // qid 精确匹配优先且独占:命中时只认该轮,cid 不符也不误杀
-  // (会话 id 可能已轮换);无 qid 命中才回退时间窗+cid 过滤。
-  // qid 精确匹配时 user_type 缺失(null)不误判 user 回声丢弃 bot
-  // 回复:reply_id=question_id 本身即本轮 bot 证据;时间窗回退
-  // 无此证据,仍只认 user_type=2 防自己 prompt 回声冒充。
+  // qid+cid+时间窗三配对:待 qid(半对 ACK)轮询时会话 qid 池
+  // 里异 cid/异时间窗的同 qid 消息不认;无 qid 命中才回退
+  // 时间窗+cid 过滤。user_type 缺失时 reply_id=qid+cid+时间
+  // 三证据齐才认 bot,回声单独排除。
   final qidMatched = [
     for (final e in indexed)
       if ((userType(e.$2) == 2 || e.$2['user_type'] == null) &&
           questionId != null &&
           questionId.isNotEmpty &&
-          (e.$2['reply_id']?.toString() ?? '') == questionId)
+          (e.$2['reply_id']?.toString().trim() ?? '') == questionId &&
+          cidOk(e.$2) &&
+          timeOk(e.$2) &&
+          !isEcho(e.$2))
         e,
   ];
   final pool = qidMatched.isNotEmpty
@@ -436,10 +565,8 @@ String? findXiaodouReplyInRecent(
                     e.$2['reply_id'].toString().trim() == questionId) &&
                 createTime(e.$2) >= startedSec - 2 &&
                 createTime(e.$2) <= startedSec + 3600 &&
-                (conversationId == null ||
-                    conversationId.isEmpty ||
-                    (e.$2['conversation_id']?.toString().trim() ?? '').isEmpty ||
-                    e.$2['conversation_id'].toString().trim() == conversationId))
+                cidOk(e.$2) &&
+                !isEcho(e.$2))
               e,
         ];
   // 排序:create_time 升序(同刻保持原序),recent 列表常倒序下发,
@@ -484,7 +611,7 @@ abstract final class XiaodouSender {
       ChannelErrorKind? structured;
       String? accError;
       if (e is PlatformException && e.details is String) {
-        final acc = XiaodouSseAccumulator();
+        final acc = XiaodouSseAccumulator(prompt: prompt);
         for (final line in (e.details as String).split('\n')) {
           final tab = line.indexOf('\t');
           if (tab > 0) acc.pushEvent(line.substring(0, tab), line.substring(tab + 1));
@@ -513,7 +640,7 @@ abstract final class XiaodouSender {
           outcome == TurnOutcome.notSubmitted ? '小豆提交前失败: $s' : '小豆发送失败(不重发): $s',
           outcome: outcome, kind: mergedKind, partialText: partial);
     }
-    final acc = XiaodouSseAccumulator();
+    final acc = XiaodouSseAccumulator(prompt: prompt);
     for (final (ev, data) in result.events) {
       acc.pushEvent(ev, data);
     }
@@ -523,12 +650,18 @@ abstract final class XiaodouSender {
           outcome: TurnOutcome.submitted,
           kind: ChannelErrorKind.auth, partialText: acc.combinedText);
     }
-    // 部分文本+429/风控错误码:先抛停号类,不当成功掩盖冷却。
-    if (acc.errorCode == 429 || acc.errorMsg != null) {
+    // 部分文本+任意错误码(429/500/风控):先抛分类停,不当
+    // 成功掩盖冷却。裸 END code500 同样在此停。
+    if (acc.errorCode != null || acc.errorMsg != null) {
       throw XiaodouSendException(
-        acc.errorMsg ?? '小豆限流 429',
+        acc.errorMsg ?? '小豆错误码 ${acc.errorCode}',
         outcome: TurnOutcome.submitted,
-        kind: acc.structuredKind ?? (acc.errorCode == 429 ? ChannelErrorKind.rateLimited : ChannelFlow.classifyNativeError(acc.errorMsg!)),
+        kind: acc.structuredKind ??
+            (acc.errorCode == 429
+                ? ChannelErrorKind.rateLimited
+                : acc.errorMsg != null
+                    ? ChannelFlow.classifyNativeError(acc.errorMsg!)
+                    : ChannelErrorKind.protocolChanged),
         partialText: acc.combinedText,
       );
     }
@@ -554,6 +687,7 @@ abstract final class XiaodouSender {
             questionId: acc.questionId ?? acc.pendingQuestionId,
             conversationId: acc.conversationId ?? result.conversationId,
             startedSec: startedMs ~/ 1000,
+            prompt: prompt,
           );
           if (found != null && found.isNotEmpty) {
             if (found == prevFound && found.length >= text.length) {

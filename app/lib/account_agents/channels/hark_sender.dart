@@ -81,11 +81,16 @@ String mergeHarkPlaceholder(String base, String pending) {
   if (pending.isEmpty) return base;
   if (base.isEmpty) return pending;
   if (base == pending) return base;
+  // 全量前缀关系才合并:pending 以 base 全文开头(或反之)是
+  // 同一文本的长短版,不重复拼。
   if (pending.startsWith(base)) return pending;
-  if (base.length >= 2 && pending.contains(base)) return pending; // pending 为含 base 的完整串,不重复拼
-  if (pending.length > 1 && (base.startsWith(pending) || base.endsWith(pending))) return base;
-  if (pending.length >= 3 && base.contains(pending)) return base;
-  for (var k = pending.length - 1; k > 0; k--) {
+  if (base.startsWith(pending)) return base;
+  // 指纹全量不短合并:短串包含/短重叠(ha/ah、ab/bc)不合成
+  // 不存在的新文本;包含与重叠合并只认足够长的指纹(>=8),
+  // 短串一律按 delta 拼接语义 base+pending 如实保留。
+  if (base.length >= 8 && pending.contains(base)) return pending;
+  if (pending.length >= 8 && base.contains(pending)) return base;
+  for (var k = pending.length - 1; k >= 8; k--) {
     if (base.endsWith(pending.substring(0, k))) {
       return base + pending.substring(k);
     }
@@ -632,21 +637,27 @@ abstract final class HarkSender {
     }
   }
 
-  // 基线长文指纹:新 id 携带基线长文原文/包含基线长文/被基线
-  // 长文包含(重放换 id、加前后缀冒充)不认作本轮回复;
-  // 短文重复回复仍可认。
+  // 基线指纹全量:新 id 携带基线原文(任意长度全文相等)或
+  // 长文包含关系(重放换 id、加前后缀冒充)不认作本轮回复;
+  // responseId 直达候选不走此过滤,真回复与基线同文仍可认。
   static bool _isBaselineLongText(String text, Map<String, String> beforeText) =>
-      text.length >= 80 &&
       beforeText.values.any((b) {
         final base = b.trim();
-        return base.length >= 80 && (base == text || text.contains(base) || base.contains(text));
+        if (base.isEmpty) return false;
+        if (base == text) return true;
+        return text.length >= 80 &&
+            base.length >= 80 &&
+            (text.contains(base) || base.contains(text));
       });
 
-  // 空基线:基线时内容为空的消息槽(预建 response 占位)发送后
-  // 被填充,填充内容是本轮首帧证据,不因 id 在基线集被丢弃;
-  // 基线已有非空内容的消息续写仍排除(别端续写防冒充)。
-  static bool _emptyBaseline(String id, Set<String> beforeIds, Map<String, String> beforeText) =>
-      beforeIds.contains(id) && (beforeText[id]?.trim().isEmpty ?? true);
+  // 空基线槽只认 responseId 绑定候选:基线空槽被非 responseId
+  // 候选填充(claimed)可能是别端/别轮占用冒充,不认;只有
+  // 本轮 responseMessageId 的槽填充才是本轮首帧证据。
+  static bool _emptyBaseline(String id, Set<String> beforeIds,
+          Map<String, String> beforeText, String responseId) =>
+      id == responseId &&
+      beforeIds.contains(id) &&
+      (beforeText[id]?.trim().isEmpty ?? true);
 
   static String _partialText(Map<String, _Msg> messages, Set<String> beforeIds, String responseId,
       [Map<String, String> beforeText = const {}]) {
@@ -654,7 +665,7 @@ abstract final class HarkSender {
     if (d != null && d.role != 'user' && d.content.trim().isNotEmpty) return d.content.trim();
     for (final e in messages.entries) {
       if (e.value.role == 'assistant' && e.value.content.trim().isNotEmpty &&
-          (!beforeIds.contains(e.key) || _emptyBaseline(e.key, beforeIds, beforeText)) &&
+          (!beforeIds.contains(e.key) || _emptyBaseline(e.key, beforeIds, beforeText, responseId)) &&
           !_isBaselineLongText(e.value.content.trim(), beforeText)) {
         return e.value.content.trim();
       }
@@ -684,10 +695,10 @@ abstract final class HarkSender {
     for (final e in messages.entries) {
       final m = e.value;
       if (m.content.trim().isEmpty) continue;
-      // 基线已有非空 id 不认(别端续写防冒充),空基线槽填充认
-      // 本轮首帧;新 id 携带基线长文原文(换 id 重放)同样不认,
+      // 基线已有 id 不认(别端续写/空槽 claimed 冒充),空基线槽
+      // 只认 responseId 绑定;新 id 携带基线原文(换 id 重放)不认,
       // 不以最长文本冒充本轮。
-      if (beforeIds.contains(e.key) && !_emptyBaseline(e.key, beforeIds, beforeText)) continue;
+      if (beforeIds.contains(e.key) && !_emptyBaseline(e.key, beforeIds, beforeText, responseId)) continue;
       if (_isBaselineLongText(m.content.trim(), beforeText)) continue;
       final eligible = m.role == 'assistant' || ((m.placeholder || m.deltaOrigin) && m.role != 'user'); // delta-only占位也是候选,终态由稳定轮数定
       if (!eligible) continue;

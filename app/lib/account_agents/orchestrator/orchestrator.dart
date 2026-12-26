@@ -69,10 +69,31 @@ class ApprovalRequest {
 
   /// 别名规范化:大小写/分隔符/同义名统一,防 payment 别名绕永不自动批。
   static String canonicalToolId(String raw) {
-    final zh = const {'付款':'payment','转账':'payment','删除文件':'file_delete','执行命令':'command_exec','发送消息':'send_to_recipient','填写密码':'credential_fill'}[raw.trim()];
-    if (zh != null) return zh;
+    // 零宽/全角伪装先剥:pay\u200bment/ｐａｙ 不绕永不自动批。
+    final cleaned = raw
+        .replaceAll(RegExp(r'[\u200b-\u200d\ufeff]'), '')
+        .replaceAllMapped(RegExp(r'[\uff01-\uff5e]'),
+            (m) => String.fromCharCode(m[0]!.codeUnitAt(0) - 0xfee0))
+        .trim();
+    // 中文别名子串归一:支付/汇款/删文件/运行命令/发邮件/输密码
+    // 等复合名同样归危险类,不靠精确整串命中。
+    for (final e in const {
+      '付款': 'payment', '支付': 'payment', '转账': 'payment',
+      '汇款': 'payment', '打款': 'payment', '提现': 'payment',
+      '删除': 'file_delete', '删文件': 'file_delete', '清空文件': 'file_delete',
+      '执行命令': 'command_exec', '运行命令': 'command_exec',
+      '执行代码': 'command_exec', '运行代码': 'command_exec', '终端': 'command_exec',
+      '发送消息': 'send_to_recipient', '发消息': 'send_to_recipient',
+      '发送邮件': 'send_to_recipient', '发邮件': 'send_to_recipient',
+      '发送短信': 'send_to_recipient', '发短信': 'send_to_recipient',
+      '填写密码': 'credential_fill', '输入密码': 'credential_fill',
+      '填写验证码': 'credential_fill', '输入验证码': 'credential_fill',
+      '自动填充': 'credential_fill',
+    }.entries) {
+      if (cleaned.contains(e.key)) return e.value;
+    }
     // camelCase 先拆(sendMessage/deleteFile),再小写归一。
-    final camel = raw.trim().replaceAllMapped(
+    final camel = cleaned.replaceAllMapped(
         RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]}_${m[2]}');
     final n = camel.toLowerCase().replaceAll(RegExp(r'[\s\-./\\:]+'), '_');
     return const {
@@ -114,16 +135,27 @@ class ApprovalRequest {
     }
     if (flat.contains('fillpassword') || flat.contains('fillcredential') ||
         flat.contains('enterpassword')) { return 'credential_fill'; }
-    final seg = n.split('_').toSet();
-    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge'}).isNotEmpty) return 'payment';
-    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy'}).isNotEmpty) return 'file_delete';
-    if (seg.intersection({'exec', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn'}).isNotEmpty) {
+    if (flat.contains('payment') || flat.contains('transfermoney') ||
+        flat.contains('sendmoney') || flat.contains('wiremoney')) {
+      return 'payment';
+    }
+    if (flat.contains('executecode') || flat.contains('executecommand') ||
+        flat.contains('evalcode') || flat.contains('runshell')) {
       return 'command_exec';
     }
-    if (seg.intersection({'credential', 'password', 'passwd', 'autofill', 'secret'}).isNotEmpty) {
+    if (flat.contains('credential') || flat.contains('password')) {
       return 'credential_fill';
     }
-    if (seg.intersection({'send', 'message', 'email', 'mail', 'notify', 'post'}).isNotEmpty) {
+    final seg = n.split('_').toSet();
+    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge', 'refund', 'withdraw', 'deposit', 'remit', 'remittance', 'checkout'}).isNotEmpty) return 'payment';
+    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy', 'wipe', 'shred'}).isNotEmpty) return 'file_delete';
+    if (seg.intersection({'exec', 'execute', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn', 'eval', 'subprocess', 'popen'}).isNotEmpty) {
+      return 'command_exec';
+    }
+    if (seg.intersection({'credential', 'password', 'passwd', 'autofill', 'secret', 'otp', 'totp'}).isNotEmpty) {
+      return 'credential_fill';
+    }
+    if (seg.intersection({'send', 'message', 'email', 'mail', 'notify', 'post', 'sms'}).isNotEmpty) {
       return 'send_to_recipient';
     }
     return n;
@@ -320,6 +352,13 @@ final class ApprovalQueue {
             _noteConflict(id);
             continue;
           }
+          // 跨键冲突:同 id 既在 pending 又在 decided,双方保留
+          // 不擦,保持 unknown 待用户,不自动选终态消费待批。
+          if (_pending.containsKey(id)) {
+            salvagedCorrupt = true;
+            conflict = true;
+            _noteConflict(id);
+          }
           _decided[id] = o;
         }
         if (salvagedCorrupt) {
@@ -434,8 +473,11 @@ final class ApprovalQueue {
     // 墓碑落盘确认后才重写原键:墓碑/标志/副本任一失败保留
     // 损坏原文,重启重新 salvage,不出现原文已清+墓碑丢失+
     // 恢复后重放。冲突 retainRaw 同样不重写。
+    // 跨键冲突已检出时任一键 salvage 都不重写/不擦除:decided/
+    // pending/audit 原文双方保留,重启再检出待人工修正。
+    final effectiveRetain = retainRaw || _conflictedIds.isNotEmpty;
     var tombstoneOk = false;
-    if (prerequisitesOk && !retainRaw) {
+    if (prerequisitesOk && !effectiveRetain) {
       try {
         await _persistDecided();
         tombstoneOk = true;
@@ -456,7 +498,7 @@ final class ApprovalQueue {
         rewriteOk = false;
       }
     }
-    if (!prerequisitesOk || retainRaw || !tombstoneOk || !rewriteOk) {
+    if (!prerequisitesOk || effectiveRetain || !tombstoneOk || !rewriteOk) {
       _salvageIncomplete = true;
     }
   }
@@ -546,6 +588,13 @@ final class ApprovalQueue {
         _noteConflict(r.id);
         continue;
       }
+      // 跨键冲突:pending 与 decided 同 id 并存,保留双方原文
+      // 不重写擦除,pending 照常呈现、outcome 保持 unknown。
+      if (_decided.containsKey(r.id)) {
+        salvagedCorrupt = true;
+        conflict = true;
+        _noteConflict(r.id);
+      }
       parsed[r.id] = r;
     }
     for (final r in parsed.values) {
@@ -589,13 +638,17 @@ final class ApprovalQueue {
       final first = firstEntry[id];
       if ((_decided.containsKey(id) && _decided[id] != outcome) ||
           (decided.containsKey(id) && decided[id] != outcome) ||
+          _pending.containsKey(id) ||
           (first != null &&
               (first['accountId'] != entry['accountId'] ||
                   first['toolId'] != entry['toolId'] ||
                   first['argsHash'] != entry['argsHash']))) {
+        // 跨键/同键冲突双方保留:审计条目照入内存呈现,原文
+        // retainRaw 不重写,pending 不被审计终态擦除。
         salvagedCorrupt = true;
         conflict = true;
         _noteConflict(id);
+        entries.add(entry);
         continue;
       }
       firstEntry[id] = entry;
@@ -605,7 +658,10 @@ final class ApprovalQueue {
     _audit
       ..clear()
       ..addAll(entries);
-    _decided.addAll(decided);
+    // 冲突 id 的既有终态不被审计侧覆盖擦除(outcomeOf=null)。
+    for (final e in decided.entries) {
+      if (!_conflictedIds.contains(e.key)) _decided[e.key] = e.value;
+    }
     for (final id in decided.keys) {
       if (!_conflictedIds.contains(id)) _pending.remove(id);
     }
@@ -831,7 +887,10 @@ final class ApprovalQueue {
 }
 
 class ResolvedTarget {
-  const ResolvedTarget(this.member, this.reservation, {this.channel, this.gateEpoch});
+  // gateEpoch 缺省在构造时捕获当前 epoch:额度/健康快照与
+  // epoch 绑定,epoch 变化后快照失效,派发拒发不沿用旧快照。
+  ResolvedTarget(this.member, this.reservation, {this.channel, int? gateEpoch})
+      : gateEpoch = gateEpoch ?? AccountChannelGate.epoch;
   final RegistryMember member;
   /// 账号渠道(缺省取 member.channel);dispatch 每目标据此复查门 epoch。
   final AccountChannel? channel;
@@ -854,20 +913,31 @@ abstract final class Orchestrator {
     List<RegistryMember> members,
     int nowMs, {
     Map<AccountChannel, String> stickyByChannel = const {},
+    int? snapshotEpoch,
   }) {
     final dropped = [
       for (final m in members)
         if (m.kind != MemberKind.accountChannel && !m.selectable(nowMs))
           '${m.id}:${m.kind.name}:executor_not_wired',
     ];
-    return (targets: resolveTargets(members, nowMs, stickyByChannel: stickyByChannel), dropped: dropped);
+    return (
+      targets: resolveTargets(members, nowMs,
+          stickyByChannel: stickyByChannel, snapshotEpoch: snapshotEpoch),
+      dropped: dropped
+    );
   }
 
   static List<ResolvedTarget> resolveTargets(
     List<RegistryMember> members,
     int nowMs, {
     Map<AccountChannel, String> stickyByChannel = const {},
+    int? snapshotEpoch,
   }) {
+    // 额度快照 epoch 已变:成员快照失效,不选号沿用旧额度,
+    // 调用方须以新 epoch 重新快照后再 resolve。
+    if (snapshotEpoch != null && snapshotEpoch != AccountChannelGate.epoch) {
+      return const [];
+    }
     // 去重:同 id 冲突成员整组排除,相同只留一份。
     final byId = <String, List<RegistryMember>>{};
     for (final m in members) {
@@ -948,7 +1018,16 @@ abstract final class Orchestrator {
         // (顺序模式下前一目标发送期间翻转同样拦后一目标)。
         final ch = t.effectiveChannel;
         if (t.member.kind == MemberKind.accountChannel && ch != null) {
-          AccountChannelGate.requireEpoch(ch, t.gateEpoch ?? AccountChannelGate.epoch);
+          // epoch 变化额度快照失效:gateEpoch 与当前 epoch 不符
+          // 即拒发;额度快照本身过期(>24h/未来戳)同样拒发,
+          // 不沿用 resolve 时的旧额度判定。
+          AccountChannelGate.requireEpoch(ch, t.gateEpoch ?? -1);
+          final acct = t.member.account;
+          if (acct != null &&
+              acct.quotaUsedPercent != null &&
+              acct.quotaStale(DateTime.now().millisecondsSinceEpoch)) {
+            throw StateError('DISPATCH_QUOTA_SNAPSHOT_STALE:${ch.name}');
+          }
           if (ch == AccountChannel.custom) {
             AccountChannelGate.requireCustomOrigin(t.member.account?.customSiteOrigin);
           }

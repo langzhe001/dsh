@@ -22,7 +22,8 @@ void main() {
   });
   test('cue终态吸收', () {
     final acc = CueStreamAccumulator(expectedUserMsgId: 'u1', sendStartedMs: 0);
-    acc.pushFrame({'type': 'agent_error', 'message': 'boom'}, 's1');
+    acc.pushFrame({'type':'event','sessionId':'s1','event':{'type':'chat','id':'u1','sender':'user'}}, 's1');
+    acc.pushFrame({'type': 'agent_error', 'sessionId':'s1','message': 'boom'}, 's1');
     acc.pushFrame({'type': 'event', 'event': {'type': 'statusUpdate', 'agentStatus': 'running'}}, 's1');
     expect(acc.settled, isTrue);
     expect(acc.errorMsg, 'boom');

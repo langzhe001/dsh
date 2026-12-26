@@ -58,7 +58,8 @@ void main(){
  test('cue部分文本+错误帧抛错不成功',()async{
   // 错误帧分类走 sendOnce 的 acc.errorMsg 路径由累加器单测覆盖形态:
   final acc=CueStreamAccumulator(expectedUserMsgId:'m',sendStartedMs:0);
-  acc.pushFrame({'type':'agent_error','message':'HTTP_429 rate limit'},'s');
+  acc.pushFrame({'type':'event','sessionId':'s','event':{'type':'chat','id':'m','sender':'user'}},'s');
+  acc.pushFrame({'type':'agent_error','sessionId':'s','message':'HTTP_429 rate limit'},'s');
   expect(acc.errorMsg,isNotNull);
   expect(ChannelFlow.classifyNativeError(acc.errorMsg!),ChannelErrorKind.rateLimited);
  });

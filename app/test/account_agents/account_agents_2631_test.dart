@@ -22,7 +22,8 @@ void main() {
   });
   test('cue强转安全+ack前status错误', () {
     final acc = CueStreamAccumulator(expectedUserMsgId: 'u1', sendStartedMs: 0);
-    acc.pushFrame(j('{"type":"event","event":{"type":"statusUpdate","agentStatus":"error","description":"boom","timestamp":"x"}}'), 's1');
+    acc.pushFrame({'type':'event','sessionId':'s1','event':{'type':'chat','id':'u1','sender':'user'}}, 's1');
+    acc.pushFrame(j('{"type":"event","sessionId":"s1","event":{"type":"statusUpdate","agentStatus":"error","description":"boom","timestamp":"x"}}'), 's1');
     expect(acc.errorMsg, 'boom');
   });
   test('小豆ACK结构+终态吸收+轮询同会话', () {

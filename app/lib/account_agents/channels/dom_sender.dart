@@ -108,9 +108,14 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
     // 站点改版/选择器失效:协议变更停号待人工,不反复撞。
     kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.protocolChanged);
   }
-  if (tokens.any((t) => t.contains('LOGIN') || t.contains('NEEDS_AUTH'))) {
-    // 登录墙/登录模态截断:auth 停号,不落 network 反复撞墙。
+  if (tokens.any((t) => t.contains('LOGIN') || t.contains('NEEDS_AUTH') || t.contains('GUEST'))) {
+    // 登录墙/游客墙/登录模态截断:auth 停号,不落 network 反复撞墙。
     kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.auth);
+  }
+  if (tokens.any((t) => t.contains('TRUNCATED'))) {
+    // 截断标记诚实:宽限窗重载/上限截断不冒充完整回复,
+    // 协议停号带部分文本,不落 network 当成功重试。
+    kind = ChannelFlow.mergeKind(kind, ChannelErrorKind.protocolChanged);
   }
   return DomSendException(message, outcome: outcome, kind: kind, partialText: partialText);
 }
@@ -143,25 +148,68 @@ abstract final class DomSender {
     if (text.trim().isEmpty) {
       throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);
     }
-    // 200 结构化错误 JSON 当文本返回:整段为含 error/非零 code
-    // 的 JSON 对象才停号,正常 JSON 回复(code 0/200/无错误字段)放行。
-    try {
-      final v = jsonDecode(text.trim());
-      ChannelErrorKind? kind;
-      if (v is Map) kind = ChannelFlow.structuredErrorKind(v.cast<String, dynamic>());
-      if (v is List) {
-        for (final e in v) {
-          if (e is Map) {
-            final k = ChannelFlow.structuredErrorKind(e.cast<String, dynamic>());
-            if (k != null) kind = kind == null ? k : ChannelFlow.mergeKind(kind, k);
-          }
-        }
+    final trimmed = text.trim();
+    // 超长判 truncated:原生收集上限 24000,达上限文本必是截断
+    // 产物(>24000 永不完整),不冒充完整回复成功。
+    if (trimmed.length >= 24000) {
+      throw DomSendException('DOM 回复截断(truncated,达 24000 上限)',
+          outcome: TurnOutcome.submitted,
+          kind: ChannelErrorKind.protocolChanged,
+          partialText: trimmed);
+    }
+    // 基线身份防冒充:新鲜收集的最后一条若与 prompt 原文相同,
+    // 是用户气泡回声/历史条目冒充 assistant,不认作回复。
+    if (trimmed == prompt.trim()) {
+      throw DomSendException('DOM 收集到用户回声冒充回复(已提交,不重发)',
+          outcome: TurnOutcome.submitted,
+          kind: ChannelErrorKind.protocolChanged,
+          partialText: trimmed);
+    }
+    // 验证码/游客墙文本:整段短文本是墙面文案(小验证码/纯文本
+    // 挑战/游客上限墙)按 captcha/auth 停号,不当回复成功;
+    // 长回复正文谈及验证码/登录不误杀。
+    if (trimmed.length < 300) {
+      final low = trimmed.toLowerCase();
+      if (low.contains('complete the captcha') ||
+          low.contains('verify you are human') ||
+          low.contains('drag the slider') ||
+          trimmed.contains('请完成验证码') ||
+          trimmed.contains('人机验证') ||
+          trimmed.contains('滑块验证') ||
+          trimmed.contains('拖动滑块')) {
+        throw DomSendException('DOM 验证码墙',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.captcha,
+            partialText: trimmed);
       }
-      if (kind != null) {
+      if (low.contains('continue as guest') ||
+          low.contains('guest mode') ||
+          low.contains('log in to continue') ||
+          low.contains('sign in to continue') ||
+          low.contains('please log in') ||
+          low.contains('please sign in') ||
+          trimmed.contains('游客模式') ||
+          trimmed.contains('访客模式') ||
+          trimmed.contains('登录后继续') ||
+          trimmed.contains('请先登录') ||
+          trimmed.contains('游客上限') ||
+          trimmed.contains('访客上限')) {
+        throw DomSendException('DOM 登录/游客墙',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.auth,
+            partialText: trimmed);
+      }
+    }
+    // 200 结构化错误 JSON 当文本返回:整段 JSON 经统一分类器
+    // (含未知键/标量向量),停号类才抛,正常 JSON 回复放行。
+    try {
+      jsonDecode(trimmed);
+      final kind = ChannelFlow.classifyResponse(200, trimmed);
+      if (kind != ChannelErrorKind.unknown && kind != ChannelErrorKind.network) {
         throw DomSendException('DOM 结构化错误体', outcome: TurnOutcome.submitted, kind: kind);
       }
     } on DomSendException { rethrow; } catch (_) {}
-    return text.trim();
+    return trimmed;
   }
 
   /// 完整一轮:门/健康/已验证/代理未接线拒绝 -> 抗封选号预留 ->

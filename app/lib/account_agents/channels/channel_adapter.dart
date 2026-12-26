@@ -390,7 +390,13 @@ abstract final class ChannelFlow {
     if (v is bool) return v;
     if (v is List) return v.length <= 512 && v.every((e) => _benignValue(e, depth + 1));
     if (v is Map) return v.isEmpty;
-    if (v is num) return v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300);
+    // 数值码须整数才良性:200.5/0.5/1.5 等小数不得借 2xx 区间
+    // 或 0/1 邻域冒充良性码(code/status/error/success 全同判)。
+    if (v is num) {
+      return v.isFinite &&
+          v == v.roundToDouble() &&
+          (v == 0 || v == 1 || v == 10000 || (v >= 200 && v < 300));
+    }
     final t = _normBenign(v);
     final n = _numCode(t);
     if (n != null) return n == 0 || n == 1 || n == 10000 || (n >= 200 && n < 300);
@@ -500,10 +506,80 @@ abstract final class ChannelFlow {
         errorishKeys.any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
         (v.containsKey('success') && !_successBenign(v['success'])) ||
         (v.containsKey('ok') && !_successBenign(v['ok'])) ||
-        ['code','error_code','errorCode','err_code','errno','status_code','statusCode']
+        ['code','error_code','errorCode','err_code','errno','status_code','statusCode','result_code','resultCode','biz_code','sub_code','return_code','resp_code','response_code']
             .any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
         typeKeys.any((k) => v.containsKey(k) && typeErr(v[k]));
-    void addField(Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
+    // 未知键递归停号:未知键下嵌套结构字段(success:false/code:429
+    // 等)全递归核查,未知键标量值含风控/captcha/auth 强词(短串
+    // 码形)按该类停号,未知键名本身是停号短语(captcha_required/
+    // needs_auth/risk_control)且值非假亦停。正文类键(text/content
+    // 等)豁免标量扫描,正常回复谈验证码不误停;未知数值/布尔
+    // (usage 计数等)不冒充错误码。
+    const contentKeys = {'text','content','answer','reply','output','delta','completion','summary','title','choices','message_text','response_text'};
+    String? unknownScalarHint(Object? v) {
+      if (v is! String) return null;
+      final t = _normBenign(v);
+      if (t.isEmpty || t.length > 80) return null;
+      final kind = classify(null, v);
+      if (kind != ChannelErrorKind.unknown &&
+          kind != ChannelErrorKind.network &&
+          kind != ChannelErrorKind.protocolChanged) {
+        return v.trim();
+      }
+      // classify 未覆盖的码形裸词/短语:整串或停号短语才认,
+      // 'auth team'/'login page design' 等普通短语不误停。
+      if (t == 'captcha') return 'captcha';
+      if (const {'auth','login','signin','unauthorized','unauthenticated','forbidden','needs auth','auth required','auth failed','auth error','authentication failed','login required','login failed','login wall','sign in required'}.contains(t)) {
+        return 'login required';
+      }
+      if (const {'challenge','waf','firewall','challenge required','security challenge'}.contains(t)) {
+        return 'security check';
+      }
+      if (t == 'risk' || t == 'risk control') return 'risk control';
+      return null;
+    }
+    String? unknownKeyHint(String key, Object? v) {
+      // 值明确为假/空:停号标志未触发(captcha_required:false)。
+      if (v == null || v == false || v == 0) return null;
+      if (v is String && const {'','false','0','no','none','null'}.contains(_normBenign(v))) return null;
+      if ((v is List && v.isEmpty) || (v is Map && v.isEmpty)) return null;
+      final k = _normBenign(key);
+      for (final phrase in const [
+        'captcha required','require captcha','captcha needed','needs captcha',
+        'captcha challenge','human verification','verify human','security check',
+        'needs auth','auth required','login required','risk control',
+        'rate limit','account disabled','quota exceeded','session expired',
+        'token expired','unauthorized','unauthenticated','banned',
+        '风控','验证码','安全验证','未登录','登录失效','限流','封禁',
+      ]) {
+        if (k.contains(phrase)) return phrase;
+      }
+      return null;
+    }
+    late void Function(Object?, {bool errorContext, bool statusField, int depth}) addField;
+    void addUnknown(String key, Object? v, bool errCtx, int depth) {
+      if (depth > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
+      final keyHint = unknownKeyHint(key, v);
+      if (keyHint != null) { hasError = true; hints.add(keyHint); }
+      if (contentKeys.contains(key)) return;
+      if (v is Map) {
+        addField(v, errorContext: errCtx, depth: depth + 1);
+      } else if (v is List) {
+        if (v.length > 512) { hasError = true; hints.add('protocol breadth'); }
+        for (final e in v.take(512)) {
+          if (e is Map || e is List) {
+            addUnknown(key, e, errCtx, depth + 1);
+          } else {
+            final h = unknownScalarHint(e);
+            if (h != null) { hasError = true; hints.add(h); }
+          }
+        }
+      } else {
+        final h = unknownScalarHint(v);
+        if (h != null) { hasError = true; hints.add(h); }
+      }
+    }
+    addField = (Object? v, {bool errorContext = false, bool statusField = false, int depth = 0}) {
       if (depth > 12 || !_spendBudget()) { hasError = true; hints.add('protocol depth'); return; }
       if (v == null) return;
       if (v is Map) {
@@ -533,7 +609,7 @@ abstract final class ChannelFlow {
           addField(tv, errorContext: true, depth: d + 1);
         }
         // 任意嵌套层都查结构字段;message/detail 仅错误上下文。
-        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code',...typeKeys,'kind','category','status','state','name','reason','message','detail','errmsg','error_msg','errorMsg','err_msg','errMsg','error_message','errorMessage','error_description','msg']) {
+        for (final k in ['code','error_code','errorCode','err_code','ret_code','retcode','errno','status_code','statusCode','http_status','http_code','result_code','resultCode','biz_code','sub_code','return_code','resp_code','response_code',...typeKeys,'kind','category','status','state','name','reason','message','detail','errmsg','error_msg','errorMsg','err_msg','errMsg','error_message','errorMessage','error_description','msg']) {
           if (!v.containsKey(k)) continue;
           if ((k == 'message' || k == 'detail' || k == 'reason' || k == 'name' || k == 'msg') && !siblingErr) continue;
           if (typeKeys.contains(k)) {
@@ -596,6 +672,27 @@ abstract final class ChannelFlow {
             addField(v[k], errorContext: errorContext || siblingErr || errorishKeys.contains(k), depth: depth + 1);
           }
         }
+        // 未知键全递归:已知字段/wrapper/success 之外的键一律下钻,
+        // 嵌套 success 标量 false/0、未知键 captcha/auth 值不漏。
+        const knownKeys = {
+          'code','error_code','errorCode','err_code','ret_code','retcode','errno',
+          'status_code','statusCode','http_status','http_code','result_code',
+          'resultCode','biz_code','sub_code','return_code','resp_code',
+          'response_code','type','errorType','error_type','error_kind',
+          'errorKind','kind','category','status','state','name','reason',
+          'message','detail','errmsg','error_msg','errorMsg','err_msg',
+          'errMsg','error_message','errorMessage','error_description','msg',
+          'success','ok','error','errors','data','result','payload','response',
+          'body','details','cause','err','exception','error_info','errorInfo',
+          'error_detail','errorDetail','fault','failure','problem','credits',
+          'freeQuota','free_quota','items','list','value','records','info',
+          'meta','extra','nested','inner',
+        };
+        for (final e in v.entries) {
+          final k = '${e.key}';
+          if (knownKeys.contains(k)) continue;
+          addUnknown(k, e.value, errorContext || siblingErr, depth + 1);
+        }
         return;
       }
       if (v is List) { for (final e in v) { addField(e, errorContext: errorContext, depth: depth + 1); } return; }
@@ -606,7 +703,7 @@ abstract final class ChannelFlow {
       hints.add(text);
       final n = _numCode(v);
       if (n != null) codes.add(n);
-    }
+    };
     addField(body, errorContext: errorContext);
     if (hasError) {
       // msgOnly 第二遍(与原生同表):已有结构错误才补收 message 类
