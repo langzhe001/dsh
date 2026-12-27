@@ -104,6 +104,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
+        sweepPendingProfileDeletes()
         methods = MethodChannel(binding.binaryMessenger, CHANNEL).also { it.setMethodCallHandler(this) }
         binding.platformViewRegistry.registerViewFactory(
             LOGIN_VIEW_TYPE,
@@ -120,6 +121,33 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun bindings() = appContext.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
+
+    // 平台规则(AndroidX ProfileStore):profile 一旦被
+    // getProfile/getOrCreateProfile/WebView 加载进内存,
+    // 本进程内 deleteProfile 必抛 in-use,只能下次进程
+    // 启动、在任何加载前删除。删账号时先销毁活面+清
+    // cookie/存储/定位数据+记 pending 墓碑(profileId
+    // 每账号唯一、绑定已清、永不复用),启动清扫真删。
+    private fun pendingDeletes() =
+        appContext.getSharedPreferences("account_profile_pending_delete", Context.MODE_PRIVATE)
+
+    private fun sweepPendingProfileDeletes() {
+        try {
+            if (!supported) return
+            val pending = pendingDeletes().getStringSet("names", emptySet())
+                ?.toSet() ?: return
+            if (pending.isEmpty()) return
+            val store = ProfileStore.getInstance()
+            val remaining = mutableSetOf<String>()
+            for (name in pending) {
+                try {
+                    if (name in store.allProfileNames) store.deleteProfile(name)
+                    if (name in store.allProfileNames) remaining.add(name)
+                } catch (_: Exception) { remaining.add(name) }
+            }
+            pendingDeletes().edit().putStringSet("names", remaining).commit()
+        } catch (_: Exception) { }
+    }
 
     // 门上下文显式 val 传递:ThreadLocal 只作同线程网络步的便利,
     // 跨线程回调(WebView shouldInterceptRequest 在 IO 线程)必须
@@ -402,7 +430,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             // 删除门控:有绑定须账号一致;无绑定且 profile 存在拒绝盲删。
-                            if (bound == null && (store.getProfile(name) != null ||
+                            if (bound == null && ((name in store.allProfileNames &&
+                                    pendingDeletes().getStringSet("names", emptySet())
+                                        ?.contains(name) != true) ||
                                     cookieVault().getString(name, null) != null)) {
                                 return result.error("PROFILE_UNBOUND_DELETE_REJECTED", name, null)
                             }
@@ -416,7 +446,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             // 不再把 PlatformException 原文抛给用户。
                             WebViewScopeRegistry.destroyAllForProfile(name)
                             fun finishDelete(deleted: Boolean) {
-                                if (deleted || store.getProfile(name) == null) {
+                                if (deleted || name !in store.allProfileNames ||
+                                    pendingDeletes().getStringSet("names", emptySet())
+                                        ?.contains(name) == true) {
                                 // profile 已不存在时 cookie/binding 残留一并清(上方已核账号绑定)。
                                 val bindingCleared = bindings().edit().remove(name).commit() &&
                                     bindings().getString(name, null) == null
@@ -430,30 +462,39 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     result.success(false)
                                 }
                             }
-                            fun attemptDelete(attempt: Int) {
-                                WebViewScopeRegistry.destroyAllForProfile(name)
-                                try {
-                                    finishDelete(store.deleteProfile(name))
-                                } catch (e: Exception) {
-                                    val inUse = (e.message ?: "").contains("in-use")
-                                    if (!inUse) {
-                                        result.error("PROFILE_ERROR", e.message, null)
-                                        return
-                                    }
-                                    if (attempt >= 5) {
+                            try {
+                                finishDelete(store.deleteProfile(name))
+                            } catch (e: Exception) {
+                                val inUse = (e.message ?: "").contains("in-use")
+                                if (!inUse) {
+                                    result.error("PROFILE_ERROR", e.message, null)
+                                } else {
+                                    // 本进程已加载,平台禁止删:清数据+
+                                    // pending 墓碑,下次启动清扫真删。
+                                    try {
+                                        val profile = store.getProfile(name)
+                                        profile?.cookieManager?.removeAllCookies(null)
+                                        profile?.cookieManager?.flush()
+                                        profile?.webStorage?.deleteAllData()
+                                        profile?.geolocationPermissions?.clearAll()
+                                    } catch (_: Exception) { }
+                                    val pending = (pendingDeletes()
+                                        .getStringSet("names", emptySet())
+                                        ?.toMutableSet() ?: mutableSetOf())
+                                    pending.add(name)
+                                    val pendingOk = pendingDeletes().edit()
+                                        .putStringSet("names", pending).commit()
+                                    if (!pendingOk) {
                                         result.error(
                                             "PROFILE_IN_USE",
                                             "登录页还没完全关闭,稍等几秒再删一次",
                                             null,
                                         )
-                                        return
+                                    } else {
+                                        finishDelete(true)
                                     }
-                                    try { System.gc() } catch (_: Exception) { }
-                                    android.os.Handler(android.os.Looper.getMainLooper())
-                                        .postDelayed({ attemptDelete(attempt + 1) }, 300L shl attempt)
                                 }
                             }
-                            attemptDelete(0)
                         }
                         "listProfiles", "existsProfile" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
@@ -461,9 +502,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val channel = call.argument<String>("channel") ?: return result.error("BAD_ARG", null, null)
                             if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
                             val bound = decodeBinding(bindings().getString(name, null))
-                            val profile = store.getProfile(name)
+                            // allProfileNames 不加载 profile 进内存
+                            // (getProfile 加载后本进程不可删);
+                            // pending 墓碑视为已删(数据已清)。
+                            val pending = pendingDeletes()
+                                .getStringSet("names", emptySet())
+                                ?.contains(name) == true
+                            val profileExists = !pending && name in store.allProfileNames
                             val ok = bound != null && bound.accountId == accountId && bound.channel == channel &&
-                                profile != null
+                                profileExists
                             if (call.method == "listProfiles") {
                                 result.success(if (ok) listOf(name) else emptyList<String>())
                             } else {
@@ -473,7 +520,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     when {
                                         ok && !cookieResidual -> "bound"
                                         ok -> "bound"
-                                        profile == null && bound == null && !cookieResidual -> "absent"
+                                        !profileExists && bound == null && !cookieResidual -> "absent"
                                         else -> "unboundOrMismatch"
                                     },
                                 )
