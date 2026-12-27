@@ -126,7 +126,8 @@ void main() {
     );
     expect(acc.combinedText, isEmpty);
     expect(acc.structuredKind, ChannelErrorKind.protocolChanged);
-    // 嵌套旧 ts 别名(eventTime/created)不绕窗。
+    // B6:嵌套 meta/parent/envelope ts 是父链元数据,不一票
+    // 陈旧整帧;ts 只认事件自身层强键(顶层旧 ts 仍丢,见他例)。
     for (final extra in [
       {
         'meta': {'eventTime': 1000},
@@ -139,10 +140,9 @@ void main() {
       },
     ]) {
       acc = acked();
-      acc.pushFrame(delta('old', extra), 's1');
-      expect(acc.combinedText, isEmpty, reason: '$extra');
+      acc.pushFrame(delta('live', extra), 's1');
+      expect(acc.combinedText, contains('live'), reason: '$extra');
     }
-    // 外层 envelope 旧 ts。
     acc = acked();
     acc.pushFrame({
       'type': 'event',
@@ -152,11 +152,12 @@ void main() {
         'type': 'chatDelta',
         'id': 'd1',
         'sender': 'assistant',
+        'timestamp': 10002,
         'targetEventId': 'a1',
-        'delta': {'content': 'old'},
+        'delta': {'content': 'live'},
       },
     }, 's1');
-    expect(acc.combinedText, isEmpty);
+    expect(acc.combinedText, contains('live'));
   });
 
   test('8 cue notify events+items 双表/非对象降级/深度', () {

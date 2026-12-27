@@ -378,15 +378,22 @@ abstract final class HarkSender {
       if (type == 'snapshot') {
         final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
         final msgs = data['messages'];
+        // 信封/消息角色封堵帧不因 id 不符/role 畸形整帧丢弃:
+        // 放行到 _applyFrame 双 id 墓碑,否则干净重放同 id 洗白。
+        final snapBlocked = _blockedRoleOf(data) != null;
         if (msgs is List) {
-          if (msgs.any((m) => m is! Map || (m['id']?.toString() ?? '').isEmpty || m['role'] is! String)) return false;
+          if (msgs.any((m) => m is! Map || (m['id']?.toString() ?? '').isEmpty || m['role'] is! String) &&
+              !snapBlocked) return false;
+          if (msgs.any((m) => m is! Map)) return false;
         } else if (msgs is Map) {
           // 空 id 复用 map key;非空 id 与 key 不符才算畸形。
           if (msgs.entries.any((e) => e.value is! Map || (e.value as Map)['role'] is! String ||
               (((e.value as Map)['id']?.toString().trim() ?? '').isNotEmpty &&
-                  (e.value as Map)['id'].toString().trim() != e.key.toString().trim()))) {
+                  (e.value as Map)['id'].toString().trim() != e.key.toString().trim())) &&
+              !snapBlocked) {
             return false;
           }
+          if (msgs.entries.any((e) => e.value is! Map)) return false;
         } else {
           return false;
         }
@@ -396,23 +403,33 @@ abstract final class HarkSender {
         for (final p in patches) {
           if (p is! Map) return false;
           final op = p['op'];
-          if (op != 'entry_add' && op != 'message_add' && op != 'message_update') return false;
-          final pid = (p['id'] ?? p['messageId'] ?? (p['value'] is Map ? (p['value'] as Map)['id'] : null))?.toString().trim() ?? '';
+          // 未知 op/畸形字段的封堵信封同样放行墓碑(见
+          // snapshot 注),良性畸形仍整帧拒绝。
+          final patchBlocked =
+              _blockedRoleOf(p.cast<String, dynamic>()) != null;
+          if (op != 'entry_add' && op != 'message_add' && op != 'message_update' &&
+              !patchBlocked) return false;
+          final pid = (p['id'] ?? p['messageId'] ?? (p['value'] is Map ? (p['value'] as Map)['id'] : null) ??
+                  (p['fields'] is Map ? (p['fields'] as Map)['id'] : null))
+              ?.toString().trim() ?? '';
           if (pid.isEmpty) return false;
           final fields = p['fields'];
-          if (fields != null && fields is! Map) return false;
+          if (fields != null && fields is! Map && !patchBlocked) return false;
           final f = fields is Map ? fields : p;
           for (final k in ['content', 'text', 'message', 'delta', 'role']) {
-            if (f[k] != null && f[k] is! String) return false;
+            if (f[k] != null && f[k] is! String && !patchBlocked) return false;
           }
-          if (f['isStreaming'] != null && f['isStreaming'] is! bool) return false;
+          if (f['isStreaming'] != null && f['isStreaming'] is! bool && !patchBlocked) return false;
           final val = p['value'] ?? p['message'];
-          if (val is Map && val['id'] != null && val['id'].toString().trim().isNotEmpty && val['id'].toString().trim() != pid) return false; // 空 id 复用 patch id
+          // id 不符:良性畸形拒绝;封堵信封放行双 id 墓碑,
+          // 防首帧丢弃后干净重放 value.id 洗白(C3)。
+          if (val is Map && val['id'] != null && val['id'].toString().trim().isNotEmpty && val['id'].toString().trim() != pid &&
+              !patchBlocked) return false; // 空 id 复用 patch id
           if (val is Map) {
             for (final k in ['content', 'text', 'message', 'delta', 'role']) {
-              if (val[k] != null && val[k] is! String) return false;
+              if (val[k] != null && val[k] is! String && !patchBlocked) return false;
             }
-            if (val['isStreaming'] != null && val['isStreaming'] is! bool) return false;
+            if (val['isStreaming'] != null && val['isStreaming'] is! bool && !patchBlocked) return false;
           }
         }
       } else {
@@ -433,10 +450,13 @@ abstract final class HarkSender {
       if (v['type'] == 'snapshot') {
         final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
         final msgs = data['messages'];
+        // 信封字段随单元保留(C3):data 层 sender/meta 角色
+        // 合并扫描,不因拆单元丢弃。
+        final envelope = {...data}..remove('messages');
         if (msgs is List) {
           for (final m in msgs) {
             if (m is Map) {
-              units.add({'type': 'snapshot', 'data': {'messages': [m]}});
+              units.add({'type': 'snapshot', 'data': {...envelope, 'messages': [m]}});
             }
           }
         } else if (msgs is Map) {
@@ -447,7 +467,7 @@ abstract final class HarkSender {
                 ? {...(e.value as Map).cast<String, dynamic>()}
                 : <String, dynamic>{};
             if ((mv['id']?.toString().trim() ?? '').isEmpty) mv['id'] = e.key;
-            units.add({'type': 'snapshot', 'data': {'messages': [mv]}});
+            units.add({'type': 'snapshot', 'data': {...envelope, 'messages': [mv]}});
           }
         }
       } else {
@@ -598,18 +618,43 @@ abstract final class HarkSender {
     messages[mid] = msg;
   }
 
+  // 双 id 墓碑(C3):信封封堵落 patch id 与 value/fields id
+  // 全部候选键,缺失记录建占位墓碑;干净重放同 id 经 _upsert
+  // 保留 prev.roleBlocked,不得洗白。
+  static void _tombstone(Map<String, _Msg> messages, Iterable<Object?> ids, String blocked) {
+    for (final raw in ids) {
+      final key = raw?.toString().trim() ?? '';
+      if (key.isEmpty) continue;
+      final rec = messages.putIfAbsent(
+          key, () => _Msg(blocked, '', null)..placeholder = true..deltaOrigin = true);
+      rec.roleBlocked = true;
+      rec.role = blocked;
+    }
+  }
+
   static void _applyFrame(Map<String, dynamic> frame, Map<String, _Msg> messages) {
     switch (frame['type']) {
       case 'snapshot':
         final data = frame['data'] is Map ? (frame['data'] as Map).cast<String, dynamic>() : frame;
         final msgs = data['messages'];
+        // 信封合并扫描(C3):data 层 sender/meta 角色不丢弃,
+        // 与每条消息合并判定(消息表本身除外防一坏全封)。
+        final envelope = {...data}..remove('messages');
+        final envelopeBlocked = _blockedRoleOf(envelope);
+        void upsertSnap(String? mid, Map<String, dynamic> m) {
+          _upsert(messages, mid, m, baseSeen: true);
+          if (envelopeBlocked != null) {
+            _tombstone(messages, [mid, m['id']], envelopeBlocked);
+          }
+        }
+
         if (msgs is List) {
           for (final m in msgs) {
-            if (m is Map) _upsert(messages, null, m.cast<String, dynamic>(), baseSeen: true);
+            if (m is Map) upsertSnap(null, m.cast<String, dynamic>());
           }
         } else if (msgs is Map) {
           for (final e in msgs.entries) {
-            if (e.value is Map) _upsert(messages, e.key.toString(), (e.value as Map).cast<String, dynamic>(), baseSeen: true);
+            if (e.value is Map) upsertSnap(e.key.toString(), (e.value as Map).cast<String, dynamic>());
           }
         }
       case 'patches':
@@ -618,13 +663,27 @@ abstract final class HarkSender {
           if (p is! Map) continue;
           final patch = p.cast<String, dynamic>();
           final id = (patch['id'] ?? patch['messageId'])?.toString().trim();
+          // 信封合并扫描(C3):patch 层 sender/role/meta 与
+          // fields/value 合并判定,不只扫 fields 丢信封角色。
+          final envelopeBlocked = _blockedRoleOf(patch);
           switch (patch['op']) {
             case 'entry_add' || 'message_add':
               final v = patch['value'] ?? patch['message'];
-              if (v is Map) _upsert(messages, id, v.cast<String, dynamic>(), baseSeen: true);
+              if (v is Map) {
+                _upsert(messages, id, v.cast<String, dynamic>(), baseSeen: true);
+              }
+              // patch id 缺失/与 value.id 不符同样双墓碑;
+              // value 非 Map 未知形状封堵信封不放行候选。
+              if (envelopeBlocked != null) {
+                _tombstone(messages,
+                    [id, patch['messageId'], if (v is Map) v['id']],
+                    envelopeBlocked);
+              }
             case 'message_update':
               final fields = patch['fields'] is Map ? (patch['fields'] as Map).cast<String, dynamic>() : patch;
-              var existing = id == null ? null : messages[id];
+              final fieldId = fields['id']?.toString().trim();
+              var existing = (id == null ? null : messages[id]) ??
+                  (fieldId == null || fieldId.isEmpty ? null : messages[fieldId]);
               // 占位抢空死:isStreaming 单独到达不建空占位抢槽
               // (空占位会挡 entry/候选判定到超时);须带文本/
               // delta/角色才建占位,纯标记等 entry 自带。
@@ -635,16 +694,25 @@ abstract final class HarkSender {
                   fields['role'] is String && (fields['role'] as String).isNotEmpty ||
                   fields['sender'] is String && (fields['sender'] as String).isNotEmpty ||
                   fields['author'] is String && (fields['author'] as String).isNotEmpty;
-              if (existing == null && id != null && hasPayload) {
+              final slotId = (id != null && id.isNotEmpty)
+                  ? id
+                  : (fieldId != null && fieldId.isNotEmpty ? fieldId : null);
+              if (existing == null &&
+                  slotId != null &&
+                  (hasPayload || envelopeBlocked != null)) {
                 existing = _Msg('', '', null)
                   ..placeholder = true
                   ..deltaOrigin = true;
-                messages[id] = existing;
+                messages[slotId] = existing;
               }
-              final blockedField = _blockedRoleOf(fields);
-              if (existing != null && blockedField != null) {
-                existing.roleBlocked = true;
-                existing.role = blockedField;
+              final blockedField = envelopeBlocked ?? _blockedRoleOf(fields);
+              if (blockedField != null) {
+                _tombstone(messages, [id, patch['messageId'], fieldId],
+                    blockedField);
+                existing ??= (id == null ? null : messages[id]) ??
+                    (fieldId == null || fieldId.isEmpty
+                        ? null
+                        : messages[fieldId]);
               }
               if (existing != null && existing.isFinal) {
                 // final 吸收:迟到 delta/streaming/异文不改写终态;
@@ -712,6 +780,22 @@ abstract final class HarkSender {
                   }
                 }
               }
+            default:
+              // 未知 op 未知形状:封堵信封墓碑全部候选 id,
+              // 良性未知 op 已在校验层拒绝不至此。
+              if (envelopeBlocked != null) {
+                final v = patch['value'] ?? patch['message'];
+                final f = patch['fields'];
+                _tombstone(
+                    messages,
+                    [
+                      id,
+                      patch['messageId'],
+                      if (v is Map) v['id'],
+                      if (f is Map) f['id'],
+                    ],
+                    envelopeBlocked);
+              }
           }
         }
     }
@@ -722,68 +806,236 @@ abstract final class HarkSender {
   // responseId 直达候选不走此过滤,真回复与基线同文仍可认。
   static String _normRole(String role) =>
       ChannelFlow.foldConfusables(role).trim().toLowerCase();
-  // 角色扩展别名:sender/author/actor/kind/type 任一指示非
-  // assistant 角色(system/tool/function/developer/user 及其
-  // 复合变体 system-message/tool_result)即封堵。嵌套对象同扫:
-  // sender:{role:system}/author:{kind:tool}/meta:{role:user}/
-  // message:{role:system} 不因 role=assistant 顶层标注洗白;
-  // 全角/零宽/同形字角色值(systеm/ｓｙｓｔｅｍ)折叠同判。
-  // 深层 kind/type 只在身份键(sender/author 等)之下认,附件/
-  // tool_calls 等普通嵌套 type 不误封。嵌套 assistant 认领
-  // 不产生资格(资格仍只认顶层 role/delta 占位)。
+  // 角色扩展别名(C3):键先拆 camel/snake 成 token 判定——
+  // senderRole/author_role/userType/speaker 任一身份键指示
+  // 非 assistant 角色(system/tool/function/developer/user/
+  // human 及复合变体)即封堵;布尔旗标 is_system:true、
+  // 中文角色 sender:"系统"、meta/message 信封层
+  // kind/type 同查。嵌套对象同扫,顶层 assistant 不洗白。
+  // 值归一:全角/零宽/同形字折叠、percent 解码(%73ystem)、
+  // 分隔单字母压紧(s.y.s.t.e.m)同判。深层 kind/type 只在
+  // 身份/信封键之下认,附件 type:image、tool_calls type
+  // 不误封。超深度/节点/列表界 fail-closed 返回 blocked,
+  // 不 return null 放行扫描外角色。
   static String? _blockedRoleOf(Map<String, dynamic> m) {
-    const badRoles = ['system', 'tool', 'function', 'developer', 'user', 'human'];
-    const identityKeys = {'role', 'sender', 'author', 'actor', 'origin', 'from', 'participant', 'identity'};
+    const badRoles = [
+      'system', 'tool', 'function', 'developer', 'user', 'human',
+      'admin', 'administrator', 'moderator', 'operator', 'root',
+      'superuser', 'sysadmin', 'guest', 'visitor', 'customer',
+      'support',
+    ];
+    const badZh = {
+      '系统': 'system', '工具': 'tool', '函数': 'function',
+      '开发者': 'developer', '用户': 'user', '人类': 'human',
+      '管理员': 'admin', '访客': 'guest', '客户': 'customer',
+      '客服': 'support', '操作员': 'operator',
+    };
+    const identityToks = {
+      'role', 'sender', 'author', 'actor', 'origin', 'originator',
+      'from', 'participant', 'identity', 'speaker', 'creator',
+      'owner', 'source', 'member', 'person', 'principal', 'issuer',
+      'publisher', 'writer', 'account', 'channel', 'created',
+      'posted', 'sent', 'authored', 'user',
+    };
+    const envelopeKeys = {
+      'meta', 'metadata', 'message', 'envelope', 'header',
+      'headers', 'context',
+    };
+    // role 型键(role/*Role/身份+type|kind/meta.kind)是枚举:
+    // 非 assistant 系未知值 fail-closed,不只认已知坏角色;
+    // 纯 sender/author 可能是显示名,只封已知坏角色。
+    const allowToks = {
+      'assistant', 'ai', 'agent', 'model', 'bot', 'reply',
+      'response', 'message', 'text', 'chat', 'hark',
+    };
+    List<String> keyToks(String raw) => ChannelFlow.foldConfusables(raw)
+        .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'),
+            (mm) => '${mm[1]} ${mm[2]}')
+        .replaceAllMapped(RegExp(r'([A-Z]+)([A-Z][a-z])'),
+            (mm) => '${mm[1]} ${mm[2]}')
+        .toLowerCase()
+        .split(RegExp(r'[^a-z]+'))
+        .where((e) => e.isNotEmpty)
+        .toList();
+    String normValue(String v) {
+      var s = ChannelFlow.foldConfusables(v);
+      for (var i = 0; i < 3 && s.contains('%'); i++) {
+        final next = s.replaceAllMapped(
+            RegExp(r'%([0-9A-Fa-f]{2})'),
+            (mm) => String.fromCharCode(
+                int.parse(mm.group(1)!, radix: 16)));
+        if (next == s) break;
+        s = next;
+      }
+      return ChannelFlow.foldConfusables(s);
+    }
+
     String? checkValue(Object? v) {
       if (v is! String) return null;
-      final toks = ChannelFlow.foldConfusables(v)
+      final s = normValue(v);
+      for (final e in badZh.entries) {
+        if (s.contains(e.key)) return e.value;
+      }
+      final toks = s
           .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'),
               (mm) => '${mm[1]} ${mm[2]}')
           .toLowerCase()
           .replaceAll(RegExp(r'[^a-z]+'), ' ')
           .split(' ')
+          .where((e) => e.isNotEmpty)
           .toSet();
       for (final bad in badRoles) {
         if (toks.contains(bad)) return bad;
       }
+      // 分隔单字母压紧:s.y.s.t.e.m / s y s t e m;无分隔复合
+      // systemmessage/superuser 同判。
+      final compact = s.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '');
+      if (badRoles.contains(compact)) return compact;
+      for (final bad in badRoles) {
+        if (compact.startsWith(bad) &&
+            const {'message', 'prompt', 'role', 'msg', 'turn', 'call',
+                    'result', 'output', 'input', 'response'}
+                .contains(compact.substring(bad.length))) {
+          return bad;
+        }
+      }
       return null;
     }
 
+    // 枚举型角色值严格判定:空放行(占位),assistant 系放行,
+    // 其余非空字符串/标量未知形状一律 blocked。
+    String? strictValue(Object? v) {
+      final hit = checkValue(v);
+      if (hit != null) return hit;
+      if (v is String) {
+        final s = normValue(v);
+        if (s.trim().isEmpty || s.contains('助手')) return null;
+        final toks = s
+            .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'),
+                (mm) => '${mm[1]} ${mm[2]}')
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^a-z]+'), ' ')
+            .split(' ')
+            .where((e) => e.isNotEmpty)
+            .toSet();
+        if (toks.isNotEmpty && toks.every(allowToks.contains)) {
+          return null;
+        }
+        final compact = s.toLowerCase().replaceAll(RegExp(r'[^a-z]'), '');
+        if (allowToks.contains(compact)) return null;
+        return 'blocked';
+      }
+      if (v is Map || v is List) return null; // 下钻判定
+      return v == null ? null : 'blocked';
+    }
+
+    bool truthyFlag(Object? v) =>
+        v == true ||
+        (v is num && v != 0) ||
+        (v is String &&
+            const {'true', 'yes', '1'}.contains(v.trim().toLowerCase()));
+
     var nodes = 0;
-    String? walk(Object? v, int depth, String parentKey, bool top) {
-      if (depth > 6 || ++nodes > 512) return null;
+    String? walk(Object? v, int depth, String parentKey, bool top,
+        [bool parentStrict = false]) {
+      if (depth > 6 || ++nodes > 512) return 'blocked';
       if (v is Map) {
+        final parentToks = keyToks(parentKey).toSet();
+        final parentIsIdentity =
+            parentToks.intersection(identityToks).isNotEmpty;
+        final parentIsEnvelope = envelopeKeys.contains(parentKey) ||
+            parentToks.any(envelopeKeys.contains);
         for (final e in v.entries) {
-          final k = ChannelFlow.foldConfusables('${e.key}')
-              .trim()
-              .toLowerCase();
-          final isIdentity = identityKeys.contains(k);
-          final isKindType = k == 'kind' || k == 'type' || k == 'name';
-          if (isIdentity || (isKindType && (top || identityKeys.contains(parentKey)))) {
+          final kRaw = '${e.key}';
+          final k = ChannelFlow.foldConfusables(kRaw).trim().toLowerCase();
+          final toks = keyToks(kRaw);
+          final tokSet = toks.toSet();
+          // 布尔旗标:is_system/isSystem/from_user/system:true。
+          final flagBad = badRoles.where(tokSet.contains).firstOrNull;
+          if (flagBad != null &&
+              truthyFlag(e.value) &&
+              toks.every((t) =>
+                  t == flagBad ||
+                  const {'is', 'has', 'from', 'by', 'flag'}.contains(t))) {
+            return flagBad;
+          }
+          final zhIdentity = const ['角色', '发送者', '作者', '身份', '说话人', '参与者']
+              .any(k.contains);
+          final isIdentity =
+              tokSet.intersection(identityToks).isNotEmpty || zhIdentity;
+          final isKindType = tokSet.contains('kind') ||
+              tokSet.contains('type') ||
+              (k == 'name' &&
+                  (top || parentIsIdentity || parentIsEnvelope));
+          // 枚举严格键:含 role、身份+type/kind、信封/身份下
+          // kind/type、严格父键下 name/value/id/code、中文角色键。
+          final strictKey = tokSet.contains('role') ||
+              k.contains('角色') ||
+              ((tokSet.contains('type') || tokSet.contains('kind')) &&
+                  (tokSet.intersection(identityToks).isNotEmpty ||
+                      parentIsIdentity ||
+                      parentIsEnvelope)) ||
+              (parentStrict &&
+                  const {'name', 'value', 'id', 'code'}.contains(k));
+          if (strictKey) {
+            final hit = strictValue(e.value);
+            if (hit != null) return hit;
+            if (e.value is Map || e.value is List) {
+              final nested = walk(e.value, depth + 1, k, false, true);
+              if (nested != null) return nested;
+            }
+            continue;
+          }
+          if (isIdentity ||
+              (isKindType && (top || parentIsIdentity || parentIsEnvelope))) {
             final hit = checkValue(e.value);
             if (hit != null) return hit;
-            // 身份键下列表/对象形态(sender:['system']/
-            // author:{name:'system'})继续下钻核查。
+            // 纯身份键标量未知形状(sender:123)fail-closed;
+            // senderId 等复合键不误封。
+            if (toks.length == 1 &&
+                const {'sender', 'author', 'speaker', 'actor',
+                        'participant', 'identity', 'creator', 'owner'}
+                    .contains(toks.single) &&
+                e.value != null &&
+                e.value is! String &&
+                e.value is! Map &&
+                e.value is! List) {
+              return 'blocked';
+            }
             if (e.value is Map || e.value is List) {
               final nested = walk(e.value, depth + 1, k, false);
               if (nested != null) return nested;
             }
             continue;
           }
+          // 身份对象内任意字符串字段(sender:{display:system})
+          // 同查坏角色,不因键名未知放行。
+          if (parentIsIdentity || parentStrict) {
+            final hit =
+                parentStrict ? strictValue(e.value) : checkValue(e.value);
+            if (hit != null) return hit;
+          }
           if (e.value is Map || e.value is List) {
-            final nested = walk(e.value, depth + 1, k, false);
+            final nested =
+                walk(e.value, depth + 1, k, false, parentStrict);
             if (nested != null) return nested;
           }
         }
       } else if (v is List) {
-        for (final e in v.take(64)) {
-          // 身份键下裸字符串列表(sender:['system'])同判。
-          if (identityKeys.contains(parentKey)) {
+        if (v.length > 64) return 'blocked';
+        final parentIsIdentity =
+            keyToks(parentKey).any(identityToks.contains);
+        for (final e in v) {
+          if (parentStrict) {
+            final hit = strictValue(e);
+            if (hit != null) return hit;
+          } else if (parentIsIdentity) {
             final hit = checkValue(e);
             if (hit != null) return hit;
           }
           if (e is Map || e is List) {
-            final nested = walk(e, depth + 1, parentKey, false);
+            final nested =
+                walk(e, depth + 1, parentKey, false, parentStrict);
             if (nested != null) return nested;
           }
         }

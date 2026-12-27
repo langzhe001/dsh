@@ -214,7 +214,11 @@ class CueStreamAccumulator {
   static String _normKey(Object? k) =>
       '$k'.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
 
-  static bool _historyMarked(Map<String, dynamic> ev) {
+  // B5 skipPayload:信封层只查自身层,跳 event/events/items
+  // 载荷子树——notify 一历史 item 不污染整批当前停号 item,
+  // item 逐个过滤;载荷自身历史标记由 item/inner 检查认。
+  static bool _historyMarked(Map<String, dynamic> ev,
+      {bool skipPayload = false}) {
     // 迭代深扫(父链 13 层以上同认):camelCase 键归一后含
     // history/replay/snapshot、list 值(tags/flags/labels)含
     // 历史词或标记对象、嵌套任意层标记一律认;节点帽防洪,
@@ -259,7 +263,7 @@ class CueStreamAccumulator {
       'source', 'kind', 'origin', 'channel', 'mode', 'visibility',
       'provenance', 'delivery', 'phase', 'type', 'status', 'state',
       'tag', 'tags', 'flag', 'flags', 'label', 'labels', 'category',
-      'categories',
+      'categories', 'marker', 'markers',
     };
     var nodes = 0;
     final stack = <Object?>[ev];
@@ -269,6 +273,10 @@ class CueStreamAccumulator {
       if (cur is Map) {
         for (final e in cur.entries) {
           final nk = _normKey(e.key);
+          if (skipPayload &&
+              const {'event', 'events', 'items'}.contains(nk)) {
+            continue;
+          }
           final v = e.value;
           final strongKey = (nk.contains('history') ||
                   nk.contains('historical') ||
@@ -303,11 +311,16 @@ class CueStreamAccumulator {
           }
           if (wordKeys.contains(nk)) {
             if (historyWord(v)) return true;
-            // 嵌套 list 标记表(tags:[[history]])同样认。
+            // 嵌套 list 标记表(tags:[[history]])同样认。B5:
+            // 顺序遍历(队列)不 LIFO 跳队首,帽 4096 节点;
+            // 超帽未扫完 fail-closed 认历史,不靠填充藏标记。
+            // 正常 300 tags 帽内扫完不误丢。
             final flat = <Object?>[v];
+            var flatHead = 0;
             var flatNodes = 0;
-            while (flat.isNotEmpty && ++flatNodes <= 256) {
-              final fv = flat.removeLast();
+            while (flatHead < flat.length) {
+              if (++flatNodes > 4096) return true;
+              final fv = flat[flatHead++];
               if (historyWord(fv)) return true;
               if (fv is List) flat.addAll(fv);
               if (fv is Map) {
@@ -406,7 +419,7 @@ class CueStreamAccumulator {
   // 超帽回协议标记不静默丢停号。
   Object? _pruneForNote(Object? v, String sessionUid,
       [int depth = 0, List<int>? budget]) {
-    budget ??= [5000];
+    budget ??= [65536]; // B8:与帧字节帽同量级,大 content 不误停
     if (--budget[0] < 0 || depth > 12) {
       return {'type': 'error', 'message': 'protocol envelope depth'};
     }
@@ -603,18 +616,48 @@ class CueStreamAccumulator {
     return v;
   }
 
+  // B6 ts 只认事件自身层强键:排除歧义词 time/date/datetime/
+  // created/updatedat/starttime 等(会话创建/部件日期/时长
+  // 不一票陈旧),嵌套 meta/parent/part 的 ts 不参与。
   static const _tsNormKeys = {
-    'timestamp', 'ts', 'createdat', 'created', 'createdtime',
-    'eventtime', 'eventtimestamp', 'sentat', 'sendtime', 'time',
-    'date', 'datetime', 'timestampms', 'tsms', 'timems', 'epoch',
-    'epochms', 'updatedat', 'occurredat', 'emittedat',
-    'createdatms', 'eventts', 'sentatms', 'updatedatms',
-    'modifiedat', 'publishedat', 'receivedat', 'servertime',
-    'clienttimestamp', 'walltime', 'epochtime', 'epochseconds',
-    'epochsec', 'timeepoch', 'datems', 'createdon', 'eventdate',
-    'messagetime', 'msgtime', 'lastupdatedat', 'occurredtime',
-    'emittedtime', 'generatedat', 'starttime', 'startedat',
+    'timestamp', 'ts', 'createdat', 'createdtime',
+    'eventtime', 'eventtimestamp', 'sentat', 'sendtime',
+    'timestampms', 'tsms', 'epoch',
+    'epochms', 'occurredat', 'emittedat',
+    'createdatms', 'eventts', 'sentatms',
+    'receivedat', 'servertime',
+    'clienttimestamp', 'epochtime', 'epochseconds',
+    'epochsec', 'timeepoch', 'occurredtime',
+    'emittedtime',
   };
+
+  // 本层 ts:map 直接键强 ts + delta 子对象直接强 ts;
+  // epoch 合理区间(真实 epoch 场景 2000 年后、发送后
+  // 30 天内),区间外(0/部件日期)忽略不判陈旧。
+  int? _ownLayerTs(Map<dynamic, dynamic> m) {
+    int? best;
+    void consider(Object? raw) {
+      final v = _tsMs(raw);
+      if (v == null) return;
+      if (sendStartedMs > 100000000000 &&
+          (v < 946684800000 ||
+              v > sendStartedMs + 30 * 24 * 3600 * 1000)) {
+        return;
+      }
+      if (best == null || v < best!) best = v;
+    }
+
+    for (final e in m.entries) {
+      if (_tsNormKeys.contains(_normKey(e.key))) consider(e.value);
+    }
+    final delta = m['delta'];
+    if (delta is Map) {
+      for (final e in delta.entries) {
+        if (_tsNormKeys.contains(_normKey(e.key))) consider(e.value);
+      }
+    }
+    return best;
+  }
 
   // 嵌套 sid/ts 全扫:delta/meta/parent/envelope/wrapper/origin
   // 等任意层别名与旧 ts 同认;skipKeys 子树(notify 兄弟 item)
@@ -623,7 +666,8 @@ class CueStreamAccumulator {
       _scanSidTs(Object? root, {Set<String> skipKeys = const {}}) {
     final sids = <String>{};
     var malformed = false;
-    int? earliest;
+    // B6:earliest 只取根 map 本层 ts,深扫只管 sid。
+    int? earliest = root is Map ? _ownLayerTs(root) : null;
     var nodes = 0;
     // skipKeys 跳根层与 meta 等信封层载荷键(兄弟 item
     // 不污染);delta/content/message 内的载荷键是本帧
@@ -655,12 +699,6 @@ class CueStreamAccumulator {
             }
             sids.addAll(direct);
           }
-          if (_tsNormKeys.contains(nk)) {
-            final v = _tsMs(e.value);
-            if (v != null && (earliest == null || v < earliest)) {
-              earliest = v;
-            }
-          }
           if (e.value is Map || e.value is List) {
             stack.add((e.value, false, nk));
           }
@@ -675,13 +713,10 @@ class CueStreamAccumulator {
   }
 
   int? _evTs(Map<String, dynamic> ev, Map<String, dynamic>? outer) {
-    // ev/outer 任意嵌套层旧 ts 即陈旧:取最早 present 值判定,
-    // 信封/父层旧 ts 不因 inner 无 ts 漏过。
-    final a = _scanSidTs(ev).earliestTs;
-    final b = outer == null
-        ? null
-        : _scanSidTs(outer, skipKeys: const {'event', 'events', 'items'})
-            .earliestTs;
+    // B6:ev/outer 本层强 ts 取最早;嵌套 meta/part/delta.time
+    // 等歧义/父链元数据不一票陈旧整帧。顶层旧 timestamp 仍丢。
+    final a = _ownLayerTs(ev);
+    final b = outer == null ? null : _ownLayerTs(outer);
     if (a == null) return b;
     if (b == null) return a;
     return a < b ? a : b;
@@ -886,7 +921,8 @@ class CueStreamAccumulator {
       if (depth > 12) _noteStructured({'type': 'error', 'message': 'protocol depth'});
       // 信封层历史标记:外层 obj 或 notify 事件本身带历史/重放
       // 标记时整批增量都是历史重放,不逐 item 放行冒充新回复。
-      if (_historyMarked(obj) || _historyMarked(evMap)) return;
+      if (_historyMarked(obj, skipPayload: true) ||
+          _historyMarked(evMap, skipPayload: true)) return;
       // 信封层旧 ts 整批历史:外层/notify 事件层 ts 陈旧时
       // item 再新鲜也不冒充本轮,旧信封错误亦不误停。
       final objEnvTs =
@@ -968,7 +1004,7 @@ class CueStreamAccumulator {
         }
         for (var arrIdx = 0; arrIdx < arr.length; arrIdx++) {
           final rawItem = arr[arrIdx];
-          if (arrIdx >= 200 || ++_notifyItemsSeen > 2000) {
+          if (arrIdx >= 200 || ++_notifyItemsSeen > 50000) { // B8 长流累计帽与字节帽同量级
             // 帽外只扫结构分类:尾部停号不静默降级。
             if (!_terminalSuccess) _noteStructured({'type': 'error', 'message': 'protocol notify cap'});
             for (final rest in arr.skip(arrIdx)) {
@@ -1000,7 +1036,8 @@ class CueStreamAccumulator {
           final item = itemRaw;
           // item 层(含嵌套父层)历史标记先滤:嵌套 notify 递归会
           // 丢 item 外壳,标记必须在此拦截,不靠 inner 自带。
-          if (_historyMarked(item.cast<String, dynamic>())) continue;
+          if (_historyMarked(item.cast<String, dynamic>(),
+              skipPayload: true)) continue; // B5 inner 逐个查,不整批污染
           // item.event 字符串/列表裹事件展开为多 inner 同门核查。
           final inners = <Map<String, dynamic>>[];
           Object? innerRaw = item.containsKey('event') ? item['event'] : item;
@@ -1239,7 +1276,7 @@ class CueStreamAccumulator {
     // 历史标记先于缓冲/ack 过滤:历史帧不占 preAck 帽、不冒充
     // ack/回复/终态,outer/item 层标记同认。
     if (_historyMarked(ev) ||
-        (outer != null && _historyMarked(outer))) {
+        (outer != null && _historyMarked(outer, skipPayload: true))) {
       return;
     }
     final isUserChat =

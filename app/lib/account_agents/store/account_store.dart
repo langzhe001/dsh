@@ -348,8 +348,13 @@ final class AccountStore {
     bool validId(Object? v) => v is String && isValidAccountId(v);
     bool known(Map<String, dynamic> e) => _knownEntry(e);
     // 隔离判定以入场形态为准:畸形 proxyUrl 被迁移抹除后
-    // 条目不得变合法复活供数。
-    final knownBefore = {for (final e in entries) if (known(e)) e};
+    // 条目不得变合法复活供数。存下标不存 Map 本体:剥秘密
+    // 会换新 Map,identity 集合 contains 恒 false 致已知条目
+    // 当轮消失(A5)。
+    final knownBefore = {
+      for (var i = 0; i < entries.length; i++)
+        if (known(entries[i])) i,
+    };
 
     // 隔离项进全部碰撞检查:未知/畸形条目的 id/profile 与已知碰撞也拒绝。
     final ids = [
@@ -398,8 +403,8 @@ final class AccountStore {
     }
     if (migrated) await _saveRaw(prefs, entries);
     return [
-      for (final e in entries)
-        if (knownBefore.contains(e)) AccountRecord.fromJson(e),
+      for (var i = 0; i < entries.length; i++)
+        if (knownBefore.contains(i)) AccountRecord.fromJson(entries[i]),
     ];
   }
 
@@ -457,6 +462,11 @@ final class AccountStore {
   static void _endDeletion(String id, String token) {
     if (_deleting[id] == token) _deleting.remove(id);
   }
+
+  /// 删除进行中查询:reserve/额度抓取/发送相位占位前必查,
+  /// 只查快照 usable 会与删除检查形成 TOCTOU(A6)——删除
+  /// 许可在检查前已签发,许可后一切新占位一律拒绝。
+  static bool isDeleting(String id) => _deleting.containsKey(id);
 
   /// 写入记录;proxyUrl 语义绑定:非空=写入 vault,显式 null 且
   /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
@@ -1050,6 +1060,24 @@ final class AccountStore {
     final stored = await _bound(record);
     return _upsert(
       stored.copyWith(enabled: false, busyUntilMs: 0, proxyUrl: null, hasProxy: stored.hasProxy),
+      trustedTransition: true,
+    );
+  });
+
+  /// 删除中止回滚:停用落盘后复查在飞命中时恢复删除前
+  /// enabled/busy,仅删除许可期间可为(A6)。
+  Future<AccountRecord> restoreAfterDeletionAbort(AccountRecord original) => _serialized(() async {
+    if (!_deleting.containsKey(original.id)) {
+      throw StateError('RESTORE_REQUIRES_DELETION_SERVICE');
+    }
+    final stored = await _bound(original);
+    return _upsert(
+      stored.copyWith(
+        enabled: original.enabled,
+        busyUntilMs: original.busyUntilMs,
+        proxyUrl: null,
+        hasProxy: stored.hasProxy,
+      ),
       trustedTransition: true,
     );
   });

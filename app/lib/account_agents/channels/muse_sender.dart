@@ -94,7 +94,11 @@ String _percentDecodeLoose(String s) {
 }
 
 List<String> _normTokens(String raw) {
-  var s = _percentDecodeLoose(_fullwidthToAscii(raw.trim()));
+  // 同形字/零宽先折叠(C6):西里尔 аpproval_request、
+  // appro\u200bval_request 与 approval_request 同判,
+  // 不因 _fullwidthToAscii 不认同形字漏审批信号。
+  var s = _percentDecodeLoose(
+      _fullwidthToAscii(ChannelFlow.foldConfusables(raw.trim())));
   s = s.replaceAllMapped(
     RegExp(r'([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])'),
     (m) => m.group(1) != null ? '${m.group(1)} ${m.group(2)}' : '${m.group(3)} ${m.group(4)}',
@@ -141,6 +145,17 @@ String _statusNorm(Object? v, [int depth = 0]) {
   return '';
 }
 
+/// status 混合值(C6):resolved_pending 类终态+pending 同现
+/// 按 pending fail-closed,不认终态清待批。
+bool _statusIsPending(String status) {
+  if (_pendingApprovalStatus.contains(status)) return true;
+  final toks = status.split('_').toSet();
+  return toks.intersection({'pending', 'waiting', 'awaiting'}).isNotEmpty;
+}
+
+bool _statusIsTerminal(String status) =>
+    _terminalStatus.contains(status) && !_statusIsPending(status);
+
 bool _truthyFlag(Object? v) {
   if (v is bool) return v;
   if (v is num) return v != 0;
@@ -168,6 +183,21 @@ bool _truthyFlag(Object? v) {
     return (buf.toString(), bad);
   }
   if (v is Map) {
+    // part 角色封堵(C7):transcript/content 内嵌 tool/system/
+    // user/function part 文本不拼入回复,标畸形 fail-closed;
+    // type:text/output_text 等良性 part 不受影响。
+    for (final rk in ['role', 'type', 'kind', 'sender', 'author']) {
+      final rv = v[rk];
+      if (rv is String) {
+        final toks = _normTokens(rv).toSet();
+        if (toks
+            .intersection(
+                {'tool', 'system', 'user', 'function', 'developer', 'human'})
+            .isNotEmpty) {
+          return ('', true);
+        }
+      }
+    }
     for (final k in ['text', 'content', 'value', 'delta']) {
       if (v.containsKey(k)) return _extractText(v[k], depth + 1);
     }
@@ -195,6 +225,15 @@ bool isMuseApprovalEvent(String raw) {
       (e.value == 'not' || e.value == 'no' || e.value == 'never') &&
       e.key + 1 < tokens.length &&
       _terminalStatus.contains(tokens[e.key + 1]));
+  // 终态名与 pending 同现 fail-closed(C6):
+  // approval_resolved_pending_request 不写墓碑抑制真待批,
+  // 按待审批处理;纯终态 approval_request_resolved 不受影响。
+  if (set.intersection(_terminalStatus).isNotEmpty &&
+      set.intersection({'pending', 'waiting', 'awaiting'}).isNotEmpty &&
+      set.intersection({'approval', 'permission', 'review', 'sentinel'})
+          .isNotEmpty) {
+    return true;
+  }
   if (set.intersection(_terminalStatus).isNotEmpty && !negatedTerminal) {
     return false;
   }
@@ -258,14 +297,132 @@ class MuseStreamAccumulator {
   bool unknownApproval = false;
   bool get hasPendingApproval => unknownApproval || pendingApprovalIds.isNotEmpty || (approvalSignal && approvalId == null);
 
+  // B7 sentinel 空队列证据(GET /approvals 回空/全终态):
+  // pending 已空时 unknown 可清除,不永砖待审批。
+  void noteApprovalQueueEmpty() {
+    if (pendingApprovalIds.isEmpty) {
+      unknownApproval = false;
+      approvalSignal = false;
+      approvalId = null;
+    }
+  }
+
   String get text => _text.trim();
+
+  // 已完成气泡指纹(C7):message_start 重置后整气泡重放
+  // 不双计;只认足够长气泡,短句合法多气泡重复不误杀。
+  final _seenBubbles = <String>{};
+
+  // 重放前缀扣住(C7):新气泡首片只是已完成气泡的真前缀
+  // 时先扣住不入正文,等后续片判定补全重放/延伸/分叉新
+  // 气泡;done/start 时未补全的扣住片按重放残片丢弃。
+  String _heldReplay = '';
+  String _heldSeen = '';
 
   void _append(String chunk) {
     if (chunk.isEmpty) return;
+    // 扣住片续判(C7)。
+    if (_heldReplay.isNotEmpty) {
+      final seen = _heldSeen;
+      final ct = chunk.trim();
+      // 后续片整气泡重发/延伸:扣住前缀作废,按重放处理。
+      if (ct == seen || (ct.length > seen.length && ct.startsWith(seen))) {
+        _heldReplay = '';
+        _heldSeen = '';
+        _bubble = seen;
+        if (ct.length > seen.length) {
+          final suffix = ct.substring(seen.length);
+          _text += suffix;
+          _bubble = ct;
+        }
+        return;
+      }
+      // 同一前缀片重发:仍扣住,不叠加。
+      if (ct == _heldReplay) return;
+      final candidate = _heldReplay + chunk;
+      if (candidate == seen || seen.startsWith(candidate)) {
+        if (candidate == seen) {
+          _heldReplay = '';
+          _heldSeen = '';
+          _bubble = seen;
+        } else {
+          _heldReplay = candidate;
+        }
+        return;
+      }
+      if (candidate.startsWith(seen)) {
+        // 补全后延伸:只入延伸后缀(分隔已由 message_start 入)。
+        final suffix = candidate.substring(seen.length);
+        _heldReplay = '';
+        _heldSeen = '';
+        _text += suffix;
+        _bubble = candidate;
+        return;
+      }
+      // 分叉:合法新气泡,扣住前缀如实入正文不丢失。
+      final flushed = _heldReplay + chunk;
+      _heldReplay = '';
+      _heldSeen = '';
+      _text += flushed;
+      _bubble = flushed;
+      return;
+    }
+    // 气泡重放包含(C7):新气泡首 chunk 与已完成长气泡相等
+    // 或以其为前缀,是重放不入 _text;后续延伸只入新后缀。
+    // 首 chunk 只是已完成气泡真前缀(>=6)先扣住续判。
+    if (_bubble.isEmpty && _seenBubbles.isNotEmpty) {
+      final ct = chunk.trim();
+      final seenSorted = _seenBubbles.toList()
+        ..sort((a, b) => b.length.compareTo(a.length));
+      for (final seen in seenSorted) {
+        if (ct == seen) {
+          _bubble = chunk;
+          return;
+        }
+        if (ct.length > seen.length && ct.startsWith(seen)) {
+          _bubble = seen;
+          chunk = ct.substring(seen.length);
+          break;
+        }
+        if (ct.length >= 6 &&
+            ct.length < seen.length &&
+            seen.startsWith(ct)) {
+          _heldReplay = ct;
+          _heldSeen = seen;
+          return;
+        }
+      }
+    }
+    // 无 message_start 的整气泡分片重放:当前长气泡本身即
+    // 已完成面,真前缀片同样扣住续判,不双计。
+    if (_bubble.trim().length >= 16 &&
+        chunk.trim().length >= 6 &&
+        chunk.trim().length < _bubble.trim().length &&
+        _bubble.trim().startsWith(chunk.trim())) {
+      _heldSeen = _bubble.trim();
+      _heldReplay = chunk.trim();
+      _bubble = '';
+      return;
+    }
     // 前缀去重加强:不设原版 >=4 字门槛,短气泡全量重发也不重复。
     if (_bubble.isNotEmpty) {
       if (chunk == _bubble) return;
       if (chunk.startsWith(_bubble)) chunk = chunk.substring(_bubble.length);
+      if (chunk.isEmpty) return;
+      // 全尾段重发(C7):chunk 整片等于 _bubble 长尾段
+      // (>=6)无新字,整片丢弃不把尾段再拼一遍。
+      if (chunk.length >= 6 && _bubble.endsWith(chunk)) return;
+      // delta 重叠后缀(C7):chunk 以 _bubble 长尾段开头是
+      // 重叠重发,只入非重叠后缀;指纹 >=6 防短增量误合并。
+      final maxK = chunk.length - 1 < _bubble.length
+          ? chunk.length - 1
+          : _bubble.length;
+      for (var k = maxK; k >= 6; k--) {
+        if (_bubble.endsWith(chunk.substring(0, k))) {
+          chunk = chunk.substring(k);
+          break;
+        }
+      }
       if (chunk.isEmpty) return;
     }
     _text += chunk;
@@ -322,16 +479,50 @@ class MuseStreamAccumulator {
     // session 绑定:首个 session_id/sessionId/conversation_id 定
     // 本轮会话,异 session 事件整行不采信(文本/审批/错误不污染
     // 本轮)且标畸形 fail-closed,不冒充本轮回复/终态。
-    String sidOf(Map<String, dynamic> m) {
-      for (final k in ['session_id', 'sessionId', 'conversation_id', 'conversationId']) {
-        final v = m[k];
-        if (v is String && v.trim().isNotEmpty) return v.trim();
-        if (v is num) return '$v';
+    // 非标量(session_id:["s2"])/嵌套异值(meta.session_id、
+    // session:{id})同标 malformed(C6),不因 sidOf 只认标量
+    // 顶层而放行异 session 文本污染。
+    final sidValues = <String>{};
+    var sidMalformed = false;
+    void scanSid(Object? node, int depth) {
+      if (depth > 4 || node is! Map) return;
+      for (final e in node.entries) {
+        final k = _normKey('${e.key}');
+        if (const {'transcript', 'messages', 'message', 'content', 'text'}
+            .contains(k)) {
+          continue;
+        }
+        if (k == 'session_id' || k == 'conversation_id') {
+          final v = e.value;
+          if (v is String && v.trim().isNotEmpty) {
+            sidValues.add(v.trim());
+          } else if (v is num) {
+            sidValues.add('$v');
+          } else if (v != null) {
+            sidMalformed = true;
+          }
+          continue;
+        }
+        if ((k == 'session' || k == 'conversation') && e.value is Map) {
+          final inner = (e.value as Map)['id'];
+          if (inner is String && inner.trim().isNotEmpty) {
+            sidValues.add(inner.trim());
+          } else if (inner is num) {
+            sidValues.add('$inner');
+          } else if (inner != null) {
+            sidMalformed = true;
+          }
+        }
+        if (e.value is Map) scanSid(e.value, depth + 1);
       }
-      return '';
     }
 
-    final sid = sidOf(ev).isNotEmpty ? sidOf(ev) : sidOf(payload);
+    scanSid(ev, 0);
+    if (sidMalformed || sidValues.length > 1) {
+      malformedSentinel = true;
+      return;
+    }
+    final sid = sidValues.isEmpty ? '' : sidValues.single;
     if (sid.isNotEmpty) {
       if (sessionId == null) {
         sessionId = sid;
@@ -387,12 +578,15 @@ class MuseStreamAccumulator {
       if (ownId.isNotEmpty) {
         bound.add((id: ownId, status: _statusNorm(m['status'] ?? m['state'])));
       }
+      // B7 bound 上下文收窄到审批键:generic items/data/
+      // result/request/pending/action 只遍历找 explicit
+      // approval_id,不作审批上下文——payload:{items:[{id,
+      // status:open}]} 不误报 pending 砖成功回复。
       const ctxKeys = {
         'approval', 'sentinel', 'approvals', 'pending_approvals',
-        'pending', 'items', 'approval_request', 'permission',
-        'review', 'action',
+        'approval_request', 'permission', 'review',
       };
-      for (final k in [...ctxKeys, 'data', 'result', 'request']) {
+      for (final k in [...ctxKeys, 'data', 'result', 'request', 'items']) {
         final nestedAp = m[k];
         if (nestedAp is Map || nestedAp is List) {
           collectBound(nestedAp, ctx || ctxKeys.contains(k), depth + 1);
@@ -400,20 +594,27 @@ class MuseStreamAccumulator {
       }
     }
 
-    collectBound(payload, false, 0);
-    if (bound.isEmpty) collectBound(ev, false, 0);
+    // 审批事件本身即上下文(items 内 generic id 可打捞);
+    // 非审批事件 generic items 不作上下文(B7)。
+    // 信封合并扫描(C6):payload bound 不掩盖顶层待批,
+    // 两层都收,同 id 非终态优先(下方 boundById)。
+    collectBound(payload, approvalish, 0);
+    collectBound(ev, approvalish, 0);
     // 同 id 多 status:非终态优先(fail-closed 不假终态清待批)。
     final boundById = <String, String>{};
     for (final b in bound) {
       final prev = boundById[b.id];
       if (prev == null ||
-          (_terminalStatus.contains(prev) && !_terminalStatus.contains(b.status))) {
+          (_statusIsTerminal(prev) && !_statusIsTerminal(b.status))) {
         boundById[b.id] = b.status;
       }
     }
     final eventApproval = isMuseApprovalEvent(name);
+    // 终态名+pending 同现不是终态(C6),不落墓碑。
     final terminalEvent = approvalish &&
         nameTokens.intersection(_terminalStatus).isNotEmpty &&
+        nameTokens
+            .intersection({'pending', 'waiting', 'awaiting'}).isEmpty &&
         !nameTokens.contains('not') &&
         !nameTokens.contains('no');
     // 布尔/字符串数字审批标志与 pending 类 status(任意事件,
@@ -423,13 +624,16 @@ class MuseStreamAccumulator {
       if (const [
         'requires_approval', 'approval_required', 'needs_approval',
         'needs_review', 'requires_action', 'approval_pending',
-        'sentinel_pending', 'pending_approval',
+        'sentinel_pending', 'pending_approval', 'waiting_approval',
+        'awaiting_approval', 'approval_waiting', 'egress_approval',
+        'approval_egress',
       ].any((k) => _truthyFlag(m[k]))) {
         return true;
       }
-      // 嵌套 approval/sentinel 对象内 required/pending 标志。
+      // 嵌套 approval/sentinel 对象内 required/pending 标志;
+      // B7 generic data.required 不算审批(表单必填误报)。
       if (depth < 3) {
-        for (final k in ['approval', 'sentinel', 'data']) {
+        for (final k in ['approval', 'sentinel']) {
           final nestedFlag = m[k];
           if (nestedFlag is Map) {
             final nm = nestedFlag.cast<String, dynamic>();
@@ -439,12 +643,26 @@ class MuseStreamAccumulator {
             if (flagIn(nm, depth + 1)) return true;
           }
         }
+        // payload/data 内 explicit 审批标志打捞(B7),但其
+        // required/pending generic 键不算。
+        for (final k in ['data', 'result', 'payload']) {
+          final nestedFlag = m[k];
+          if (nestedFlag is Map &&
+              flagIn(nestedFlag.cast<String, dynamic>(), depth + 1)) {
+            return true;
+          }
+        }
       }
       return false;
     }
     final boolFlag = flagIn(ev) || flagIn(payload);
-    final statusPending = _pendingApprovalStatus.contains(lowStatus0) ||
-        boundById.values.any(_pendingApprovalStatus.contains);
+    // status 双层合并(C6):payload 终态不掩盖顶层 pending。
+    final statusPending = _statusIsPending(lowStatus0) ||
+        _statusIsPending(
+            _statusNorm(ev['status'] ?? ev['state'])) ||
+        _statusIsPending(
+            _statusNorm(payload['status'] ?? payload['state'])) ||
+        boundById.values.any(_statusIsPending);
     final approvalEvidence =
         eventApproval || boolFlag || statusPending || boundById.isNotEmpty;
     if (boundOverflow && approvalish) {
@@ -456,13 +674,13 @@ class MuseStreamAccumulator {
       // 同载荷多 id 混合待批/终态:跨子对象拼凑不可信,未知待批
       // 且终态不落墓碑(防 B 对象 resolved 终结 A 对象待批)。
       final mixedBound = boundById.length > 1 &&
-          boundById.values.any(_pendingApprovalStatus.contains) &&
-          boundById.values.any(_terminalStatus.contains);
+          boundById.values.any(_statusIsPending) &&
+          boundById.values.any(_statusIsTerminal);
       if (mixedBound) unknownApproval = true;
       for (final e in boundById.entries) {
-        final isTerminal = _terminalStatus.contains(e.value) ||
+        final isTerminal = _statusIsTerminal(e.value) ||
             (e.value.isEmpty && terminalEvent);
-        if (isTerminal && !_pendingApprovalStatus.contains(e.value)) {
+        if (isTerminal && !_statusIsPending(e.value)) {
           sawTerminal = true;
           if (!mixedBound) {
             decidedApprovalIds.add(e.key); // 墓碑:乱序/重放 pending 不复活
@@ -471,7 +689,7 @@ class MuseStreamAccumulator {
         } else if (eventApproval ||
             boolFlag ||
             statusPending ||
-            _pendingApprovalStatus.contains(e.value)) {
+            _statusIsPending(e.value)) {
           if (!decidedApprovalIds.contains(e.key)) {
             sawPending = true;
             pendingApprovalIds.add(e.key);
@@ -481,7 +699,7 @@ class MuseStreamAccumulator {
       if (boundById.isEmpty &&
           (eventApproval || boolFlag || statusPending) &&
           !terminalEvent &&
-          !_terminalStatus.contains(lowStatus0)) {
+          (statusPending || !_statusIsTerminal(lowStatus0))) {
         sawPending = true;
         unknownApproval = true;
       }
@@ -491,6 +709,15 @@ class MuseStreamAccumulator {
           approvalId = pendingApprovalIds.first;
         }
       } else if (sawTerminal) {
+        // B7 全终态+空队列清 unknown:混合多 id 后逐个终态
+        // 结算完,unknown 不永砖;仍有 pending 时不清。
+        if (pendingApprovalIds.isEmpty &&
+            boundById.isNotEmpty &&
+            boundById.values.every((v) =>
+                _terminalStatus.contains(v) ||
+                (v.isEmpty && terminalEvent))) {
+          unknownApproval = false;
+        }
         // 终态不清未知:已知 id 终态不能证明无 id 待审批已决。
         if (pendingApprovalIds.isEmpty && !unknownApproval) {
           approvalSignal = false;
@@ -553,7 +780,11 @@ class MuseStreamAccumulator {
         return;
       case 'delta_message_start' || 'message_start':
         finished = false;
+        // 完成气泡入指纹集(C7),重置后重放同气泡不双计。
+        if (_bubble.trim().length >= 16) _seenBubbles.add(_bubble.trim());
         _bubble = '';
+        _heldReplay = '';
+        _heldSeen = '';
         if (_text.trim().isNotEmpty && !_text.endsWith('\n')) _text += '\n\n';
       case 'delta_text_append' || 'text_append':
         if (finished) finished = false; // done 后 append 重开,旧 finished 不掩盖截断
@@ -565,8 +796,31 @@ class MuseStreamAccumulator {
         final (t, badT) = _extractText(
             payload['text'] ?? payload['content'] ?? ev['text'] ?? ev['content']);
         if (badT) malformedSentinel = true;
-        if (t.trim().length > _text.trim().length) _text = t;
+        // done 后改写重开(C7):迟到全文替换不冒充终态,
+        // 须新 done 才 finished;与已收互非延伸标 malformed
+        // 且不覆写已收 partial。done 前延伸/首全文照常采纳。
+        final tt = t.trim();
+        final cur = _text.trim();
+        if (tt.isNotEmpty && tt != cur && !cur.startsWith(tt)) {
+          if (cur.isEmpty || tt.startsWith(cur)) {
+            _text = t;
+            _bubble = tt;
+            if (finished) finished = false;
+          } else if (_bubble.trim().isNotEmpty &&
+              tt.startsWith(_bubble.trim())) {
+            // 多气泡:assistant 全文只延伸当前气泡,补后缀。
+            _text = cur + tt.substring(_bubble.trim().length);
+            _bubble = tt;
+            if (finished) finished = false;
+          } else {
+            malformedSentinel = true;
+            if (finished) finished = false;
+          }
+        }
       case 'delta_message_done' || 'message_done':
+        // 未补全扣住片是重放残片,done 时丢弃不入正文(C7)。
+        _heldReplay = '';
+        _heldSeen = '';
         final doneErrTokens =
             _normTokens('${payload['error'] ?? ev['error'] ?? ''}').toSet();
         if (doneErrTokens
@@ -610,7 +864,19 @@ class MuseStreamAccumulator {
               : (transcript is List ? transcript : null);
           if (msgs is List) {
             for (final m in msgs.reversed) {
-              if (m is Map && _normKey('${m['role'] ?? ''}') == 'assistant') {
+              // transcript 角色封堵(C7):只认 assistant 标注
+              // (role/sender/author 任一),tool/system/user
+              // 消息文本永不作回复兜底。
+              final roleToks = m is Map
+                  ? _normTokens(
+                          '${m['role'] ?? m['sender'] ?? m['author'] ?? ''}')
+                      .toSet()
+                  : const <String>{};
+              if (m is Map &&
+                  roleToks.contains('assistant') &&
+                  roleToks
+                      .intersection({'tool', 'system', 'user', 'function'})
+                      .isEmpty) {
                 final (t, badT) = _extractText(m['content'] ?? m['text']);
                 if (badT) malformedSentinel = true;
                 _text = t;
@@ -853,6 +1119,40 @@ abstract final class MuseSender {
             }
           } else if (d is Map) {
             feedDetails(d['lines'] ?? d['events'], depth + 1);
+            // B7 details:{approvals:[...]}/approvalJson 打捞:
+            // 逐项作审批事件喂累加器,空队列清 unknown;
+            // PRE_+审批证据不再误判 notSubmitted 重试。
+            final approvals = d['approvals'] ?? d['pending_approvals'];
+            if (approvals is List) {
+              if (approvals.isEmpty) acc.noteApprovalQueueEmpty();
+              for (final item in approvals) {
+                if (item is Map) {
+                  acc.pushLine(jsonEncode({
+                    'event': 'approval_pending',
+                    'payload': {'approvals': [item]},
+                  }));
+                }
+              }
+            }
+            final approvalJson = d['approvalJson'] ?? d['approval_json'];
+            if (approvalJson is String && approvalJson.trim().isNotEmpty) {
+              try {
+                final decoded = jsonDecode(approvalJson);
+                if (decoded is List) {
+                  feedDetails({'approvals': decoded}, depth + 1);
+                } else if (decoded is Map) {
+                  feedDetails(decoded, depth + 1);
+                }
+              } catch (_) {
+                feedDetails(approvalJson, depth + 1);
+              }
+            } else if (approvalJson is Map || approvalJson is List) {
+              feedDetails(
+                  approvalJson is List
+                      ? {'approvals': approvalJson}
+                      : approvalJson,
+                  depth + 1);
+            }
           }
         }
 
@@ -904,6 +1204,14 @@ abstract final class MuseSender {
       acc.pushLine(line);
     }
     final sentinelId = firstMuseApprovalId(result.approvalJson);
+    // B7 GET /approvals 明确回空/全终态(非畸形、无待批 id)
+    // 且本地 pending 空:清 unknown,不永砖。
+    if (result.approvalJson != null &&
+        result.approvalJson!.trim().isNotEmpty &&
+        sentinelId == null &&
+        !museApprovalJsonMalformed(result.approvalJson)) {
+      acc.noteApprovalQueueEmpty();
+    }
     // 墓碑同源:哨兵 JSON 里已决 id 的陈旧 pending 不复活待审批。
     final approvalId = acc.approvalId ??
         (sentinelId != null && acc.decidedApprovalIds.contains(sentinelId) ? null : sentinelId);

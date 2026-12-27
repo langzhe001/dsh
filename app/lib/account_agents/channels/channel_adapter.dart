@@ -265,6 +265,7 @@ abstract final class ChannelFlow {
   // captcha_not_solved/quota_not_done/unsolved/failed 等
   // 否定之否定必须停号。已解决键假值(captcha_solved:false)
   // 同样停号,裸 done/success 假值是正常状态不误杀。
+  static const _typeErrTokens = {'error','fail','failed','failure','unsolved','unverified','unpassed','incomplete','unfinished','unmet','unresolved','unconfirmed','uncompleted','failing','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'};
   static const _resolvedTokens = {'solved','passed','verified','done','completed','complete','success','successful','successfully','finished','met','resolved'};
   static const _subjectHints = {
     'captcha': 'captcha', 'verification': 'captcha', 'verify': 'captcha',
@@ -365,19 +366,52 @@ abstract final class ChannelFlow {
     return out.toString();
   }
 
-  /// percent 多轮解码(双重/三重编码 %2563aptcha 同判):
-  /// 每轮严格变短,至多 3 轮;无有效编码原样返回。
+  /// percent 多轮解码(多重编码 %25252563aptcha 同判,B2):
+  /// 每轮严格变短才继续,深度帽 16;超帽仍可解码由调用方
+  /// fail-closed 判协议,不放行第 17 层藏停号词。
   static String _percentDecodeLoose(String s) {
+    if (!s.contains('%')) return s;
     var t = s;
     if (t.length > 65536) {
       t = '${t.substring(0, 32768)} ${t.substring(t.length - 32768)}';
     }
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < 16; i++) {
       final d = _percentDecode(t);
-      if (d == null || d == t) break;
+      if (d == null || d.length >= t.length) break;
       t = d;
     }
     return t;
+  }
+
+  /// 16 轮后仍可严格变短解码=嵌套超帽(B2)。
+  static bool _percentOverDepth(String decoded) {
+    final d = _percentDecode(decoded);
+    return d != null && d.length < decoded.length;
+  }
+
+  /// 弱 WAF/标点折叠(B1,与 Kotlin foldPunct 同表):
+  /// [^a-z0-9]+ 归一单空格(中文保留)——just.a.moment/
+  /// security: check/request: blocked/cf.ray 与空格形同判。
+  static String _foldPunct(String t) {
+    // 快路:已是小写单空格形态时折叠恒等,免两遍正则。
+    var prevSpace = true;
+    var plain = t.isNotEmpty;
+    for (final c in t.codeUnits) {
+      if (c == 0x20) {
+        if (prevSpace) { plain = false; break; }
+        prevSpace = true;
+      } else if ((c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)) {
+        prevSpace = false;
+      } else {
+        plain = false;
+        break;
+      }
+    }
+    if (plain && !prevSpace) return t;
+    return t
+        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
   }
 
   /// camelCase 拆词:captchaSolvedFailed/needVerifyFailed/
@@ -389,6 +423,16 @@ abstract final class ChannelFlow {
     if (t.length > 32768) {
       t = '${t.substring(0, 16384)} ${t.substring(t.length - 16384)}';
     }
+    // 快路:无大写/混淆字符时拆词恒等。
+    var plain = true;
+    for (final c in t.codeUnits) {
+      if ((c >= 0x41 && c <= 0x5A) || c >= 128 ||
+          c == 0x2B || c == 0x26 || c == 0x5C) {
+        plain = false;
+        break;
+      }
+    }
+    if (plain) return t;
     return _foldText(t)
         .replaceAllMapped(
             RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
@@ -404,12 +448,23 @@ abstract final class ChannelFlow {
     }
     return null;
   }
+  /// not/no/never 之后存在已解决词:单遍扫描(首个否定词后
+  /// 任一已解决词即成立),长 hint 多否定词不二次方拷贝。
+  static bool _negBeforeResolved(List<String> toks) {
+    var seenNeg = false;
+    for (final t in toks) {
+      if (seenNeg && _resolvedTokens.contains(t)) return true;
+      if (t == 'not' || t == 'no' || t == 'never') seenNeg = true;
+    }
+    return false;
+  }
+
   /// 否定之否定提示:主体+not/no/never+已解决词,或
   /// unsolved/unverified/failed 等否定形态;无则 null。
   static String? _negatedResolvedHint(String normalized) {
     final toks = _normTokens(normalized);
     final subject = _subjectHintOf(toks);
-    const hardNeg = {'unsolved','unverified','unpassed','incomplete','unfinished','failed','failure','failing','unmet'};
+    const hardNeg = {'unsolved','unverified','unpassed','incomplete','unfinished','failed','failure','failing','unmet','unresolved','unconfirmed','uncompleted'};
     if (subject == null) {
       // 无主/外否定窄复合与 Kotlin 同表:taskFailed/not solved/
       // never verified 停协议,不因无主体放行;failed_count 等
@@ -417,24 +472,14 @@ abstract final class ChannelFlow {
       if (toks.isNotEmpty && toks.length <= 3 && hardNeg.contains(toks.last)) {
         return 'protocol';
       }
-      if (toks.length <= 4) {
-        for (var i = 0; i < toks.length; i++) {
-          if (!const {'not','no','never'}.contains(toks[i])) continue;
-          if (toks.sublist(i + 1).any(_resolvedTokens.contains)) {
-            return 'protocol';
-          }
-        }
+      if (toks.length <= 4 && _negBeforeResolved(toks)) {
+        return 'protocol';
       }
       return null;
     }
     if (toks.any(hardNeg.contains)) return subject;
-    for (var i = 0; i < toks.length; i++) {
-      if (!const {'not','no','never'}.contains(toks[i])) continue;
-      // not_required 是真良性(无需验证),不在此停。
-      final rest = toks.sublist(i + 1);
-      if (rest.any(_resolvedTokens.contains)) return subject;
-    }
-    return null;
+    // not_required 是真良性(无需验证),不在此停。
+    return _negBeforeResolved(toks) ? subject : null;
   }
   /// 精确已解决键的主体提示:形态恰为
   /// [主体词...](is|has|been)?已解决词(at|time|timestamp|date)?
@@ -492,10 +537,11 @@ abstract final class ChannelFlow {
           : start + chunk + 256;
       // percent 编码弱 WAF(just%20a%20moment/request%20blocked)
       // 先多轮解码再扫,不因编码漏检。
-      final low = _camelSplit(
-              _percentDecodeLoose(body.substring(start, end)))
-          .toLowerCase()
-          .replaceAll(RegExp(r'[_\-]+'), ' ');
+      final chunkText = body.substring(start, end);
+      final low = _foldPunct(_camelSplit(chunkText.contains('%')
+              ? _percentDecodeLoose(chunkText)
+              : chunkText)
+          .toLowerCase());
       if (phrases.any(low.contains) ||
           RegExp(r'(^|[^a-z])waf([^a-z]|$)').hasMatch(low) ||
           (low.contains('cloudflare') &&
@@ -509,12 +555,38 @@ abstract final class ChannelFlow {
     return false;
   }
 
-  /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
+  // B8 预算作用域:classify 顶层入口统一重置预算/缓存,
+  // 耗尽不跨调用污染后续 benign;结构分类/递归内层不重置
+  // (预算仍封顶指数重入)。classifyResponse 自带预算域。
+  static int _classifyDepth = 0;
+  static bool _budgetScoped = false;
   static ChannelErrorKind classify(int? statusCode, String bodyHint) {
+    final top = _classifyDepth == 0 &&
+        _structuredDepth == 0 &&
+        !_budgetScoped;
+    if (top) {
+      _structuredBudget = 8192 + 16 * bodyHint.length;
+      _resetClassifierCaches();
+    }
+    _classifyDepth++;
+    try {
+      return _classifyInner(statusCode, bodyHint);
+    } finally {
+      _classifyDepth--;
+    }
+  }
+
+  /// 错误分类:429/验证码/风控 -> 停号冷却;401/403 -> 需重新登录。
+  static ChannelErrorKind _classifyInner(int? statusCode, String bodyHint) {
     // percent 多轮解码先行:%63aptcha/%2563aptcha/rate%20limit
     // 与明文同判;已解决编码形态(%63aptcha_solved)解码后走
     // 精确已解决良性,不误停。整串 base64/hex 令牌同判内层。
     final decodedHint = _percentDecodeLoose(bodyHint);
+    // B2:percent 嵌套超 16 层仍可解码 fail-closed 协议停,
+    // 不因帽外藏 captcha/429 放行(良性深编码同样停,人工核)。
+    if (_percentOverDepth(decodedHint.trim())) {
+      return ChannelErrorKind.protocolChanged;
+    }
     final tokenHint = _decodedTokenHint(decodedHint.trim());
     if (tokenHint != null) {
       return tokenHint.isEmpty
@@ -527,10 +599,7 @@ abstract final class ChannelFlow {
     }
     // 下划线/连字符/camelCase 形态归一:account_disabled/
     // captchaSolvedFailed/needVerifyFailed 与空格形态同判。
-    final hint = _camelSplit(decodedHint)
-        .toLowerCase()
-        .replaceAll(RegExp(r'[_\-]+'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ');
+    final hint = ' ${_foldPunct(_camelSplit(decodedHint).toLowerCase())} ';
     // 精确已解决整串良性(captcha_solved/quota_done/
     // captcha_not_required),不因含 captcha 子串误停;复合含
     // failed/unsolved 的否定形态走下方否定表停号。
@@ -548,7 +617,8 @@ abstract final class ChannelFlow {
     final negSubject = _negatedResolvedHint(hint);
     if (negSubject != null) return classify(null, negSubject);
     if (const {'unsolved', 'unverified', 'unpassed', 'incomplete',
-            'unfinished', 'unmet', 'failed', 'failure'}
+            'unfinished', 'unmet', 'failed', 'failure',
+            'unresolved', 'unconfirmed', 'uncompleted'}
         .contains(hint.trim())) {
       return ChannelErrorKind.protocolChanged;
     }
@@ -617,11 +687,16 @@ abstract final class ChannelFlow {
     return d.toInt();
   }
   // 结构分类总工作量预算:预算随 body 字节数线性放大
-  // (Kotlin 按字节扣费为 8192+8*字节,Dart 按节点扣费取同量级),success/ok 双分支嵌套指数重入、深列表递归
+  // (与 Kotlin 同表 8192+16*字节,字符串按长度扣费),success/ok 双分支嵌套指数重入、深列表递归
   // 都靠预算+深度双帽封顶,耗尽 fail-closed 判协议错误,不挂死
   // 累加器;正常大 body 线性扫描不假停。最外层重置预算。
   static int _structuredBudget = 8192;
-  static bool _spendBudget() => --_structuredBudget >= 0;
+  static bool _spendBudget([int cost = 1]) =>
+      (_structuredBudget -= cost < 1 ? 1 : cost) >= 0;
+  // B2 长度扣费(与 Kotlin spendText 同表):被检字符串按
+  // 长度扣预算,深层标量/重编码逐层全串拷贝靠预算封顶,
+  // 不靠节点数放行二次方成本。预算基数同步 16*字节。
+  static bool _spendText(String t) => _spendBudget(1 + t.length);
   // 重编码/标量提示一次性缓存:同一字符串在 add/未知键/msgOnly
   // 三遍扫描只解析一次,逐项静默成本不随遍数放大;每回仍扣
   // 预算,缓存随顶层分类重置,条目封顶防巨表。
@@ -637,6 +712,41 @@ abstract final class ChannelFlow {
   /// 解码后严格变短,递归层数有界。
   static String? _percentDecode(String tr) {
     if (!tr.contains('%') || tr.length > 65536) return null;
+    // ASCII 快路:单遍 codeUnits+手写 hex,不逐字 utf8.encode/
+    // sublist/tryParse(深 percent 标量 16 轮全串扫描)。
+    var ascii = true;
+    for (final c in tr.codeUnits) {
+      if (c >= 128) { ascii = false; break; }
+    }
+    if (ascii) {
+      int hexVal(int c) => c >= 0x30 && c <= 0x39
+          ? c - 0x30
+          : c >= 0x61 && c <= 0x66
+              ? c - 0x57
+              : c >= 0x41 && c <= 0x46
+                  ? c - 0x37
+                  : -1;
+      final units = tr.codeUnits;
+      final bytes = <int>[];
+      var decodedAny = false;
+      var i = 0;
+      while (i < units.length) {
+        if (units[i] == 0x25 && i + 2 < units.length) {
+          final hi = hexVal(units[i + 1]);
+          final lo = hexVal(units[i + 2]);
+          if (hi >= 0 && lo >= 0) {
+            bytes.add(hi * 16 + lo);
+            decodedAny = true;
+            i += 3;
+            continue;
+          }
+        }
+        bytes.add(units[i]);
+        i++;
+      }
+      if (!decodedAny) return null;
+      return utf8.decode(bytes, allowMalformed: true);
+    }
     final bytes = <int>[];
     var decodedAny = false;
     final runes = tr.runes.toList();
@@ -684,7 +794,10 @@ abstract final class ChannelFlow {
   /// 普通英文词(done/running/streaming)解码非可打印/非令牌
   /// 一律回 null 走原判,不冒充重编码。回 ''=良性,null=非令牌。
   static String? _decodedTokenHint(String tr) {
-    if (tr.length < 4 || tr.length > 65536) return null;
+    // '%' 不在 hex/base64 字符集内,含之必非令牌,免锚定正则全扫。
+    if (tr.length < 4 || tr.length > 65536 || tr.contains('%')) {
+      return null;
+    }
     String? decoded;
     final isHex = tr.length >= 8 &&
         tr.length.isEven &&
@@ -750,21 +863,90 @@ abstract final class ChannelFlow {
     return null;
   }
 
+  // B4 前缀重编码:标量含 {…}/[…] 段(err={"quota":true}/
+  // x{quota:true}/{quota})提取首个平衡括号段判定,不因
+  // 前缀放行;段良性/无停号词回 null 走原标量判(正文示例
+  // {example} 不误停),段含停号词畸形 fail-closed 定类
+  // (quota 与 Kotlin 畸形回退同表)。
+  static String? _braceSegmentHint(String tr) {
+    final start = tr.indexOf(RegExp(r'[{\[]'));
+    if (start < 0) return null;
+    final open = tr[start];
+    final close = open == '{' ? '}' : ']';
+    var depth = 0;
+    var inStr = false;
+    var esc = false;
+    var end = -1;
+    for (var i = start; i < tr.length; i++) {
+      final c = tr[i];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (c == r'\') {
+          esc = true;
+        } else if (c == '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        inStr = true;
+      } else if (c == open) {
+        depth++;
+      } else if (c == close) {
+        depth--;
+        if (depth == 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    final segment =
+        end >= 0 ? tr.substring(start, end + 1) : tr.substring(start);
+    final inner = _reencodedHint(segment);
+    if (inner != null && inner.isNotEmpty) return inner;
+    if (inner != null && inner.isEmpty) return null; // 段良性
+    // 段畸形:含停号词才 fail-closed,无词示例不误停。
+    final t = _foldPunct(_normBenign(segment));
+    const stopWords = {
+      'quota', 'captcha', 'auth', 'login', 'risk', 'waf', 'blocked',
+      'challenge', 'firewall', 'banned', 'security', 'unauthorized',
+      'forbidden', 'expired', 'denied', '429', '401', '403',
+    };
+    final toks = t.split(' ').toSet();
+    if (toks.intersection(stopWords).isEmpty &&
+        !segment.contains('验证码') &&
+        !segment.contains('风控') &&
+        !segment.contains('限流') &&
+        !segment.contains('封禁') &&
+        !segment.contains('未登录')) {
+      return null;
+    }
+    if (toks.contains('quota')) return 'quota exceeded';
+    final kind = classify(null, segment);
+    return kind == ChannelErrorKind.unknown ||
+            kind == ChannelErrorKind.network
+        ? 'protocol'
+        : _kindHint(kind);
+  }
+
   static String? _reencodedHint(Object? v) {
     if (v is! String) return null;
     final tr = v.trim();
     final jsonShape = tr.startsWith('{') || tr.startsWith('[');
     if (!jsonShape && !tr.startsWith('"')) {
       // base64/hex 重编码标量按内层判,不被外层形态放行/误停。
-      if (!_spendBudget()) return 'protocol budget';
+      if (!_spendText(v)) return 'protocol budget';
       if (_reencodedCache.containsKey(v)) return _reencodedCache[v];
-      final token = _decodedTokenHint(tr);
+      // B4:前缀括号段先判,良性段回 null 继续 token/原判。
+      final brace = _braceSegmentHint(tr);
+      final token = brace ?? _decodedTokenHint(tr);
       if (_reencodedCache.length < 2048 && v.length <= 262144) {
         _reencodedCache[v] = token;
       }
       return token;
     }
-    if (!_spendBudget()) return 'protocol budget';
+    if (!_spendText(v)) return 'protocol budget';
     if (_reencodedCache.containsKey(v)) return _reencodedCache[v];
     String? result;
     Object? decoded;
@@ -784,24 +966,33 @@ abstract final class ChannelFlow {
       if (tr.startsWith('"')) {
         result = null; // 普通引号文本非重编码,走原标量判
       } else if (tr.contains(':') || tr.contains('"') ||
-          tr.contains("'") || tr.contains(',')) {
+          tr.contains("'") || tr.contains(',') ||
+          // B4:{quota} 无冒号畸形含停号词同样 fail-closed,
+          // 与 Kotlin 畸形回退 quota 同表;{example} 无词放行。
+          RegExp(r'(quota|captcha|429|401|403|auth|login|risk|waf|blocked|challenge|firewall|banned|security|unauthorized|forbidden)')
+              .hasMatch(_foldPunct(_normBenign(tr))) ||
+          tr.contains('验证码') || tr.contains('风控') ||
+          tr.contains('限流') || tr.contains('封禁')) {
         final scan = tr.length > 8192
             ? '${tr.substring(0, 4096)} ${tr.substring(tr.length - 4096)}'
             : tr;
         final t = _normBenign(scan);
         // 畸形回退与 Kotlin 同表:数字码 token 定类,其余
         // classify 定类,无停号词亦协议停不放行。
-        result = RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(t)
-            ? 'rate limit'
-            : RegExp(r'(^|[^0-9])(401|403)([^0-9]|$)').hasMatch(t) &&
-                    classify(null, scan) == ChannelErrorKind.unknown
-                ? 'login required'
-                : switch (classify(null, scan)) {
-                    ChannelErrorKind.unknown ||
-                    ChannelErrorKind.network =>
-                      'protocol',
-                    final k => _kindHint(k),
-                  };
+        if (_foldPunct(t).split(' ').contains('quota')) {
+          result = 'quota exceeded';
+        } else if (RegExp(r'(^|[^0-9])429([^0-9]|$)').hasMatch(t)) {
+          result = 'rate limit';
+        } else {
+          final kind = classify(null, scan);
+          result = kind == ChannelErrorKind.unknown &&
+                  RegExp(r'(^|[^0-9])(401|403)([^0-9]|$)').hasMatch(t)
+              ? 'login required'
+              : kind == ChannelErrorKind.unknown ||
+                      kind == ChannelErrorKind.network
+                  ? 'protocol'
+                  : _kindHint(kind);
+        }
       } else {
         result = null;
       }
@@ -856,20 +1047,51 @@ abstract final class ChannelFlow {
   /// 长正文不扫;精确已解决良性,无主否定协议停。
   static String? _unknownScalarHint(Object? v) {
     if (v is! String) return null;
-    if (!_spendBudget()) return 'protocol budget';
+    if (!_spendText(v)) return 'protocol budget';
     if (_scalarHintCache.containsKey(v)) return _scalarHintCache[v];
     String? result;
     final re = _reencodedHint(v);
     if (re != null) {
       result = re.isEmpty ? null : re;
-    } else {
-      final decoded = _percentDecode(v.trim());
-      if (decoded != null && decoded != v.trim()) {
-        result = _unknownScalarHint(decoded);
+    } else if (v.contains('%')) {
+      // B2 percent 迭代解码(不递归):严格变短至多 16 层,
+      // 超帽仍可解码协议停;4000 层标量有界不栈溢/二次方。
+      var cur = v.trim();
+      var overDepth = false;
+      for (var i = 0; i < 16; i++) {
+        final d = _percentDecode(cur);
+        if (d == null || d.length >= cur.length) break;
+        cur = d;
+        if (i == 15 && _percentOverDepth(cur)) overDepth = true;
+      }
+      if (overDepth) {
+        result = 'protocol';
+      } else if (cur != v.trim()) {
+        // 解码后按明文标量判(不再 percent 递归)。
+        result = _unknownScalarHintPlain(cur);
       } else if (v.length > 80) {
-        result = null; // 长正文不扫,CPU 有界
+        result = null;
       } else {
-        final t = _normBenign(v);
+        result = _unknownScalarHintPlain(v);
+      }
+    } else if (v.length > 80) {
+      result = null; // 长正文不扫,CPU 有界
+    } else {
+      result = _unknownScalarHintPlain(v);
+    }
+    if (_scalarHintCache.length < 2048 && v.length <= 262144) {
+      _scalarHintCache[v] = result;
+    }
+    return result;
+  }
+
+  /// 明文短串标量判定(_unknownScalarHint 的 percent 迭代后
+  /// 与无 percent 路径共用,B1 标点折叠 security: check 同判)。
+  static String? _unknownScalarHintPlain(String v) {
+    if (v.length > 80) return null; // 长正文不扫(解码后同帽)
+    String? result;
+    {
+        final t = _foldPunct(_normBenign(v));
         if (t.isEmpty) {
           result = null;
         } else {
@@ -916,10 +1138,6 @@ abstract final class ChannelFlow {
             }
           }
         }
-      }
-    }
-    if (_scalarHintCache.length < 2048 && v.length <= 262144) {
-      _scalarHintCache[v] = result;
     }
     return result;
   }
@@ -929,7 +1147,7 @@ abstract final class ChannelFlow {
   // message 良性词(ok/success/loading/ack 等)不误杀,status 等
   // 正常字段由 structuredErrorKind 良性表判。深度+预算双帽。
   static bool _innerMessageErr(Object? v, [int depth = 0]) {
-    if (depth > 12 || !_spendBudget()) return true;
+    if (depth > 12 || !_spendBudget(2)) return true;
     const msgKeys = {'message','detail','reason','name','msg','errmsg','error_msg','err_msg','error_message','error_description'};
     // success 内 message:false 与 Kotlin successErrBenign 同表良性。
     const errBenign = {'','ok','success','none','null','true','false','0','1','200','201','202','204','loading','ack','acknowledged'};
@@ -959,7 +1177,9 @@ abstract final class ChannelFlow {
   // status:running} 良性,success:{message:captcha}/
   // success:{code:429} 按错误停;空对象无成功证据 fail-closed)。
   static bool _successBenign(Object? v, [int depth = 0]) {
-    if (depth > 12 || !_spendBudget()) return false;
+    // 重入成本扣费:success/ok 指数嵌套每层全子树重评,
+    // 按成本扣预算封顶,不靠节点数放行指数工作量。
+    if (depth > 12 || !_spendBudget(4)) return false;
     if (v == null) return true;
     if (v is bool) return v;
     if (v is num) return v == v.roundToDouble() && (v == 1 || (v >= 200 && v < 300));
@@ -988,6 +1208,25 @@ abstract final class ChannelFlow {
     return t.isEmpty || const {'true','1','ok','success','successful','yes'}.contains(t);
   }
   static String _normBenign(Object? v) {
+    // 快路:已是小写单空格形态时归一恒等(success/code 等
+    // 常见键/标量免 camel+三遍正则)。
+    if (v is String && v.isNotEmpty && v.length <= 8192) {
+      var prevSpace = true;
+      var plain = true;
+      for (final c in v.codeUnits) {
+        if (c == 0x20) {
+          if (prevSpace) { plain = false; break; }
+          prevSpace = true;
+        } else if ((c >= 0x61 && c <= 0x7A) ||
+            (c >= 0x30 && c <= 0x39)) {
+          prevSpace = false;
+        } else {
+          plain = false;
+          break;
+        }
+      }
+      if (plain && !prevSpace) return v;
+    }
     // 巨串归一头尾帽:键名/标量归一拷贝有界,头尾停号词不漏。
     var raw = '$v';
     if (raw.length > 8192) {
@@ -1004,6 +1243,25 @@ abstract final class ChannelFlow {
   /// err.code/ｃｏｄｅ/%63ode/co[ZW]de 与 code 同判,不因键形
   /// 绕过结构字段分发。中文键保留(验证码等短语键)。
   static String _canonKey(String key) {
+    // 快路:已是 snake_case 小写形态时规范化恒等(常见结构键
+    // 免 percent/camel/四遍正则,指数嵌套节点逐键调用)。
+    if (key.isNotEmpty) {
+      var prevUnderscore = true;
+      var plain = true;
+      for (final c in key.codeUnits) {
+        if (c == 0x5F) {
+          if (prevUnderscore) { plain = false; break; }
+          prevUnderscore = true;
+        } else if ((c >= 0x61 && c <= 0x7A) ||
+            (c >= 0x30 && c <= 0x39)) {
+          prevUnderscore = false;
+        } else {
+          plain = false;
+          break;
+        }
+      }
+      if (plain && !prevUnderscore) return key;
+    }
     final folded = _camelSplit(_percentDecodeLoose(key)).toLowerCase();
     return folded
         .replaceAll(RegExp(r'[\s\-./\\:;|]+'), '_')
@@ -1014,17 +1272,18 @@ abstract final class ChannelFlow {
   /// 键规范化视图:无变化原样返回;碰撞键(code:429+CODE:200)
   /// 合并为列表双判,良性值不得覆盖停号值(反之亦然)。
   static Map<String, dynamic> _canonMap(Map<dynamic, dynamic> v) {
+    final canonKeys = <String>[];
     var changed = false;
     for (final k in v.keys) {
-      if (_canonKey('$k') != '$k') {
-        changed = true;
-        break;
-      }
+      final ck = _canonKey('$k');
+      canonKeys.add(ck);
+      if (ck != '$k') changed = true;
     }
     if (!changed) return v.cast<String, dynamic>();
     final out = <String, dynamic>{};
+    var idx = 0;
     for (final e in v.entries) {
-      final k = _canonKey('${e.key}');
+      final k = canonKeys[idx++];
       if (!out.containsKey(k)) {
         out[k] = e.value;
       } else {
@@ -1069,6 +1328,16 @@ abstract final class ChannelFlow {
   /// response/data/body 与列表),body 无结构错误才用 HTTP 状态兜底;
   /// body 具体类与状态类合并只升不降(403+验证码不降 auth)。
   static ChannelErrorKind classifyResponse(int? statusCode, String body) {
+    _budgetScoped = true;
+    try {
+      return _classifyResponseInner(statusCode, body);
+    } finally {
+      _budgetScoped = false;
+    }
+  }
+
+  static ChannelErrorKind _classifyResponseInner(
+      int? statusCode, String body) {
     // body 上限与 Kotlin 同表(4M):超限不解析不归一,
     // fail-closed 协议停并与状态类合并只升不降。
     if (body.length > 4 * 1024 * 1024) {
@@ -1077,7 +1346,7 @@ abstract final class ChannelFlow {
     }
     // 全 body 一份预算:标量/嵌套列表/对象元素共享,列表重编码
     // (嵌套列表裹对象)与先标量后对象重置预算都不绕。
-    _structuredBudget = 8192 + 8 * body.length;
+    _structuredBudget = 8192 + 16 * body.length;
     _resetClassifierCaches();
     ChannelErrorKind? bodyKind;
     void mergeBody(ChannelErrorKind? k) {
@@ -1141,7 +1410,15 @@ abstract final class ChannelFlow {
       }
       if (v is List) noteList(v, 0);
       if (v is! Map && v is! List) noteScalar(v);
-    } catch (_) {}
+    } catch (_) {
+      // B2:已解析 JSON 的分类异常(深层标量栈溢出等)不得
+      // 吞成 unknown 放行;JSON 形畸形同样协议停。纯文本
+      // 非 JSON 仍走下方 WAF/状态判定,不误停正文。
+      final tr = body.trim();
+      if (decodedJson || tr.startsWith('{') || tr.startsWith('[')) {
+        mergeBody(ChannelErrorKind.protocolChanged);
+      }
+    }
     // body 不被预检掩盖:>=300 一律扫 body(结构类与 WAF/验证码文案
     // 合并只升不降);2xx 非 JSON 的强 WAF 挑战页同样停号,正常
     // JSON 回复正文不扫防误停。
@@ -1197,9 +1474,11 @@ abstract final class ChannelFlow {
           }
         }
       }
-      _structuredBudget = 8192 + 8 * bytes;
+      _structuredBudget = 8192 + 16 * bytes;
     }
-    if (!_spendBudget()) return ChannelErrorKind.protocolChanged;
+    // 重入成本扣费:success/type 对象递归每层全子树重评,
+    // 入口按成本扣预算,指数嵌套在预算内 fail-closed 停。
+    if (!_spendBudget(8)) return ChannelErrorKind.protocolChanged;
     _structuredDepth++;
     try {
       return _structuredErrorKindInner(body, errorContext: errorContext);
@@ -1249,17 +1528,20 @@ abstract final class ChannelFlow {
       if (_negatedResolvedHint(t.trim()) != null) return true;
       if (_exactResolvedSubjectHint(t.trim()) != null) return false;
       final toks = t.split(' ').toSet();
-      return toks.intersection({'error','fail','failed','failure','unsolved','unverified','unpassed','incomplete','unfinished','unmet','failing','rate','captcha','banned','quota','unauth','risk','suspend','suspended','forbidden','expired','limit','disabled','auth','waf','blocked','challenge','permission','denied','verification','verify','human','firewall','cloudflare','invalid','exceeded','exhausted','insufficient','overloaded','throttle','throttled','spam','abuse','fraud','locked','revoked','unauthorized','unauthenticated','authentication','maintenance','unavailable','timeout','malformed'}).isNotEmpty ||
+      return toks.intersection(_typeErrTokens).isNotEmpty ||
           t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
     }
-    bool siblingErrOf(Map raw, bool errCtx) {
-      // 键规范化视图:STATUS/SUCCESS/error-code 等变体键的同级
-      // 错误证据同样触发 message 扫描,不因键形抑制。
-      final v = _canonMap(raw);
+    bool siblingErrOf(Map v, bool errCtx,
+        [bool Function(String)? successBenignOf]) {
+      // 调用方传键规范化视图:STATUS/SUCCESS/error-code 等变体
+      // 键的同级错误证据同样触发 message 扫描,不因键形抑制。
+      // successBenignOf 懒缓存与下方 success 循环共用一次
+      // 子树判定,指数嵌套不重复全子树重评,也不抢字段预算。
+      successBenignOf ??= (k) => _successBenign(v[k]);
       return errCtx ||
           errorishKeys.any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
-          (v.containsKey('success') && !_successBenign(v['success'])) ||
-          (v.containsKey('ok') && !_successBenign(v['ok'])) ||
+          (v.containsKey('success') && !successBenignOf('success')) ||
+          (v.containsKey('ok') && !successBenignOf('ok')) ||
           ['code','error_code','err_code','errno','status_code','result_code','biz_code','sub_code','return_code','resp_code','response_code']
               .any((k) => v.containsKey(k) && !_benignValue(v[k])) ||
           typeKeys.any((k) => v.containsKey(k) && typeErr(v[k]));
@@ -1277,7 +1559,7 @@ abstract final class ChannelFlow {
       final k = _normBenign(key);
       // 假值 percent/全角形态(%66alse/ｆａｌｓｅ)同判假。
       final falsy = v == null || v == false || v == 0 ||
-          (v is String && const {'','false','0','0.0','no','none','null','off'}.contains(_normBenign(_percentDecodeLoose(v)))) ||
+          (v is String && v.length <= 512 && const {'','false','0','0.0','no','none','null','off'}.contains(_normBenign(_percentDecodeLoose(v)))) ||
           (v is List && v.isEmpty) || (v is Map && v.isEmpty);
       // WAF 字段本身即证据:cf_ray/ray_id/challenge_platform
       // 值 null/false 亦停(与 Kotlin 同表),不因假值放行。
@@ -1299,12 +1581,12 @@ abstract final class ChannelFlow {
             v is String ? _normBenign(_percentDecodeLoose(v)) : '';
         final valueNegated = v is String &&
             (const {'not','never','failed','failure','failing','unsolved',
-                    'unverified','unpassed','incomplete','unfinished','unmet'}
+                    'unverified','unpassed','incomplete','unfinished','unmet','unresolved','unconfirmed','uncompleted'}
                 .contains(valueNorm) ||
                 _negatedResolvedHint(valueNorm) != null ||
                 valueNorm.split(' ').any(const {
                   'not','never','failed','unsolved','unverified',
-                  'incomplete','unfinished','unmet',
+                  'incomplete','unfinished','unmet','unresolved','unconfirmed','uncompleted',
                 }.contains));
         return (falsy || valueNegated) && exactSubject.isNotEmpty
             ? exactSubject
@@ -1363,19 +1645,29 @@ abstract final class ChannelFlow {
         // 键规范化:变体键(STATUS/error-code/全角/percent)与
         // snake 同分发,碰撞合并双判不覆盖。
         final m = _canonMap(v);
+        // success/ok 子树懒判一次:sibling 证据与下方 success
+        // 循环共用,指数嵌套不双倍全子树重评(预算仍扣费);
+        // sibling 短路时不在字段循环前抢预算。
+        final successCache = <String, bool>{};
+        bool successBenignOf(String k) => successCache.putIfAbsent(
+            k, () => _successBenign(m[k]));
         // 同级错误证据(success:false/非良性 code/error 键/type 错误词)
         // 使 message/detail 进入错误上下文,不被提示门抑制;无证据的
         // 正常回复 message 仍不扫。error:true 本身不触发同级扫描
         // (_benignValue(true)=true),靠下方 msgOnly 第二遍补收。
-        final siblingErr = siblingErrOf(m, errorContext);
+        final siblingErr = siblingErrOf(m, errorContext, successBenignOf);
         // 已解决真值证据(captcha_solved:true 等)收窄假值 ray 过停。
         final ownResolved = m.entries.any((e) {
           final ek = _normBenign(e.key);
           final ev = e.value;
+          // 长串不作已解决证据(不抑制 ray 停号,fail-closed),
+          // 也不逐项 percent 全扫。
           final evFalsy = ev == null || ev == false || ev == 0 ||
               (ev is String &&
-                  const {'', 'false', '0', 'no', 'none', 'null', 'off'}
-                      .contains(_normBenign(_percentDecodeLoose(ev))));
+                  (ev.length > 512 ||
+                      const {'', 'false', '0', 'no', 'none', 'null', 'off'}
+                          .contains(
+                              _normBenign(_percentDecodeLoose(ev)))));
           return !evFalsy &&
               _negatedResolvedHint(ek) == null &&
               (_exactResolvedSubjectHint(ek)?.isNotEmpty ?? false);
@@ -1419,7 +1711,7 @@ abstract final class ChannelFlow {
           addField(m[k], errorContext: true, statusField: !errorContext && {'status','state','code','status_code'}.contains(k), depth: depth + 1);
         }
         for (final k in ['success','ok']) {
-          if (m.containsKey(k) && !_successBenign(m[k])) {
+          if (m.containsKey(k) && !successBenignOf(k)) {
             hasError = true;
             hints.add('success false');
             // success 对象/数组内层结构 kind 传播,不降 protocolChanged
@@ -1539,7 +1831,7 @@ abstract final class ChannelFlow {
         }
         if (_exactResolvedSubjectHint(t) != null) return;
         if (const {'unsolved','unverified','unpassed','incomplete',
-                'unfinished','unmet','failed','failure'}
+                'unfinished','unmet','failed','failure','unresolved','unconfirmed','uncompleted'}
             .contains(t)) {
           hasError = true;
           hints.add('protocol $t');
@@ -1566,9 +1858,9 @@ abstract final class ChannelFlow {
       void collectMessages(Object? v, bool errCtx, int depth) {
         if (depth > 12 || !_spendBudget()) return;
         if (v is Map) {
-          final siblingErr = siblingErrOf(v, errCtx);
           // 键规范化视图:MESSAGE/Data 等变体键同样补收定类。
           final m = _canonMap(v);
+          final siblingErr = siblingErrOf(m, errCtx);
           for (final k in msgKeys) {
             if (m.containsKey(k)) collectMessages(m[k], true, depth + 1);
           }
@@ -1673,7 +1965,7 @@ abstract final class ChannelFlow {
     final negSubject = _negatedResolvedHint(s.toLowerCase());
     if (negSubject != null) return classify(null, negSubject);
     if (const {'unsolved','unverified','unpassed','incomplete',
-            'unfinished','unmet','failed','failure'}
+            'unfinished','unmet','failed','failure','unresolved','unconfirmed','uncompleted'}
         .contains(lowTrim)) {
       return ChannelErrorKind.protocolChanged;
     }

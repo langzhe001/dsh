@@ -167,6 +167,10 @@ abstract final class AntiBanPolicy {
       _serializedQuarantine(() async {
         if (!isValidAccountId(accountId)) throw ArgumentError('SEND_PHASE_ACCOUNT_INVALID');
         await _loadQuarantineLocked();
+        // await 后复查删除集:相位占位与删除并发即拒(A6)。
+        if (AccountStore.isDeleting(accountId)) {
+          throw StateError('SEND_PHASE_ACCOUNT_DELETING');
+        }
         if (isQuarantined(c)) throw StateError('SEND_PHASE_QUARANTINED');
         if (hasSendPhaseFor(accountId) ||
             _sendPhases.values.any((e) => e.channel == c)) {
@@ -390,6 +394,9 @@ abstract final class AntiBanPolicy {
   /// 并发预留:同步原子占号,同账号第二路 pick 必落空/另选。
   static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 660000}) {
     if (!isValidAccountId(a.id) || ttlMs <= 0 || ttlMs > 3600000) return null;
+    // 删除进行中一律拒占位:快照 usable 不查删除集会与删除
+    // 在飞检查形成 TOCTOU,发送与 profile 删除并发(A6)。
+    if (AccountStore.isDeleting(a.id)) return null;
     _pruneReservations(nowMs);
     // 兄占位互斥:同渠道任一账号额度抓取/未决发送相位在飞,
     // 本号不得再占发送位并发撞同渠道(重复投/风控形态)。
@@ -426,6 +433,7 @@ abstract final class AntiBanPolicy {
   /// 清掉先行者的占位(重复抓取/发送窗口)。
   static String? beginQuotaFetchToken(String id, {AccountChannel? channel, int? nowMs}) {
     if (!isValidAccountId(id)) return null;
+    if (AccountStore.isDeleting(id)) return null; // A6 删除 TOCTOU
     _pruneReservations(nowMs ?? DateTime.now().millisecondsSinceEpoch);
     if (_reservations.containsKey(id) || _quotaBusy.contains(id)) return null;
     if (channel != null &&
@@ -661,6 +669,7 @@ abstract final class AntiBanPolicy {
     if (reservation.accountId != accountId || !ownsReservation(accountId, reservation.token, nowMs)) {
       return null;
     }
+    if (AccountStore.isDeleting(accountId)) return null; // A6 删除 TOCTOU
     if (_claimedTokens.containsKey(reservation.token) || _consumedTokens.contains(reservation.token)) return null; // 二次收养拒绝,防双发
     // 预留后复查停轮:同渠道任一冷却/NeedsAuth/隔离即拒绝,
     // 本号健康非 ok/warnQuota(busy 为本轮占号豁免)拒绝。

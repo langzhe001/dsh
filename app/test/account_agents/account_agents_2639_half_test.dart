@@ -243,7 +243,7 @@ void main() {
     expect(kt, contains('background-clip:text'));
     expect(kt, contains('fontSize'));
     expect(kt, contains('elementFromPoint'));
-    expect(kt, contains('wallHit'));
+    expect(kt, contains('wallObserve'));
     expect(kt, contains('guestWallShown'));
     expect(kt, contains("'captcha'"));
     expect(kt, contains('freshParts'));

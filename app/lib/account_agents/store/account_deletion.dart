@@ -156,10 +156,14 @@ final class AccountDeletionService {
     }
     final account = stored;
     // 在飞守卫:预留/额度抓取/发送相位在飞时不删,防发送途中
-    // 清 vault/profile 后捕获标记复活成孤儿凭据。
-    if (AntiBanPolicy.isReserved(account.id, DateTime.now().millisecondsSinceEpoch) ||
+    // 清 vault/profile 后捕获标记复活成孤儿凭据。删除许可已
+    // 在 _delete 先行签发,reserve/额度/相位占位查删除集
+    // 拒绝新占位(A6),此处查许可前已占位者。
+    bool inFlight() =>
+        AntiBanPolicy.isReserved(account.id, DateTime.now().millisecondsSinceEpoch) ||
         AntiBanPolicy.isQuotaBusy(account.id) ||
-        AntiBanPolicy.hasSendPhaseFor(account.id)) {
+        AntiBanPolicy.hasSendPhaseFor(account.id);
+    if (inFlight()) {
       errors.add('in_flight:reservation_or_quota_or_send_phase');
       return _receipt(account.id, false, false, 0, false, mediaStatus, false, errors);
     }
@@ -169,6 +173,27 @@ final class AccountDeletionService {
       disabled = true;
     } catch (e) {
       errors.add('disable:$e');
+      return _receipt(
+        account.id,
+        disabled,
+        vaultCleared,
+        vaultRemoved,
+        profileDeleted,
+        mediaStatus,
+        recordRemoved,
+        errors,
+      );
+    }
+    // 停用落盘后复查在飞(A6 纵深):命中即中止并回滚
+    // enabled/busy,回执如实报未删,不与发送并发清凭据。
+    if (inFlight()) {
+      errors.add('in_flight_after_disable:reservation_or_quota_or_send_phase');
+      try {
+        await _store.restoreAfterDeletionAbort(account);
+        disabled = false;
+      } catch (e) {
+        errors.add('disable_rollback:$e');
+      }
       return _receipt(
         account.id,
         disabled,

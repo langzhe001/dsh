@@ -56,9 +56,11 @@ void main() {
     expect(kt, contains('private fun escKey'));
     // registerOrphan 只清精确 origin 待结算,不清异 origin。
     expect(kt, isNot(contains('pendingDestroys.keys.removeAll')));
-    // teardownLogin 失败自交接 watchdog,不靠调用方补 post。
+    // teardownLogin 失败自交接 watchdog,不靠调用方补 post;
+    // 2.6.44 A3 改退避+帽,不再恒 500ms 无界重试。
     expect(kt, contains('teardownPending = !loginDestroyed'));
-    expect(kt, contains('if (teardownPending) handler.postDelayed(gateWatchdog, 500)'));
+    expect(kt, contains('teardownCapExhausted'));
+    expect(kt, isNot(contains('if (teardownPending) handler.postDelayed(gateWatchdog, 500)')));
     // 异 origin 活面挡结算时记待结算,晚到本 origin 创建被拒。
     expect(kt, contains('pendingDestroys.getOrPut(wantKey)'));
   });
@@ -252,9 +254,7 @@ void main() {
       {
         'timestamp': [1000, 10002],
       },
-      {
-        'meta': {'modifiedAt': 1000},
-      },
+      // B6 meta.modifiedAt 父链元数据不判陈旧,已移出本表。
     ]) {
       final acc = acked();
       acc.pushFrame({'type': 'event', 'sessionId': 's1', 'event': deltaEv('old', extra)}, 's1');

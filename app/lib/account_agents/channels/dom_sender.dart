@@ -255,23 +255,55 @@ abstract final class DomSender {
     // 不冒充完整;段长门槛防短句合法重复(好的好的)误杀。
     bool duplicatedSegments() {
       bool segOk(String seg) => seg.trim().length >= 16 && seg.trim().split('').toSet().length >= 8;
+      // 段归一(C4):尾标点/空白/全角差异不掩盖重复
+      // (A\n\nA。 与 A 同段),分隔线段(---)不算内容段。
+      String segNorm(String seg) {
+        var t = ChannelFlow.foldConfusables(seg).trim().toLowerCase();
+        t = t.replaceAll(RegExp(r'\s+'), ' ');
+        t = t.replaceAll(RegExp(r'[\s。.!！?？:：;；,，、…·\-—_~]+$'), '');
+        return t.trim();
+      }
+
+      bool isSeparator(String seg) =>
+          RegExp(r'^[-—=_*~#\s]+$').hasMatch(seg.trim());
       final paras = trimmed
           .split(RegExp(r'\n\s*\n'))
           .map((e) => e.trim())
-          .where((e) => e.isNotEmpty)
+          .where((e) => e.isNotEmpty && !isSeparator(e))
           .toList();
-      if (paras.length >= 2 &&
-          segOk(paras.first) &&
-          paras.every((e) => e == paras.first)) {
-        return true;
-      }
       final lines = trimmed
           .split('\n')
           .map((e) => e.trim())
-          .where((e) => e.isNotEmpty)
+          .where((e) => e.isNotEmpty && !isSeparator(e))
           .toList();
-      if (lines.length == 2 && segOk(lines.first) && lines[0] == lines[1]) {
-        return true;
+      // 全局多重集重复(C4):非相邻重复 A/B/A、A/---/A 同判;
+      // 短段门槛降低但仍防短句合法重复(>=10 字且 >=6 不同字)。
+      for (final segs in [paras, lines]) {
+        final seen = <String, int>{};
+        for (final seg in segs) {
+          final n = segNorm(seg);
+          if (n.length < 10 || n.split('').toSet().length < 6) continue;
+          final c = (seen[n] ?? 0) + 1;
+          seen[n] = c;
+          if (c >= 2 && segOk(seg)) return true;
+          if (c >= 3) return true;
+        }
+        // 段间包含(C4):父子节点重叠拼接——一段完整包含另一
+        // 足够长段且非相等,是祖先+后代双计而非多段回复。
+        final norms = [for (final s in segs) segNorm(s)];
+        for (var i = 0; i < segs.length && segs.length <= 256; i++) {
+          for (var j = 0; j < segs.length; j++) {
+            if (i == j) continue;
+            final a = norms[i];
+            final b = norms[j];
+            if (b.length >= 16 &&
+                b.split('').toSet().length >= 8 &&
+                a.length > b.length &&
+                a.contains(b)) {
+              return true;
+            }
+          }
+        }
       }
       if (trimmed.length.isEven && trimmed.length >= 32 && segOk(trimmed.substring(0, trimmed.length ~/ 2))) {
         final half = trimmed.length ~/ 2;
@@ -279,15 +311,25 @@ abstract final class DomSender {
           return true;
         }
       }
+      // 流式克隆前缀重叠(C4):全文后半以长指纹重演前半尾段
+      // 并继续,是克隆节点拼接;指纹 >=24 防合法复述误杀。
+      if (trimmed.length >= 64) {
+        final mid = trimmed.length ~/ 2;
+        final head = trimmed.substring(0, mid);
+        final tail = trimmed.substring(mid);
+        for (var k = head.length < 48 ? head.length : 48; k >= 24; k--) {
+          final fp = head.substring(head.length - k);
+          // 周期填充(正文内容填充。x60 / a x24000)指纹不同字
+          // 过少,是合法重复文本不是克隆拼接,不误杀。
+          if (fp.split('').toSet().length < 8) continue;
+          if (tail.startsWith(fp)) {
+            return true;
+          }
+        }
+      }
       return false;
     }
 
-    if (duplicatedSegments()) {
-      throw DomSendException('DOM 同一回复重复计数拼接(已提交,不重发)',
-          outcome: TurnOutcome.submitted,
-          kind: ChannelErrorKind.protocolChanged,
-          partialText: trimmed);
-    }
     // 验证码/游客墙文本:整段短文本是墙面文案(小验证码/纯文本
     // 挑战/游客上限墙)按 captcha/auth 停号,不当回复成功;
     // 长回复正文谈及验证码/登录不误杀。超时/墙宽限下墙面常
@@ -505,6 +547,15 @@ abstract final class DomSender {
         throw DomSendException('DOM 结构化错误体', outcome: TurnOutcome.submitted, kind: kind);
       }
     } on DomSendException { rethrow; } catch (_) {}
+    // 去重判定最后(C4):墙面/结构化错误分类先定 kind
+    // (captcha/auth/riskControl),重复计数 protocolChanged
+    // 不得抢先掩盖墙 kind(2641b/2642a 周期填充墙面)。
+    if (duplicatedSegments()) {
+      throw DomSendException('DOM 同一回复重复计数拼接(已提交,不重发)',
+          outcome: TurnOutcome.submitted,
+          kind: ChannelErrorKind.protocolChanged,
+          partialText: trimmed);
+    }
     return trimmed;
   }
 
