@@ -74,7 +74,28 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('dsh/account_profiles');
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  // gate setUp/tearDown:sendOnce/桥直调守门,不靠他文件残留
+  // 开态;每例开 muse 并复位 MULTI_PROFILE 支持态,例后关门
+  // +结算销毁+摘 mock,不污染后续。
+  var gateEpoch = 264300;
+  setUp(() async {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        master: true,
+        channels: const {AccountChannel.muse},
+        loaded: true,
+        epoch: ++gateEpoch));
+    messenger.setMockMethodCallHandler(channel, (call) async => true);
+    await AccountProfileStoreBridge.isSupported();
+    messenger.setMockMethodCallHandler(channel, null);
+  });
+  tearDown(() async {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        loaded: true, epoch: ++gateEpoch));
+    messenger.setMockMethodCallHandler(channel, (call) async => true);
+    await AccountProfileStoreBridge.settlePendingDestroys();
+    await AccountProfileStoreBridge.isSupported();
+    messenger.setMockMethodCallHandler(channel, null);
+  });
 
   test('D1 审批事件分隔符/camel/percent/全角变体不绕过,否定不误报', () {
     for (final ev in [

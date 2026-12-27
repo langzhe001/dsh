@@ -31,7 +31,7 @@ AccountRecord _rec(AccountChannel c) => AccountRecord(
     );
 
 void main() {
-  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue, AccountChannel.grok}, loaded: true, epoch: 9000)); });
   test('1 分类 camelCase 复合否定停号,精确已解决良性', () {
     final stop = <String, ChannelErrorKind>{
       '{"captchaSolvedFailed":true}': ChannelErrorKind.captcha,

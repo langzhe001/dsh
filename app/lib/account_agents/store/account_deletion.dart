@@ -150,11 +150,18 @@ final class AccountDeletionService {
 
     // 0) 绑定核实:以落盘记录为准,伪造同 id 不同渠道/profile 不删。
     final stored = (await _store.list()).where((a) => a.id == input.id).firstOrNull;
-    if (stored == null || stored.channel != input.channel || stored.profileId != input.profileId) {
-      errors.add('binding:mismatch_or_not_found');
+    if (stored != null &&
+        (stored.channel != input.channel || stored.profileId != input.profileId)) {
+      errors.add('binding:mismatch');
       return _receipt(input.id, false, false, 0, false, mediaStatus, false, errors);
     }
-    final account = stored;
+    // 孤儿清理(phase06b):已知记录不存在(已删一半/条目被隔离)
+    // 不等于无残留——vault/媒体/profile/未知条目可能还在。
+    // 旧路直接报 mismatch 放弃,凭据永久残留且堵重建;现以
+    // input 为据走完清理,profile 删除仍由原生绑定核实把关,
+    // 全清才报 complete。
+    final orphan = stored == null;
+    final account = stored ?? input;
     // 在飞守卫:预留/额度抓取/发送相位在飞时不删,防发送途中
     // 清 vault/profile 后捕获标记复活成孤儿凭据。删除许可已
     // 在 _delete 先行签发,reserve/额度/相位占位查删除集
@@ -168,11 +175,12 @@ final class AccountDeletionService {
       return _receipt(account.id, false, false, 0, false, mediaStatus, false, errors);
     }
     // 1) 先停用并落盘,防删除途中被派活;失败即中止。
+    // 孤儿无记录可停用:删除许可已封新占位,视为已停用。
     try {
-      await _store.disableForDeletion(account);
+      if (!orphan) await _store.disableForDeletion(account);
       disabled = true;
     } catch (e) {
-      errors.add('disable:$e');
+      errors.add('disable:${AccountVault.safeErrorCode(e)}');
       return _receipt(
         account.id,
         disabled,
@@ -189,10 +197,10 @@ final class AccountDeletionService {
     if (inFlight()) {
       errors.add('in_flight_after_disable:reservation_or_quota_or_send_phase');
       try {
-        await _store.restoreAfterDeletionAbort(account);
-        disabled = false;
+        if (!orphan) await _store.restoreAfterDeletionAbort(account);
+        disabled = orphan;
       } catch (e) {
-        errors.add('disable_rollback:$e');
+        errors.add('disable_rollback:${AccountVault.safeErrorCode(e)}');
       }
       return _receipt(
         account.id,
@@ -214,7 +222,7 @@ final class AccountDeletionService {
       vaultCleared = !(await _vault.hasAny(account.id));
       if (!vaultCleared) errors.add('vault:verify_residual');
     } catch (e) {
-      errors.add('vault:$e');
+      errors.add('vault:${AccountVault.safeErrorCode(e)}');
     }
 
     // 3) 删隔离 profile;原本不存在视为已清(可重试)。
@@ -236,7 +244,7 @@ final class AccountDeletionService {
       profileDeleted = await _profileExists(account) == ProfileExistence.absent;
       if (!profileDeleted) errors.add('profile:verify_residual');
     } catch (e) {
-      errors.add('profile:$e');
+      errors.add('profile:${AccountVault.safeErrorCode(e)}');
     }
 
     // 4) 清媒体;未接线明示,不冒充。
@@ -254,7 +262,7 @@ final class AccountDeletionService {
         if (mediaStatus == MediaCleanupStatus.failed) errors.add('media:delete_returned_false');
       } catch (e) {
         mediaStatus = MediaCleanupStatus.failed;
-        errors.add('media:$e');
+        errors.add('media:${AccountVault.safeErrorCode(e)}');
       }
     }
 
@@ -264,12 +272,18 @@ final class AccountDeletionService {
         profileDeleted &&
         (mediaStatus == MediaCleanupStatus.deleted || mediaStatus == MediaCleanupStatus.notApplicable)) {
       try {
-        recordRemoved =
-            await _store._removeWithPermit(account.id, _permit) &&
-            !(await _store.list()).any((a) => a.id == account.id);
+        if (orphan) {
+          await _store._purgeUnknownWithPermit(account.id, _permit);
+          recordRemoved =
+              !(await _store.list()).any((a) => a.id == account.id);
+        } else {
+          recordRemoved =
+              await _store._removeWithPermit(account.id, _permit) &&
+              !(await _store.list()).any((a) => a.id == account.id);
+        }
         if (!recordRemoved) errors.add('record:verify_residual');
       } catch (e) {
-        errors.add('record:$e');
+        errors.add('record:${AccountVault.safeErrorCode(e)}');
       }
     }
 

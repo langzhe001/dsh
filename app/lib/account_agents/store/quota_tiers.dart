@@ -95,9 +95,15 @@ class QuotaCandidate {
     this.authFailed = false,
     this.lastAssignedMs = 0,
   }) {
-    if (id.isEmpty) throw ArgumentError.value(id, 'id', 'QUOTA_CANDIDATE_ID_EMPTY');
-    if (provider.isEmpty) {
-      throw ArgumentError.value(provider, 'provider', 'QUOTA_CANDIDATE_PROVIDER_EMPTY');
+    // id/provider 只许不透明标识形态:URL/userinfo/空白形
+    // 秘密不得借候选字段进决策/排除清单外泄(phase06b)。
+    final idShape = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$');
+    if (!idShape.hasMatch(id)) {
+      throw ArgumentError.value(id, 'id', 'QUOTA_CANDIDATE_ID_INVALID');
+    }
+    if (!idShape.hasMatch(provider)) {
+      throw ArgumentError.value(
+          provider, 'provider', 'QUOTA_CANDIDATE_PROVIDER_INVALID');
     }
     final r = remainingPercent;
     if (r != null && (r < 0 || r > 100)) {
@@ -418,9 +424,14 @@ abstract final class QuotaTiers {
     final stickyReasons = sticky == null
         ? const <QuotaExclusionReason>[]
         : reasonsById[sticky.id]!;
+    // 粘性未知(allowUnknownLast 下未被排除)让位同样须明示:
+    // 旧口径只标 low/exhausted,未知粘性被换号时标记全空,
+    // 调用方读不出换号原因(phase06b)。
     final stickyCrossed =
         sticky != null &&
-        (sticky.tier == QuotaTier.low || sticky.tier == QuotaTier.exhausted);
+        (sticky.tier == QuotaTier.low ||
+            sticky.tier == QuotaTier.exhausted ||
+            sticky.tier == QuotaTier.unknown);
 
     if (eligible.isEmpty) {
       return QuotaRouteDecision(

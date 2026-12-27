@@ -78,7 +78,13 @@ void main() {
     final kt = File(
       'android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/account_agents/AccountProfilePlugin.kt',
     ).readAsStringSync();
-    expect(kt, contains('PRE_MUSE_HTTP_')); expect(kt, contains('throw e'));
+    // 2.6.54 阶段码:auth/lease/token 分段 + structuredStop
+    // 模板 PRE_<prefix>_HTTP_429,不再有裸 PRE_MUSE_HTTP_。
+    expect(kt, contains('PRE_MUSE_AUTH_HTTP_'));
+    expect(kt, contains('PRE_MUSE_LEASE_HTTP_'));
+    expect(kt, contains('PRE_MUSE_TOKEN_HTTP_'));
+    expect(kt, contains(r'PRE_${prefix}_HTTP_429'));
+    expect(kt, contains('throw e'));
   });
 
   test('隔离串行+损坏持久恢复', () async {

@@ -28,7 +28,7 @@ AccountRecord _rec(AccountChannel c) => AccountRecord(
 );
 
 void main() {
-  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue, AccountChannel.grok}, loaded: true, epoch: 9000)); });
   test('分类归一:全角/零宽/同形/实体/转义/percent 不绕过', () {
     for (final hint in [
       'ｃａｐｔｃｈａ',

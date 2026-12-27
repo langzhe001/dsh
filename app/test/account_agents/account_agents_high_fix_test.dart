@@ -111,8 +111,9 @@ void main() {
 
   test('H7 approval: no overwrite, rejectable, toolId bound, args immutable', () async {
     final q = ApprovalQueue();
+    final realNow = DateTime.now().millisecondsSinceEpoch;
     ApprovalRequest req(String tool) =>
-        ApprovalRequest(id: '1', accountId: 'a', toolId: tool, args: {'x': 1}, summary: 's', expiryMs: now + 9999);
+        ApprovalRequest(id: '1', accountId: 'a', toolId: tool, args: {'x': 1}, summary: 's', expiryMs: realNow + 999999);
     expect(await q.enqueue(req('read')), isTrue);
     expect(await q.enqueue(req('payment')), isFalse);
     expect(q.pending.single.toolId, 'read');
@@ -123,7 +124,7 @@ void main() {
         accountId: 'a',
         toolId: 'payment',
         argsHash: q.pending.single.argsHash,
-        nowMs: now,
+        nowMs: realNow,
         approved: true,
       ),
       ApprovalOutcome.invalid,
@@ -135,7 +136,7 @@ void main() {
         accountId: 'a',
         toolId: 'read',
         argsHash: q.pending.single.argsHash,
-        nowMs: now,
+        nowMs: realNow,
         approved: false,
       ),
       ApprovalOutcome.rejected,

@@ -27,7 +27,7 @@ AccountRecord _rec(AccountChannel c, {String id = 'a2639h'}) => AccountRecord(
 );
 
 void main() {
-  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue, AccountChannel.grok}, loaded: true, epoch: 9000)); });
   test('小豆无id FULL/generic/content_block 待槽不覆 preACK 补丁,END 释放', () {
     final acc = XiaodouSseAccumulator(prompt: 'hi');
     acc.pushEvent(

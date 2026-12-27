@@ -117,20 +117,23 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final q = ApprovalQueue(prefs: prefs);
+    // 时钟下限新规:decide/auto 的 nowMs 回拨不复活过期,
+    // 故 expiry/nowMs 须用真实当前时间(固定小 now 已过期)。
+    final realNow = DateTime.now().millisecondsSinceEpoch;
     final r = ApprovalRequest(
       id: 'auto1',
       accountId: 'a',
       toolId: 'read_file',
       args: const {'x': 1},
       summary: 's',
-      expiryMs: now + 9999,
+      expiryMs: realNow + 999999,
       autoApproveAllowed: true,
     );
     expect(await q.enqueue(r), isTrue);
     // 未注册 opt-in:自称不作数
-    expect(await q.tryAutoApprove('auto1', nowMs: now), ApprovalOutcome.invalid);
+    expect(await q.tryAutoApprove('auto1', nowMs: realNow), ApprovalOutcome.invalid);
     ApprovalQueue.registerAutoApproveTool('read_file');
-    expect(await q.tryAutoApprove('auto1', nowMs: now), ApprovalOutcome.approved);
+    expect(await q.tryAutoApprove('auto1', nowMs: realNow), ApprovalOutcome.approved);
     ApprovalQueue.unregisterAutoApproveTool('read_file');
   });
 

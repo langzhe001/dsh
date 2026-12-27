@@ -212,7 +212,10 @@ class AccountRecord {
     quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] is num ? (j['quotaUsedPercent'] as num).toInt() : null) ?? (j['quotaPercent'] is num ? (j['quotaPercent'] as num).toInt() : null)),
     quotaUpdatedMs: j['quotaUpdatedMs'] is int ? j['quotaUpdatedMs'] as int : 0,
     // 落盘缺失 source 不得伪造合法来源:标 missing 判无效停发。
-    quotaSource: j['quotaUsedPercent'] == null
+    // 旧字段 quotaPercent 供数时同判:只看 quotaUsedPercent
+    // 会让构造器按渠道默认补 fetched/manual,未知冒充已知
+    // (phase06b)。
+    quotaSource: (j['quotaUsedPercent'] == null && j['quotaPercent'] == null)
         ? null
         : (j['quotaSource'] is String ? j['quotaSource'] as String : 'missing'),
     cooldownUntilMs: j['cooldownUntilMs'] as int? ?? 0,
@@ -307,21 +310,48 @@ final class AccountStore {
   static bool _isSecretKey(String k, {bool top = true}) {
     if (top && _schemaKeys.contains(k)) return false;
     final n = k.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    // pass/pwd/jwt/seedphrase/totp/dsn/socks 等变体同判:
+    // 只认 password/passwd 全称会被 pass/user_pwd 绕过残留
+    // 明文(phase06b)。
     return n.contains('token') || n.contains('secret') ||
-        n.contains('password') || n.contains('passwd') || n.contains('passcode') ||
+        n.contains('pass') || n.contains('pwd') ||
         n.contains('cookie') || n.contains('authorization') ||
         n.contains('credential') || n.contains('apikey') ||
-        n.contains('proxy') || n.contains('privatekey') ||
+        n.contains('proxy') || n.contains('private') ||
         n.contains('session') || n.contains('bearer') ||
-        n == 'key' || n == 'auth' || n == 'pwd' || n == 'otp' || n == 'pin' || n == 'cvv';
+        n.contains('jwt') || n.contains('mnemonic') ||
+        n.contains('seedphrase') || n.contains('totp') ||
+        n.contains('dsn') || n.contains('socks') ||
+        n.contains('connectionstring') ||
+        (n.endsWith('key') && n.length > 3) ||
+        n == 'key' || n == 'auth' || n == 'otp' || n == 'pin' || n == 'cvv';
   }
+
+  /// 良性键名下夹带秘密形值(URL userinfo/Bearer/键值秘密)
+  /// 同样抹除:未知条目会被长期保留,note/memo 形残留不得
+  /// 把代理口令明文留在 prefs(phase06b)。
+  static bool _secretShapedValue(Object? v) =>
+      v is String &&
+      (RegExp(r'[a-z][a-z0-9+.-]*://[^/\s@]+@', caseSensitive: false).hasMatch(v) ||
+          RegExp(r'Bearer\s+\S+', caseSensitive: false).hasMatch(v) ||
+          RegExp(r'(cookie|token|password|passwd|passphrase|api[_-]?key|secret|authorization)\s*[:=]\s*\S+',
+                  caseSensitive: false)
+              .hasMatch(v));
 
   static Object? _stripSecrets(Object? v, {bool top = true}) => switch (v) {
         Map m => {
             for (final e in m.entries)
-              if (!_isSecretKey('${e.key}', top: top)) '${e.key}': _stripSecrets(e.value, top: false),
+              if (!_isSecretKey('${e.key}', top: top) &&
+                  // 顶层 proxyUrl 是旧版迁移入口:list() 同轮迁入
+                  // vault 后抹除,不得在迁移前按秘密形值先删丢代理。
+                  !(_secretShapedValue(e.value) &&
+                      !(top && e.key == 'proxyUrl')))
+                '${e.key}': _stripSecrets(e.value, top: false),
           },
-        List l => [for (final e in l) _stripSecrets(e, top: false)],
+        List l => [
+            for (final e in l)
+              if (!_secretShapedValue(e)) _stripSecrets(e, top: false),
+          ],
         _ => v,
       };
 
@@ -332,8 +362,15 @@ final class AccountStore {
     bool optStr(String k, int max) => e[k] == null || (e[k] is String && (e[k] as String).length <= max);
     bool optBool(String k) => e[k] == null || e[k] is bool;
     bool optNonNegInt(String k) => e[k] == null || (e[k] is int && (e[k] as int) >= 0);
+    // 越界额度(-50/150)隔离不供数:钳制会把畸形负值洗成
+    // 0% 已用 ample 放行,未知/畸形一律 fail-closed(phase06b)。
     bool optQuota(String k) =>
-        e[k] == null || (e[k] is num && (e[k] as num).isFinite && (e[k] as num) == (e[k] as num).truncate());
+        e[k] == null ||
+        (e[k] is num &&
+            (e[k] as num).isFinite &&
+            (e[k] as num) == (e[k] as num).truncate() &&
+            (e[k] as num) >= 0 &&
+            (e[k] as num) <= 100);
     final channel = AccountChannel.values.where((c) => c.name == e['channel']).firstOrNull;
     return channel != null &&
         validId(e['id']) &&
@@ -525,6 +562,11 @@ final class AccountStore {
         (record.timezone?.contains('\u0000') ?? false) ||
         (record.userAgent?.length ?? 0) > 512 ||
         (record.userAgent?.contains('\u0000') ?? false) ||
+        // 非秘密字段不得夹带秘密形值落盘(label/UA/timezone
+        // 写入口同读入口口径,phase06b)。
+        _secretShapedValue(record.label) ||
+        _secretShapedValue(record.timezone) ||
+        _secretShapedValue(record.userAgent) ||
         (record.proxyUrl?.length ?? 0) > 4096 ||
         (record.proxyUrl?.contains('\u0000') ?? false) ||
         record.createdMs < 0 ||
@@ -1131,4 +1173,37 @@ final class AccountStore {
     ]);
     return true;
   });
+
+  /// 孤儿清理(phase06b):已知记录不存在时,同 id 的未知/隔离
+  /// 条目仍可能残留 prefs 且堵住重建/删除;删除服务持许可
+  /// 时按 id 抹除该条目并复读核实。返回是否原本有残留条目。
+  Future<bool> _purgeUnknownWithPermit(String id, String permit) =>
+      _serialized(() async {
+        if (_deleting[id] != permit) {
+          throw StateError('ACCOUNT_REMOVE_REQUIRES_DELETION_SERVICE');
+        }
+        final prefs = await _prefs;
+        final raw = prefs.getString(_key);
+        if (raw == null || raw.isEmpty) return false;
+        final decoded = jsonDecode(raw);
+        if (decoded is! List) throw const FormatException('ACCOUNT_STORE_CORRUPT');
+        final kept = <Map<String, dynamic>>[];
+        var purged = false;
+        for (final e in decoded) {
+          if (e is Map && e['id'] == id) {
+            purged = true;
+            continue;
+          }
+          if (e is Map) kept.add(e.cast<String, dynamic>());
+        }
+        if (purged) await _saveRaw(prefs, kept);
+        final verify = prefs.getString(_key);
+        if (verify != null &&
+            verify.isNotEmpty &&
+            (jsonDecode(verify) as List)
+                .any((e) => e is Map && e['id'] == id)) {
+          throw StateError('ACCOUNT_PURGE_VERIFY_FAILED');
+        }
+        return purged;
+      });
 }

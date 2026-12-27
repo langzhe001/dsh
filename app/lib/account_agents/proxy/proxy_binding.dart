@@ -35,13 +35,14 @@ class ProxyBindingException implements Exception {
   String toString() => 'ProxyBindingException($code, account=$accountId)';
 }
 
+// 引用只许不透明 id 字符集:斜杠/冒号/等号会让 availabilityKey
+// (poolId/nodeId)拼接歧义撞键,也让 user:pass/token=x 形明文
+// 混入模型落盘,一律拒绝(phase06b)。
 bool _validRef(String? r) =>
     r != null &&
     r.isNotEmpty &&
     r.length <= 256 &&
-    !r.contains(RegExp(r'[\s\x00-\x1f\x7f]')) &&
-    !r.contains('://') && // 引用不是 URL,防凭据真值混入模型
-    !r.contains('@');
+    RegExp(r'^[A-Za-z0-9][A-Za-z0-9._~-]*$').hasMatch(r);
 
 /// 粘性用户名模板(MAAM 方法):{account}/{provider}/{short_uuid}
 /// 占位替换,兼容外部 Resin 类服务。无账号级占位({account} 或
@@ -73,6 +74,17 @@ class ProxyStickyTemplate {
         usernameTemplate.contains(RegExp(r'[\s\x00-\x1f\x7f@]')) ||
         usernameTemplate.contains('://') ||
         !RegExp(r'^[A-Za-z0-9._~%+\-{}]+$').hasMatch(usernameTemplate)) {
+      throw ArgumentError('PROXY_TEMPLATE_PLAINTEXT_OR_INVALID');
+    }
+    // 字面段不得夹带明文凭据:长字面串/秘密关键词字面段
+    // (如 u-{account}-<32位口令>)会随模板落盘/审计原样
+    // 泄漏;合法粘性模板字面段只是短前缀/分隔词(phase06b)。
+    final literal = usernameTemplate.replaceAll(RegExp(r'\{[a-z_]+\}'), ' ');
+    final lowerLiteral = literal.toLowerCase();
+    if (RegExp(r'[A-Za-z0-9]{17,}').hasMatch(literal) ||
+        const ['password', 'passwd', 'passphrase', 'secret', 'token',
+               'apikey', 'api-key', 'credential', 'privatekey']
+            .any(lowerLiteral.contains)) {
       throw ArgumentError('PROXY_TEMPLATE_PLAINTEXT_OR_INVALID');
     }
   }
@@ -132,6 +144,9 @@ class ProxyBinding {
         template!.renderUsername(accountId: accountId, provider: provider!);
     }
     if (observedEgressIp != null && !_validIp(observedEgressIp!)) {
+      throw ArgumentError('PROXY_BINDING_IP_INVALID');
+    }
+    if (observedAtMs != null && observedAtMs! < 0) {
       throw ArgumentError('PROXY_BINDING_IP_INVALID');
     }
   }
@@ -310,16 +325,60 @@ class ProxyBinding {
   int get hashCode => jsonEncode(toJson()).hashCode;
 }
 
-bool _validIp(String ip) {
+/// 出口 IP 规范化(phase06b):同 IP 不同写法(IPv6 压缩/展开/
+/// 大小写、IPv4 前导零、::ffff:a.b.c.d 映射)必须归一,否则
+/// 同出口查重被写法绕过。非法形态回 null(校验与归一单源)。
+String? normalizeEgressIp(String ip) {
   final v4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(ip);
   if (v4 != null) {
-    return [1, 2, 3, 4].every((i) => int.parse(v4.group(i)!) <= 255);
+    final parts = [for (var i = 1; i <= 4; i++) int.parse(v4.group(i)!)];
+    if (parts.any((x) => x > 255)) return null;
+    return parts.join('.');
   }
-  // IPv6 粗校验:含冒号且只含十六进制/冒号/点,长度有界。
-  return ip.contains(':') &&
-      ip.length <= 45 &&
-      RegExp(r'^[0-9a-fA-F:.]+$').hasMatch(ip);
+  if (!ip.contains(':') || ip.length > 45) return null;
+  var rest = ip.toLowerCase();
+  // 尾部内嵌 IPv4(::ffff:1.2.3.4)先折成两组十六进制。
+  if (rest.contains('.')) {
+    final cut = rest.lastIndexOf(':');
+    if (cut < 0) return null;
+    final tail = normalizeEgressIp(rest.substring(cut + 1));
+    if (tail == null) return null;
+    final o = tail.split('.').map(int.parse).toList();
+    rest = '${rest.substring(0, cut)}:'
+        '${((o[0] << 8) | o[1]).toRadixString(16)}:'
+        '${((o[2] << 8) | o[3]).toRadixString(16)}';
+  }
+  final halves = rest.split('::');
+  if (halves.length > 2) return null;
+  List<int>? groups(String part) {
+    if (part.isEmpty) return const [];
+    final out = <int>[];
+    for (final g in part.split(':')) {
+      if (!RegExp(r'^[0-9a-f]{1,4}$').hasMatch(g)) return null;
+      out.add(int.parse(g, radix: 16));
+    }
+    return out;
+  }
+  final head = groups(halves[0]);
+  final tail = halves.length == 2 ? groups(halves[1]) : const <int>[];
+  if (head == null || tail == null) return null;
+  final List<int> all;
+  if (halves.length == 2) {
+    if (head.length + tail.length > 7) return null;
+    all = [...head, ...List.filled(8 - head.length - tail.length, 0), ...tail];
+  } else {
+    if (head.length != 8) return null;
+    all = head;
+  }
+  // IPv4 映射形态(::ffff:a.b.c.d)归一到 IPv4,与裸 IPv4
+  // 同键;::1 等回环不得误归一成 0.0.0.1。
+  if (all.sublist(0, 5).every((x) => x == 0) && all[5] == 0xffff) {
+    return '${all[6] >> 8}.${all[6] & 0xff}.${all[7] >> 8}.${all[7] & 0xff}';
+  }
+  return all.map((x) => x.toRadixString(16)).join(':');
 }
+
+bool _validIp(String ip) => normalizeEgressIp(ip) != null;
 
 /// 配置快照:readable=false 与「无绑定」严格区分——前者是损坏,
 /// 后者是未配置;两者对已要求绑定的账号都 fail-closed,但错误码
@@ -421,7 +480,9 @@ class ProxyBindingChange {
 
   bool get egressChanged => oldEgressKey != newEgressKey;
   bool get ipChanged =>
-      oldEgressIp != null && newEgressIp != null && oldEgressIp != newEgressIp;
+      oldEgressIp != null &&
+      newEgressIp != null &&
+      normalizeEgressIp(oldEgressIp!) != normalizeEgressIp(newEgressIp!);
   /// 中途换 IP/换出口=风险事件,UI 必须提示,不得静默生效。
   bool get isRiskEvent => ipChanged || (oldEgressKey != null && egressChanged);
 
@@ -429,8 +490,8 @@ class ProxyBindingChange {
         'accountId': accountId,
         'changedAtMs': changedAtMs,
         'reason': reason,
-        'oldEgressKey': oldEgressKey,
-        'newEgressKey': newEgressKey,
+        'oldEgressKey': oldEgressKey == null ? null : redactEgressKey(oldEgressKey!),
+        'newEgressKey': newEgressKey == null ? null : redactEgressKey(newEgressKey!),
         'oldEgressIp': oldEgressIp,
         'newEgressIp': newEgressIp,
         'ipChanged': ipChanged,
@@ -477,6 +538,20 @@ class ProxyEgressWarning {
   String toString() => '$code(${accountIds.join(',')}: $detail)';
 }
 
+/// 出口键对外形态:粘性键的渲染用户名掩码为稳定哈希后缀,
+/// 同名仍同掩码(可比对),原文不进审计/告警/日志(phase06b)。
+String redactEgressKey(String egressKey) {
+  if (!egressKey.startsWith('sticky:')) return egressKey;
+  final cut = egressKey.lastIndexOf(':');
+  if (cut <= 'sticky:'.length) return 'sticky:****';
+  var h = 0x811c9dc5;
+  for (final b in egressKey.codeUnits) {
+    h ^= b;
+    h = (h * 0x01000193) & 0xffffffff;
+  }
+  return '${egressKey.substring(0, cut)}:****${h.toRadixString(16).padLeft(8, '0')}';
+}
+
 /// 同出口查重(计划 §4 第三件):分配/绑定/周期探测时调用。
 /// [poolNodeCounts] 给出各池可用节点数;缺失的池不做超额判定
 /// (未知不臆造),但同节点撞车仍按 egressKey 判定。
@@ -506,8 +581,14 @@ List<ProxyEgressWarning> detectDuplicateEgress(
     }
   }
 
-  groupBy((b) => b.observedEgressIp, ProxyEgressWarningKind.sameObservedIp);
-  groupBy((b) => b.egressKey, ProxyEgressWarningKind.sameEgressKey);
+  groupBy((b) => b.observedEgressIp == null
+      ? null
+      : normalizeEgressIp(b.observedEgressIp!),
+      ProxyEgressWarningKind.sameObservedIp);
+  // 粘性渲染用户名是半个凭据:告警 detail 只露掩码+稳定哈希,
+  // 不把渲染名写进 UI/日志(phase06b)。
+  groupBy((b) => redactEgressKey(b.egressKey),
+      ProxyEgressWarningKind.sameEgressKey);
 
   final poolAccounts = <String, List<String>>{};
   for (final b in bindings) {

@@ -13,6 +13,19 @@
 // TurnOutcome 三态:composer 缺失/登录墙/验证码=notSubmitted,
 // 点击后超时=submitted,点击结果未知=unknown,一律不重发。
 // 诚实标注:未真机联调,实验性;站点改版选择器即断。
+// 期4d DOM 取舍(诚实 partial/login-only):
+// - login-only:只复用隔离 profile 内已登录会话,无协议
+//   token/API;登录墙/验证码/composer 缺失=notSubmitted
+//   停号待人工,不自动过验证码、不换号掩盖。
+// - partial:回复是 DOM 稳定窗收集快照,可能截断/漏段;
+//   仅原生 POST_DOM_TRUNCATED/超长/重复计数等证据能判
+//   partial 并抛错,无证据的短回复不得冒充完整保证。
+// - 无受理回执:点击是否被站点受理不可观测,故不实现
+//   sendWithAccepted(supportsOnAccepted=false),带
+//   onAccepted 派发 fail-closed,不降级冒充幂等。
+// - custom 只认精确 origin allowlist(见 custom_site.dart,
+//   永不 '*'),sendOnce 直调同样查门+origin,注入
+//   transport 不得绕过。
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/services.dart' show PlatformException;
@@ -24,6 +37,7 @@ import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
 import 'channel_adapter.dart';
+import 'custom_site.dart' show customPresetForOrigin;
 
 /// DOM 适配器(原 generic):composer/send/stop/assistant 选择器。
 class DomSiteAdapter {
@@ -49,7 +63,10 @@ class DomSiteAdapter {
   };
 }
 
-/// 原版 generic 兜底适配器选择器(顺序即优先级)。
+/// generic 兜底适配器选择器(顺序即优先级):assistant 集与
+/// MAAM site_adapters.rs generic 逐字一致,composer/send/
+/// stop 为 account_profiles 单源超集(plaintext-only/
+/// submit testid/停止),属 intentional 加宽非原版逐字。
 const genericDomAdapter = DomSiteAdapter(
   composerSelectors: domComposerSelectors,
   sendButtonSelectors: domSendButtonSelectors,
@@ -63,6 +80,11 @@ DomSiteAdapter? domAdapterFor(AccountChannel channel) => switch (channel) {
   AccountChannel.custom || AccountChannel.instinct || AccountChannel.grok => genericDomAdapter,
   _ => null,
 };
+
+/// custom 精确 origin 命中预设用预设选择器,否则 generic。
+/// 命中预设不等于已授权:allowlist/gate opt-in 另查。
+DomSiteAdapter domAdapterForCustomOrigin(String? origin) =>
+    customPresetForOrigin(origin)?.adapter ?? genericDomAdapter;
 
 typedef DomTransport = Future<String> Function(AccountRecord account, {required String prompt});
 
@@ -181,6 +203,9 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
 }
 
 abstract final class DomSender {
+  /// DOM 无可观测受理点,不声明 onAccepted(见文件头)。
+  static const supportsOnAccepted = false;
+
   /// 纯 DOM 一轮(不含选号):transport 可注入供测试;生产走原生桥。
   static Future<String> sendOnce(AccountRecord account, String prompt, {DomTransport? transport}) async {
     if (domAdapterFor(account.channel) == null) {
@@ -190,22 +215,67 @@ abstract final class DomSender {
         outcome: TurnOutcome.notSubmitted,
       );
     }
-    if (prompt.trim().isEmpty) {
-      throw DomSendException('prompt 为空', outcome: TurnOutcome.notSubmitted);
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw DomSendException('prompt 为空或超长', outcome: TurnOutcome.notSubmitted);
     }
     ChannelFlow.requireVerifiedSend(account);
+    // 门 epoch + custom 精确 origin:注入 transport 与生产
+    // 原生桥同查,直调 sendOnce 不得绕门/allowlist。
+    final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+    try {
+      // custom 须带 targetOrigin 逐 origin 复验,否则
+      // cacheUsable 对 custom 恒 false 把已 opt-in 站点误拒。
+      AccountChannelGate.requireEpoch(account.channel, epoch0,
+          targetOrigin: account.customSiteOrigin);
+      if (account.channel == AccountChannel.custom) {
+        AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+      }
+    } on AccountGateClosedException {
+      throw DomSendException('DOM 渠道门关闭/custom origin 未 opt-in,未提交拒发',
+          outcome: TurnOutcome.notSubmitted);
+    }
     final t = transport ?? AccountProfileStoreBridge.domSend;
     final String text;
     try {
       text = await t(account, prompt: prompt);
-    } on DomSendException {
+    } on DomSendException catch (e) {
+      // 带回复文本却自报未提交是三态冒充:按 submitted 停,
+      // 不回 pending 重发。
+      if (e.outcome == TurnOutcome.notSubmitted &&
+          e.partialText.trim().isNotEmpty) {
+        throw DomSendException(e.message,
+            outcome: TurnOutcome.submitted,
+            kind: e.kind,
+            partialText: e.partialText);
+      }
       rethrow;
     } catch (e) {
       // 原生 PlatformException 码在串内:映射三态/停号分类后抛,
       // sendWithAntiBan 据此落盘冷却/NeedsAuth(持久停)。
-      throw mapDomNativeError('$e', '$e', partialText: e is PlatformException && e.details is String ? e.details as String : '');
+      final mapped = mapDomNativeError('$e', '$e',
+          partialText: e is PlatformException && e.details is String ? e.details as String : '');
+      // 出站后门翻转:PRE_ 未提交结论失效,按 unknown 停号。
+      if (mapped.outcome == TurnOutcome.notSubmitted &&
+          AccountChannelGate.epoch != epoch0) {
+        throw DomSendException(mapped.message,
+            outcome: TurnOutcome.unknown, kind: mapped.kind, partialText: mapped.partialText);
+      }
+      throw mapped;
     }
-    if (text.trim().isEmpty) {
+    // transport 返回后 epoch 复查:翻转则已出站结局未知停号,
+    // 带收集文本,不以新代际认领回复。
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw DomSendException('DOM 发送期间渠道门翻转,结果按未知已提交停号',
+          outcome: TurnOutcome.unknown, partialText: text.trim());
+    }
+    if (text
+        .replaceAll(
+            RegExp(r'[\s\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]'),
+            '')
+        .isEmpty) {
       throw DomSendException('DOM 回复为空(已提交,不重发)', outcome: TurnOutcome.submitted);
     }
     final trimmed = text.trim();
@@ -444,6 +514,29 @@ abstract final class DomSender {
     }
     if (trimmed.length < 300) {
       final low = ChannelFlow.foldConfusables(trimmed).toLowerCase();
+      // 裸墙词整段短文本(captcha/验证码/access denied 等)
+      // 是墙面不是回复,按类停号不冒充成功(裸 captcha 止损)。
+      final bare = low.replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+      if (const {'captcha', 'verify', 'verification', 'human check',
+            'access denied', 'forbidden', 'rate limit',
+            'too many requests', 'quota', '429', '403', '401'}
+          .contains(bare) ||
+          const {'验证码', '请验证', '人机', '滑块', '风控', '限流',
+            '请求过于频繁', '访问被拒绝', '额度'}
+              .contains(trimmed)) {
+        throw DomSendException('DOM 裸墙面短文本',
+            outcome: TurnOutcome.submitted,
+            kind: bare == 'access denied' || bare == 'forbidden' || bare == '403' || bare == '401'
+                ? ChannelErrorKind.auth
+                : (bare == 'rate limit' || bare == 'too many requests' || bare == '429' || trimmed == '限流' || trimmed == '请求过于频繁')
+                    ? ChannelErrorKind.rateLimited
+                    : (bare == 'quota' || trimmed == '额度')
+                        ? ChannelErrorKind.quotaExhausted
+                        : trimmed == '风控'
+                            ? ChannelErrorKind.riskControl
+                            : ChannelErrorKind.captcha,
+            partialText: trimmed);
+      }
       if (low.contains('complete the captcha') ||
           low.contains('complete captcha') ||
           low.contains('captcha verification') ||
@@ -578,6 +671,8 @@ abstract final class DomSender {
     if (target.channel == AccountChannel.custom) {
       AccountChannelGate.requireCustomOrigin(target.customSiteOrigin);
     }
+    // epoch 入口冻结:选号/markUsed 期间翻转不得发送前重捕获洗白。
+    final entryEpoch = AccountChannelGate.epoch;
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final picked = existingReservation != null
         ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
@@ -593,7 +688,8 @@ abstract final class DomSender {
       throw DomSendException('账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
-    var gateEpoch = AccountChannelGate.epoch;
+    final gateEpoch = entryEpoch;
+    var egressStarted = false;
     String? phaseToken;
     var phaseSubmitting = false;
     try {
@@ -620,7 +716,18 @@ abstract final class DomSender {
       } catch (_) {
         throw DomSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
       }
-      gateEpoch = AccountChannelGate.epoch;
+      // 出站前 epoch+custom origin 复查:翻转/撤销一律未提交拒发。
+      try {
+        AccountChannelGate.requireEpoch(account.channel, gateEpoch,
+            targetOrigin: account.customSiteOrigin);
+        if (account.channel == AccountChannel.custom) {
+          AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+        }
+      } on AccountGateClosedException {
+        throw DomSendException('发送前渠道门翻转/custom origin 撤销,未提交拒发',
+            outcome: TurnOutcome.notSubmitted);
+      }
+      egressStarted = true;
       final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw DomSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
@@ -634,7 +741,7 @@ abstract final class DomSender {
       return result;
     } on DomSendException catch (e) {
       // 门在发送中翻转:未提交结论失效,按 unknown 持久停号不回退。
-      final flipped = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted;
+      final flipped = egressStarted && AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted;
       final eff = flipped
           ? DomSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
           : e;
@@ -666,6 +773,7 @@ void registerDomExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
+        channel: a.channel,
         send: (prompt, {reservation}) =>
             DomSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
       ),

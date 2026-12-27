@@ -100,7 +100,8 @@ void main() {
       isFalse,
     );
     expect(await q.tryAutoApprove('x1', nowMs: now), ApprovalOutcome.invalid);
-    expect(ApprovalRequest.computeArgsHash({'pwd': 's'}), ApprovalRequest.computeArgsHash({'password': 's'}));
+    // 哈希绑精确键名新规:pwd/password 是不同参数,不得同哈希串批。
+    expect(ApprovalRequest.computeArgsHash({'pwd': 's'}), isNot(ApprovalRequest.computeArgsHash({'password': 's'})));
   });
 
   test('negative: capture whitelist blocks needsAuth via startBlock', () {

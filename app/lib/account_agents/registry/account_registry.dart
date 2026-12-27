@@ -91,9 +91,12 @@ class RegistryMember {
 abstract final class AccountRegistry {
   /// executorReady 只认执行器注册表核实+WebView 已绑定;
   /// executorReadyIds 为旧签名保留,调用方声称就绪不作数。
-  static List<RegistryMember> fromAccounts(List<AccountRecord> accounts, {Set<String> executorReadyIds = const {}}) => [
+  static List<RegistryMember> fromAccounts(List<AccountRecord> accounts, {Set<String> executorReadyIds = const {}}) {
+    // 同 id 重复账号只取首个:重复成员会让编排重复派发同一账号。
+    final seen = <String>{};
+    return [
     for (final a in accounts)
-      if (isValidAccountId(a.id))
+      if (isValidAccountId(a.id) && seen.add(a.id))
         RegistryMember._(
           id: a.id,
           kind: MemberKind.accountChannel,
@@ -103,20 +106,31 @@ abstract final class AccountRegistry {
           executorReady:
               AccountProfileStoreBridge.webViewBound && MemberExecutorRegistry.isReady(a.id, MemberKind.accountChannel),
         ),
-  ];
+    ];
+  }
 
   /// externalApi/dshBackend 成员:executorReady 只认注册表核实,
   /// 调用方声称不作数。entries=(id,kind,label),kind 限两类。
-  static List<RegistryMember> fromExternalMembers(List<({String id, MemberKind kind, String label})> entries) => [
+  static List<RegistryMember> fromExternalMembers(List<({String id, MemberKind kind, String label})> entries) {
+    final seen = <String>{};
+    bool validLabel(String label) =>
+        label.isNotEmpty &&
+        label.length <= 128 &&
+        !label.contains(RegExp(r'[\x00-\x1f\x7f]'));
+    return [
     for (final e in entries)
-      if ((e.kind == MemberKind.externalApi || e.kind == MemberKind.dshBackend) && isValidAccountId(e.id))
+      if ((e.kind == MemberKind.externalApi || e.kind == MemberKind.dshBackend) &&
+          isValidAccountId(e.id) &&
+          validLabel(e.label) &&
+          seen.add(e.id))
         RegistryMember._(
           id: e.id,
           kind: e.kind,
           label: e.label,
           executorReady: MemberExecutorRegistry.isReady(e.id, e.kind),
         ),
-  ];
+    ];
+  }
 }
 
 // ---- 期1 provider 契约(计划 §3 registry 行):listAccounts/connect/
@@ -157,7 +171,7 @@ class ProviderCapabilityDescriptor {
   final bool experimental;
 
   /// 期4a:onAccepted 受理回调是否已接线。默认 false
-  /// fail-closed;仅受理点可观测且已接线的渠道(hark/cue)
+  /// fail-closed;仅受理点可观测且已接线的渠道(hark/cue/muse/xiaodou)
   /// 声明 true,未实现渠道带 onAccepted 派发一律拒绝,
   /// 不降级为无受理保证的普通发送。
   final bool supportsOnAccepted;
@@ -170,7 +184,10 @@ class ProviderCapabilityDescriptor {
 /// 待期2 收件箱接线后逐渠道声明;代理全 bindableNotWired 待期1
 /// 绑定契约接线(另一切片)后升级,不得提前声明 bindable。
 const defaultCapabilityDescriptors = <AccountChannel, ProviderCapabilityDescriptor>{
-  AccountChannel.muse: ProviderCapabilityDescriptor(channel: AccountChannel.muse),
+  AccountChannel.muse: ProviderCapabilityDescriptor(
+    channel: AccountChannel.muse,
+    supportsOnAccepted: true,
+  ),
   AccountChannel.hark: ProviderCapabilityDescriptor(
     channel: AccountChannel.hark,
     supportsOnAccepted: true,
@@ -183,6 +200,7 @@ const defaultCapabilityDescriptors = <AccountChannel, ProviderCapabilityDescript
   AccountChannel.xiaodou: ProviderCapabilityDescriptor(
     channel: AccountChannel.xiaodou,
     quota: QuotaCapability.fetched,
+    supportsOnAccepted: true,
   ),
   AccountChannel.dot: ProviderCapabilityDescriptor(channel: AccountChannel.dot),
   AccountChannel.custom: ProviderCapabilityDescriptor(
@@ -272,6 +290,11 @@ abstract interface class AcceptedSendProvider {
 /// 注册表派发(未注册执行器如实抛 EXECUTOR_NOT_REGISTERED,不冒充)。
 /// connect 不发网络请求:只核门+账号可选性,协议连接由渠道层在
 /// send 时建立(期2 首渠道起逐渠道覆写)。
+/// 永不自动化发送的渠道(硬名单,不看描述符声明):
+/// gemini 仅手动浏览,dot 按 D-3 降级手动。
+bool _neverAutomated(AccountChannel c) =>
+    c == AccountChannel.gemini || c == AccountChannel.dot;
+
 class StoreAccountChannelProvider implements AccountChannelProvider, AcceptedSendProvider {
   StoreAccountChannelProvider(this.channel, this._store, {ProviderCapabilityDescriptor? capability})
     : capability = capability ?? defaultCapabilityDescriptors[channel]!;
@@ -311,17 +334,44 @@ class StoreAccountChannelProvider implements AccountChannelProvider, AcceptedSen
   @override
   Future<AccountProviderStatus> connect() async {
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
-    if (capability.manualOnly) throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    if (capability.manualOnly || channel == AccountChannel.gemini) {
+      throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    }
     return getStatus();
+  }
+
+  /// 发送前账号静态资格(与 selectable 同口径,除执行器就绪/
+  /// 预留/在飞——那些归派发层,此处查会误杀已预留的正当派发):
+  /// 直调 provider.send 不得绕过未认证/配代理/额度未知等门。
+  void _requireEligible(AccountRecord account) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final ok =
+        account.channel == channel &&
+        account.authSource == AuthSource.verified &&
+        account.authCookieExact &&
+        !account.hasProxy &&
+        (channel != AccountChannel.muse ||
+            (account.quotaUsedPercent != null &&
+                account.quotaUsedPercent! < AntiBanPolicy.quotaWarnPercent)) &&
+        (channel != AccountChannel.custom ||
+            (AccountStore.validCustomOrigin(account.customSiteOrigin) &&
+                AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) &&
+        AntiBanPolicy.validQuotaSource(account) &&
+        AntiBanPolicy.usable(account, nowMs);
+    if (!ok) throw StateError('ACCOUNT_NOT_ELIGIBLE:${account.id}');
   }
 
   @override
   Future<String> send(String accountId, String prompt) async {
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
-    if (capability.manualOnly) throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    final epoch0 = AccountChannelGate.epoch;
+    if (capability.manualOnly || _neverAutomated(channel)) {
+      throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    }
     if (!isValidAccountId(accountId)) throw ArgumentError('ACCOUNT_ID_INVALID');
     final account = (await listAccounts()).where((a) => a.id == accountId).firstOrNull;
     if (account == null) throw StateError('ACCOUNT_NOT_FOUND:$accountId');
+    _requireEligible(account);
     if (channel == AccountChannel.custom) {
       AccountChannelGate.requireAt(
         GateInterceptionPoint.request,
@@ -329,6 +379,9 @@ class StoreAccountChannelProvider implements AccountChannelProvider, AcceptedSen
         targetOrigin: account.customSiteOrigin,
       );
     }
+    // 账号核查 await 期间门翻转:派发(出站)前 epoch 复查拒发
+    // (与 sendWithAccepted 同口径,普通 send 曾缺此复查)。
+    AccountChannelGate.requireEpoch(channel, epoch0);
     // 执行器未注册如实抛错;抗封预留归编排器,此处不二次占号。
     return MemberExecutorRegistry.dispatch(
       accountId,
@@ -347,17 +400,23 @@ class StoreAccountChannelProvider implements AccountChannelProvider, AcceptedSen
     // 门关优先(默认全关零出站),且捕获 epoch 供派发前复查。
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
     final epoch0 = AccountChannelGate.epoch;
-    if (capability.manualOnly) throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    if (capability.manualOnly || _neverAutomated(channel)) {
+      throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    }
     // 未接线渠道 fail-closed:发送前拒绝,不降级普通 send。
     // 硬白名单:伪造描述符声明 supportsOnAccepted 也不放行
-    // 未接线渠道,只有 hark/cue 受理点已接线。
-    if ((channel != AccountChannel.hark && channel != AccountChannel.cue) ||
+    // 未接线渠道,hark/cue/muse/xiaodou 受理点已接线(dot 未接线)。
+    if ((channel != AccountChannel.hark &&
+            channel != AccountChannel.cue &&
+            channel != AccountChannel.muse &&
+            channel != AccountChannel.xiaodou) ||
         !capability.supportsOnAccepted) {
       throw StateError('PROVIDER_ON_ACCEPTED_UNSUPPORTED:${channel.name}');
     }
     if (!isValidAccountId(accountId)) throw ArgumentError('ACCOUNT_ID_INVALID');
     final account = (await listAccounts()).where((a) => a.id == accountId).firstOrNull;
     if (account == null) throw StateError('ACCOUNT_NOT_FOUND:$accountId');
+    _requireEligible(account);
     if (channel == AccountChannel.custom) {
       AccountChannelGate.requireAt(
         GateInterceptionPoint.request,
@@ -398,7 +457,15 @@ class StoreAccountChannelProvider implements AccountChannelProvider, AcceptedSen
     }
 
     controller = StreamController<AccountProviderEvent>(
-      onListen: () => AccountChannelGate.addFlipListener(onFlip),
+      onListen: () {
+        AccountChannelGate.addFlipListener(onFlip);
+        // allows 检查与 listen 之间门已关:立即报错关流,
+        // 不留一条永远沉默的订阅冒充已连接。
+        if (!AccountChannelGate.allows(channel)) {
+          controller.addError(AccountGateClosedException(channel));
+          controller.close();
+        }
+      },
       onCancel: () => AccountChannelGate.removeFlipListener(onFlip),
     );
     return controller.stream;
@@ -417,6 +484,24 @@ abstract final class AccountProviderRegistry {
     }
     if (provider.capability.channel != provider.channel) {
       throw ArgumentError('PROVIDER_CAPABILITY_CHANNEL_MISMATCH');
+    }
+    // 能力天花板:注册方不得声明超过默认描述符的能力
+    // (伪造 supportsOnAccepted/quota fetched/proxy bindable/
+    // approval inbox,或把 gemini 改成非 manualOnly)。
+    // 只许同等或降级声明;真接线时先改默认表再注册。
+    final cap = provider.capability;
+    final def = defaultCapabilityDescriptors[provider.channel]!;
+    final exceeds =
+        (cap.supportsOnAccepted && !def.supportsOnAccepted) ||
+        (cap.quota == QuotaCapability.fetched &&
+            def.quota != QuotaCapability.fetched) ||
+        (cap.proxy == ProxyCapability.bindable &&
+            def.proxy != ProxyCapability.bindable) ||
+        (cap.approval == ApprovalCapability.inbox &&
+            def.approval != ApprovalCapability.inbox) ||
+        cap.login != def.login;
+    if (exceeds) {
+      throw ArgumentError('PROVIDER_CAPABILITY_EXCEEDS_DEFAULT');
     }
     _providers[provider.channel] = provider;
   }
@@ -445,11 +530,17 @@ abstract final class AccountProviderRegistry {
 
   static Future<AccountProviderStatus> connect(AccountChannel channel) async {
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    if (channel == AccountChannel.gemini) {
+      throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    }
     return _requireProvider(channel).connect();
   }
 
   static Future<String> send(AccountChannel channel, String accountId, String prompt) async {
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    if (_neverAutomated(channel)) {
+      throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    }
     return _requireProvider(channel).send(accountId, prompt);
   }
 
@@ -463,7 +554,10 @@ abstract final class AccountProviderRegistry {
     required OnAccepted onAccepted,
   }) async {
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
-    if ((channel != AccountChannel.hark && channel != AccountChannel.cue) ||
+    if ((channel != AccountChannel.hark &&
+            channel != AccountChannel.cue &&
+            channel != AccountChannel.muse &&
+            channel != AccountChannel.xiaodou) ||
         !capabilityFor(channel).supportsOnAccepted) {
       throw StateError('PROVIDER_ON_ACCEPTED_UNSUPPORTED:${channel.name}');
     }

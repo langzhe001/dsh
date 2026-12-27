@@ -128,7 +128,8 @@ void main() {
       'nested': {'x': 1},
       'list': [1, 2],
     };
-    final r = ApprovalRequest(id: '1', accountId: 'a', toolId: 'read', args: args, summary: 's', expiryMs: now + 9999);
+    final realNow = DateTime.now().millisecondsSinceEpoch;
+    final r = ApprovalRequest(id: '1', accountId: 'a', toolId: 'read', args: args, summary: 's', expiryMs: realNow + 999999);
     expect(r.argsHash, ApprovalRequest.computeArgsHash(args));
     (args['nested'] as Map)['x'] = 99;
     expect((r.args['nested'] as Map)['x'], 1);
@@ -136,7 +137,7 @@ void main() {
     final q = ApprovalQueue(prefs: prefs, auditOptIn: true);
     await q.enqueue(r);
     expect(
-      await q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
+      await q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: realNow, approved: true),
       ApprovalOutcome.approved,
     );
     final q2 = ApprovalQueue(prefs: prefs, auditOptIn: true);

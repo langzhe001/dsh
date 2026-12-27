@@ -103,6 +103,41 @@ class AccountWebViewScope {
 
 abstract final class AccountProfileStoreBridge {
   static int get _gateEpoch => Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+
+  /// 出站前 epoch 冻结复验:Zone 捕获 epoch 与当前门 epoch
+  /// 不符(发送途中翻转重开)=旧代际,原生调用前 PRE 拒绝,
+  /// 不把旧 epoch 下发原生赌原生拒绝后误判已提交。
+  static int _requireEgressEpoch(AccountRecord account, String code) {
+    final epoch0 = _gateEpoch;
+    if (epoch0 != AccountChannelGate.epoch ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw StateError(code);
+    }
+    return epoch0;
+  }
+
+  /// 出站后 epoch 复验:原生在途门翻转/origin 撤销,结果
+  /// 一律不供数(发送类按未知已提交,读类按翻转抛)。
+  static void _requireEgressEpochAfter(
+      AccountRecord account, int epoch0, String code) {
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw StateError(code);
+    }
+  }
+
+  static bool _authorityPercentEncoded(String url) {
+    final i = url.indexOf('://');
+    if (i < 0) return false;
+    final rest = url.substring(i + 3);
+    final end = rest.indexOf(RegExp(r'[/?#]'));
+    final authority = end < 0 ? rest : rest.substring(0, end);
+    return authority.contains('%');
+  }
   static const _channel = MethodChannel('dsh/account_profiles');
   static final _scopes = <String, AccountWebViewScope>{};
   // 销毁未确认登记:翻转触发的原生销毁不 await 吞结果——pending
@@ -430,7 +465,9 @@ abstract final class AccountProfileStoreBridge {
   static bool isLoginNavigationAllowed(AccountRecord account, String url) {
     final allowedHosts = allowedHostsFor(account);
     if (allowedHosts.isEmpty) return false;
-    if (url.contains('\\') || url.runes.any((r) => r <= 0x20 || r == 0x7F)) {
+    if (url.contains('\\') ||
+        _authorityPercentEncoded(url) ||
+        url.runes.any((r) => r <= 0x20 || r == 0x7F)) {
       return false;
     }
     final uri = Uri.tryParse(url);
@@ -566,11 +603,8 @@ abstract final class AccountProfileStoreBridge {
           'channel': account.channel.name,
         })) ??
         const <String>[];
-    // 列表在途门翻转:旧代际结果不供数。
-    if (AccountChannelGate.epoch != epoch0 ||
-        !AccountChannelGate.allows(account.channel)) {
-      throw StateError('PROFILE_LIST_GATE_FLIPPED');
-    }
+    // 列表在途门翻转/origin 撤销:旧代际结果不供数。
+    _requireEgressEpochAfter(account, epoch0, 'PROFILE_LIST_GATE_FLIPPED');
     // 只回本账号 profileId,不透传原生可能多回的他人 profile 名。
     return result.where((p) => p == account.profileId).toList();
   }
@@ -724,6 +758,7 @@ abstract final class AccountProfileStoreBridge {
     // 解析可能分叉,一律拒绝;下发原生只用规范 origin URL,
     // 路径/query/fragment 不参与 cookie 捕获域结算。
     final urlMalformed = url.contains('\\') ||
+        _authorityPercentEncoded(url) ||
         url.runes.any((r) => r <= 0x20 || r == 0x7F);
     if (uri == null ||
         urlMalformed ||
@@ -803,7 +838,21 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.hark);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('harkRequest', {'gateEpoch': _gateEpoch,
+    // 方法/路径形态预拒:只许 GET/POST 站内绝对路径,绝对 URL/
+    // 反斜杠/控制/.. 段不下发原生赌白名单(原生仍逐跳复验)。
+    if ((method != 'GET' && method != 'POST') ||
+        !path.startsWith('/') ||
+        path.contains('\\') ||
+        path.contains('://') ||
+        path.split('/').contains('..') ||
+        path.runes.any((r) => r <= 0x20 || r == 0x7F) ||
+        query.entries.any((e) =>
+            e.key.runes.any((r) => r <= 0x20 || r == 0x7F) ||
+            e.value.runes.any((r) => r < 0x20 || r == 0x7F))) {
+      throw StateError('PRE_HARK_REQUEST_REJECTED');
+    }
+    final epoch0 = _requireEgressEpoch(account, 'PRE_HARK_GATE_CLOSED');
+    final r = await _channel.invokeMapMethod<String, Object?>('harkRequest', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'hark',
@@ -812,8 +861,18 @@ abstract final class AccountProfileStoreBridge {
       'query': query,
       'body': body,
     });
-    if (r == null) throw StateError('HARK_NATIVE_NO_RESPONSE');
-    return ((r['status'] as num).toInt(), (r['body'] as String?) ?? '');
+    _requireEgressEpochAfter(account, epoch0, 'POST_HARK_GATE_FLIPPED_UNKNOWN');
+    if (r == null) throw StateError('POST_HARK_NATIVE_NO_RESPONSE');
+    final status = r['status'];
+    final respBody = r['body'];
+    if (status is! num ||
+        status != status.roundToDouble() ||
+        status < 100 ||
+        status > 599 ||
+        respBody is! String) {
+      throw StateError('POST_HARK_PROTOCOL_MALFORMED');
+    }
+    return (status.toInt(), respBody);
   }
 
   /// Cue 协议一轮(cookie/token 安全路径):RPC 选会话+Socket.IO WS
@@ -829,7 +888,16 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.cue);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('cueSend', {'gateEpoch': _gateEpoch,
+    if (prompt.trim().isEmpty ||
+        prompt.length > 65536 ||
+        msgId.isEmpty ||
+        msgId.length > 128 ||
+        msgId.runes.any((r) => r < 0x21 || r > 0x7E) ||
+        sentAtMs <= 0) {
+      throw StateError('PRE_CUE_REQUEST_REJECTED');
+    }
+    final epoch0 = _requireEgressEpoch(account, 'PRE_CUE_GATE_CLOSED');
+    final r = await _channel.invokeMapMethod<String, Object?>('cueSend', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'cue',
@@ -838,11 +906,16 @@ abstract final class AccountProfileStoreBridge {
       'sentAtMs': sentAtMs,
       'timezone': (account.timezone == null || account.timezone!.isEmpty) ? 'Asia/Shanghai' : account.timezone,
     });
-    if (r == null) throw StateError('CUE_NATIVE_NO_RESPONSE');
-    return (
-      sessionUid: (r['sessionUid'] as String?) ?? '',
-      frames: ((r['frames'] as List?) ?? const []).map((e) => '$e').toList(),
-    );
+    _requireEgressEpochAfter(account, epoch0, 'POST_CUE_GATE_FLIPPED_UNKNOWN');
+    if (r == null) throw StateError('POST_CUE_NATIVE_NO_RESPONSE');
+    final sessionUid = r['sessionUid'];
+    final frames = r['frames'];
+    if (sessionUid is! String ||
+        frames is! List ||
+        frames.any((e) => e is! String)) {
+      throw StateError('POST_CUE_PROTOCOL_MALFORMED');
+    }
+    return (sessionUid: sessionUid, frames: frames.cast<String>());
   }
 
   /// 小豆协议一轮(cookie 安全路径):recent_conv+completion SSE
@@ -857,19 +930,33 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('xiaodouSend', {'gateEpoch': _gateEpoch,
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw StateError('PRE_XIAODOU_REQUEST_REJECTED');
+    }
+    final epoch0 = _requireEgressEpoch(account, 'PRE_XIAODOU_GATE_CLOSED');
+    final r = await _channel.invokeMapMethod<String, Object?>('xiaodouSend', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'xiaodou',
       'prompt': prompt,
       'clearContext': clearContext,
     });
-    if (r == null) throw StateError('XIAODOU_NATIVE_NO_RESPONSE');
-    final events = <(String, String)>[];
-    for (final e in (r['events'] as List?) ?? const []) {
-      if (e is List && e.length >= 2) events.add(('${e[0]}', '${e[1]}'));
+    _requireEgressEpochAfter(
+        account, epoch0, 'POST_XIAODOU_GATE_FLIPPED_UNKNOWN');
+    if (r == null) throw StateError('POST_XIAODOU_NATIVE_NO_RESPONSE');
+    final conversationId = r['conversationId'];
+    final rawEvents = r['events'];
+    if (conversationId is! String || rawEvents is! List) {
+      throw StateError('POST_XIAODOU_PROTOCOL_MALFORMED');
     }
-    return (conversationId: (r['conversationId'] as String?) ?? '', events: events);
+    final events = <(String, String)>[];
+    for (final e in rawEvents) {
+      if (e is! List || e.length < 2 || e[0] is! String || e[1] is! String) {
+        throw StateError('POST_XIAODOU_PROTOCOL_MALFORMED');
+      }
+      events.add((e[0] as String, e[1] as String));
+    }
+    return (conversationId: conversationId, events: events);
   }
 
   /// Muse 协议一轮(cookie/token 安全路径):auth/check ->
@@ -902,7 +989,7 @@ abstract final class AccountProfileStoreBridge {
                 ua.runes.any((r) => r < 0x20 || r == 0x7F || r > 0x7E)))) {
       throw StateError('PRE_MUSE_REQUEST_REJECTED');
     }
-    final epoch0 = _gateEpoch;
+    final epoch0 = _requireEgressEpoch(account, 'PRE_MUSE_GATE_CLOSED');
     final r = await _channel.invokeMapMethod<String, Object?>('museSend', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
@@ -938,6 +1025,9 @@ abstract final class AccountProfileStoreBridge {
     AccountChannelGate.require(account.channel);
     ChannelFlow.requireVerifiedSend(account);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
+    if (prompt.trim().isEmpty || prompt.length > 262144) {
+      throw StateError('PRE_DOM_REQUEST_REJECTED');
+    }
     final descriptor = descriptorForAccount(account);
     if (descriptor == null || descriptor.loginUrl.isEmpty || descriptor.authHosts.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
@@ -1057,12 +1147,16 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMethod<String>('quotaFetch', {'gateEpoch': _gateEpoch,
+    final epoch0 = _requireEgressEpoch(account, 'PRE_QUOTA_GATE_CLOSED');
+    final r = await _channel.invokeMethod<String>('quotaFetch', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,
     });
-    if (r == null) throw StateError('QUOTA_NATIVE_NO_RESPONSE');
+    _requireEgressEpochAfter(account, epoch0, 'QUOTA_GATE_FLIPPED');
+    if (r == null || r.trim().isEmpty) {
+      throw StateError('QUOTA_NATIVE_NO_RESPONSE');
+    }
     return r;
   }
 
@@ -1075,15 +1169,22 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeListMethod<Object?>('xiaodouRecent', {'gateEpoch': _gateEpoch,
+    if (limit < 1 || limit > 100) {
+      throw StateError('PRE_XIAODOU_RECENT_REJECTED');
+    }
+    final epoch0 = _requireEgressEpoch(account, 'PRE_XIAODOU_GATE_CLOSED');
+    final r = await _channel.invokeListMethod<Object?>('xiaodouRecent', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'xiaodou',
       'limit': limit,
     });
-    return [
-      for (final e in r ?? const [])
-        if (e is Map) e.cast<String, dynamic>(),
-    ];
+    _requireEgressEpochAfter(account, epoch0, 'XIAODOU_RECENT_GATE_FLIPPED');
+    // null/畸形条目不冒充空列表:轮询空回复与协议损坏须分开,
+    // 否则上层把损坏当未回复继续等/误判。
+    if (r == null || r.any((e) => e is! Map)) {
+      throw StateError('XIAODOU_RECENT_PROTOCOL_MALFORMED');
+    }
+    return [for (final e in r) (e as Map).cast<String, dynamic>()];
   }
 }

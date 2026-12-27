@@ -298,14 +298,33 @@ final class AccountVault {
     for (final secret in secrets) {
       if (secret.isEmpty) continue;
       out = out.replaceAll(secret, mask(secret));
-      out = out.replaceAll(base64Encode(utf8.encode(secret)), '****');
+      // base64 标准/URL-safe/去填充三形态同掩:日志里换编码
+      // 不得绕过脱敏(phase06b)。
+      final b64 = base64Encode(utf8.encode(secret));
+      for (final form in {
+        b64,
+        b64.replaceAll('=', ''),
+        b64.replaceAll('+', '-').replaceAll('/', '_'),
+        b64.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', ''),
+      }) {
+        if (form.isNotEmpty) out = out.replaceAll(form, '****');
+      }
     }
     out = out.replaceAllMapped(
       RegExp(r'Bearer\s+\S+', caseSensitive: false),
       (_) => 'Bearer ****',
     );
+    // URL userinfo(http://user:pass@host)整段掩:代理 URL 进
+    // 日志是最常见明文形态,键值正则盖不住(phase06b)。
     out = out.replaceAllMapped(
-      RegExp(r'(cookie|token|password|passwd|api[_-]?key|secret)\s*[:=]\s*\S+',
+      RegExp(r'([a-z][a-z0-9+.-]*://)[^/\s@]+@', caseSensitive: false),
+      (m) => '${m[1]}****@',
+    );
+    // 键值形态含 JSON 引号键/引号值:"token":"x"、'password': 'x'
+    // 与裸 token=x 同掩,引号不得成为绕过口(phase06b)。
+    out = out.replaceAllMapped(
+      RegExp(
+          r'''["']?(cookie|token|password|passwd|passphrase|api[_-]?key|secret|authorization|credential|proxy[_-]?url)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)''',
           caseSensitive: false),
       (m) => '${m[1]}=****',
     );
@@ -321,9 +340,17 @@ final class AccountVault {
       FormatException e => e.message,
       _ => '',
     };
-    return RegExp(r'^[A-Z][A-Z0-9_:-]*$').hasMatch(msg)
-        ? msg
-        : 'VAULT_ERROR_REDACTED';
+    // 只认大写下划线代码:含连字符/冒号后缀的大写秘密
+    // (BEARER:XXXX/SECRET-XXXX)不得冒充代码原样透传;
+    // 秘密词段(BEARER/SECRET/TOKEN 等)即使纯大写下划线
+    // 形态也折叠,防秘密本体恰为该形态时透传(phase06b)。
+    const secretSegs = {
+      'BEARER', 'SECRET', 'TOKEN', 'PASSWORD', 'PASSWD', 'COOKIE',
+      'CREDENTIAL', 'CREDENTIALS', 'AUTHORIZATION', 'APIKEY',
+    };
+    final ok = RegExp(r'^[A-Z][A-Z0-9_]{2,}$').hasMatch(msg) &&
+        msg.split('_').every((seg) => !secretSegs.contains(seg));
+    return ok ? msg : 'VAULT_ERROR_REDACTED';
   }
 
   /// 对外掩码只露 last-4(按 rune 计,不切代理对)。

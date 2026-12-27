@@ -2,7 +2,9 @@
 // protocol_xiaodou.rs send_and_stream_reply_with_attachments_in_channel
 // 逻辑,借方法不抄代码):
 //   session cookie 核查 -> pull_recent_conv(cmd 3200)取
-//   conversation/section/bot_id(无 bot 则 launch/core,兜底默认 bot)
+//   conversation/section/bot_id(无 bot 则 launch/core;
+//   原版 launch 失败兜底默认 bot,DSH 原生 intentional
+//   加严为 launch 失败停,不回退默认 bot 续发)
 //   -> POST api-normal.doubao.com/chat/completion(aid=1068172,
 //   冒充豆包安卓 App UA,content_block 文本块,need_deep_think=0)
 //   -> SSE 累加(SSE_ACK/FULL_MSG_NOTIFY/patch_op/content_block,
@@ -18,6 +20,10 @@
 // 已提交无回复=submitted。小豆永不 DOM 回退(原版 group_execution
 // 同规,ChannelFlow.fallbackStep 恒 null),失败只抛不降级重发。
 // 诚实标注:未真机联调,实验性;附件(ImageX/VOD 上传)/媒体/额度未接。
+// 期4d:sendWithAccepted 接线(受理证据=ACK question_id/助手
+// 文本/终态/结构化错误,见 sendOnce);注入 transport 同样守门
+// epoch,直调不得绕门。深度逆向冒充豆包 App,封号风险独立
+// 开关隔离,失败不换号掩盖、不 DOM 回退。
 import 'dart:async';
 import 'dart:convert';
 
@@ -25,7 +31,8 @@ import 'package:flutter/services.dart' show PlatformException;
 
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
-import '../registry/account_registry.dart' show MemberKind;
+import '../registry/account_registry.dart'
+    show MemberKind, ProviderCapabilityDescriptor, QuotaCapability;
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
@@ -436,7 +443,9 @@ class XiaodouSseAccumulator {
     }
     final blocks = joined.toString().trim();
     final full = _fullText.trim();
-    if (blocks.length > full.length) return blocks;
+    // 原版 combined_text 以 chars().count() 比长短;UTF-16
+    // length 会让 emoji 块误胜更长的 ASCII 全文。
+    if (blocks.runes.length > full.runes.length) return blocks;
     return full.isNotEmpty ? full : blocks;
   }
 
@@ -482,7 +491,7 @@ class XiaodouSseAccumulator {
     final String next;
     if (overwrite || oldContent.isEmpty) {
       next = text;
-    } else if (prefixReplace && oldContent.length >= 2 && text.startsWith(oldContent) && text.length >= oldContent.length) {
+    } else if (prefixReplace && oldContent.runes.length >= 2 && text.startsWith(oldContent) && text.length >= oldContent.length) {
       next = text;
     } else {
       next = oldContent + text;
@@ -516,17 +525,25 @@ class XiaodouSseAccumulator {
       if (b['block_type'] == 10000 && (b['text']?.toString() ?? '').isNotEmpty) {
         parts.write(b['text']);
       } else if (content is String && content.isNotEmpty) {
+        // 对齐原版 extract_text_from_blocks:content 字符串
+        // JSON 只认 code(围栏)/text,无此二键或畸形 JSON
+        // 一律丢弃,不把原始 JSON 当回复文本供数。
         final trimmed = content.trim();
         if (trimmed.startsWith('{')) {
           try {
             final inner = jsonDecode(trimmed);
-            if (inner is Map && (inner['text']?.toString() ?? '').isNotEmpty) {
-              parts.write(inner['text']);
-              continue;
+            if (inner is Map) {
+              final code = inner['code']?.toString() ?? '';
+              if (code.isNotEmpty) {
+                parts.write('\n```${inner['language'] ?? ''}\n$code\n```\n');
+              } else if ((inner['text']?.toString() ?? '').isNotEmpty) {
+                parts.write(inner['text']);
+              }
             }
           } catch (_) {}
+        } else {
+          parts.write(content);
         }
-        parts.write(content);
       }
     }
     return parts.toString();
@@ -538,7 +555,32 @@ class XiaodouSseAccumulator {
       final txt = extractBlocksText(blocks);
       if (txt.trim().isNotEmpty) return txt;
     }
-    return msg['content']?.toString() ?? msg['text']?.toString() ?? '';
+    // 对齐原版 extract_text_from_message_obj:content 字符串
+    // JSON 认 code(围栏)/text,content 对象认 text;此前
+    // toString() 会把 Dart Map/原始 JSON 当回复文本。
+    final content = msg['content'];
+    if (content is String) {
+      final trimmed = content.trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          final inner = jsonDecode(trimmed);
+          if (inner is Map) {
+            final code = inner['code']?.toString() ?? '';
+            if (code.isNotEmpty) {
+              return '\n```${inner['language'] ?? ''}\n$code\n```\n';
+            }
+            final t = inner['text']?.toString() ?? '';
+            if (t.isNotEmpty) return t;
+          }
+        } catch (_) {}
+      } else if (trimmed.isNotEmpty) {
+        return trimmed;
+      }
+    } else if (content is Map) {
+      final t = content['text']?.toString() ?? '';
+      if (t.isNotEmpty) return t;
+    }
+    return msg['text']?.toString() ?? '';
   }
 
   void _applyBlocks(List<dynamic> blocks, {required bool overwrite, required bool prefixReplace}) {
@@ -550,18 +592,32 @@ class XiaodouSseAccumulator {
       if (raw is! Map) continue;
       final b = raw.cast<String, dynamic>();
       final bid = (b['block_id']?.toString().isNotEmpty ?? false) ? b['block_id'].toString() : 'block_$i';
-      final existing = _blocks[bid]?.content.length ?? 0;
+      final existing = _blocks[bid]?.content.runes.length ?? 0;
       final content = b['content'];
       final cb = (content is Map ? content['code_block'] : null) ?? b['code_block'];
       if (cb is Map) {
         final code = cb['code']?.toString() ?? '';
-        if (!overwrite || code.length >= existing) {
+        if (!overwrite || code.runes.length >= existing) {
           _upsert(bid, code, overwrite: overwrite, prefixReplace: prefixReplace, isCode: true, language: cb['language']?.toString() ?? '');
         }
         continue;
       }
+      // 原版 apply_content_blocks:content 字符串 JSON 的
+      // code 入代码块(is_code/language),不入普通文本块。
+      if (content is String && content.trim().startsWith('{')) {
+        try {
+          final inner = jsonDecode(content.trim());
+          if (inner is Map && (inner['code']?.toString() ?? '').isNotEmpty) {
+            final code = inner['code'].toString();
+            if (!overwrite || code.runes.length >= existing) {
+              _upsert(bid, code, overwrite: overwrite, prefixReplace: prefixReplace, isCode: true, language: inner['language']?.toString() ?? '');
+            }
+            continue;
+          }
+        } catch (_) {}
+      }
       final txt = extractBlocksText([b]);
-      if (txt.isNotEmpty && (!overwrite || txt.length >= existing)) {
+      if (txt.isNotEmpty && (!overwrite || txt.runes.length >= existing)) {
         _upsert(bid, txt, overwrite: overwrite, prefixReplace: prefixReplace);
       }
     }
@@ -1175,7 +1231,23 @@ class XiaodouSseAccumulator {
         }
         final contentVal = pv['content'];
         if (contentVal is String && contentVal.isNotEmpty) {
-          _upsert(topId, contentVal, overwrite: false, prefixReplace: prefixReplace);
+          // 原版 patch content 字符串 JSON 认 code/text,
+          // 畸形/无此二键丢弃,不把原始 JSON 拼进回复。
+          if (contentVal.trimLeft().startsWith('{')) {
+            try {
+              final inner = jsonDecode(contentVal.trim());
+              if (inner is Map) {
+                final code = inner['code']?.toString() ?? '';
+                if (code.isNotEmpty) {
+                  _upsert(topId, code, overwrite: false, prefixReplace: prefixReplace, isCode: true, language: inner['language']?.toString() ?? '');
+                } else if ((inner['text']?.toString() ?? '').isNotEmpty) {
+                  _upsert(topId, inner['text'].toString(), overwrite: false, prefixReplace: prefixReplace);
+                }
+              }
+            } catch (_) {}
+          } else {
+            _upsert(topId, contentVal, overwrite: false, prefixReplace: prefixReplace);
+          }
         } else if (contentVal is Map) {
           final t = (contentVal['text_block'] is Map ? contentVal['text_block'] as Map : null)?['text']?.toString() ?? contentVal['content']?.toString() ?? '';
           if (t.isNotEmpty) _upsert(topId, t, overwrite: false, prefixReplace: prefixReplace);
@@ -1349,13 +1421,40 @@ String? findXiaodouReplyInRecent(
   var merged = '';
   for (final e in pool) {
     final txt = XiaodouSseAccumulator.extractMessageText(e.$2).trim();
-    if (txt.isEmpty || merged == txt) continue;
-    merged = merged.isEmpty ? txt : (txt.startsWith(merged) ? txt : '$merged\n\n$txt');
+    if (txt.isEmpty) continue;
+    // 原版 merge_distinct_text_segment:已含段跳过、段含
+    // 全文则替换、否则追加;此前只认 startsWith,子串段
+    // 会重复追加、非前缀包含会双份拼接。
+    if (merged.isEmpty) {
+      merged = txt;
+    } else if (merged.contains(txt)) {
+      continue;
+    } else if (txt.contains(merged)) {
+      merged = txt;
+    } else {
+      merged = '$merged\n\n$txt';
+    }
   }
   return merged.isEmpty ? null : merged;
 }
 
 abstract final class XiaodouSender {
+  /// 出站清单(目的地):新增出站须先改此处并过风险评审。
+  static const outboundEndpoints = <String>[
+    'POST api-normal.doubao.com/chat/completion',
+    'POST api-normal.doubao.com/im/chain/recent_conv (cmd 3200)',
+    'POST api-normal.doubao.com/alice/user/launch/core (无 bot 时取 bot_id)',
+  ];
+
+  /// 能力描述符:受理点可观测(ACK/文本/终态)且已接线。
+  /// 注意 registry 默认描述符/硬白名单翻转在注册表切片,
+  /// 本处声明不单独放行 provider 面派发。
+  static const capability = ProviderCapabilityDescriptor(
+    channel: AccountChannel.xiaodou,
+    quota: QuotaCapability.fetched,
+    supportsOnAccepted: true,
+  );
+
   /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
   static Future<String> sendOnce(
     AccountRecord account,
@@ -1365,14 +1464,56 @@ abstract final class XiaodouSender {
     XiaodouPollTransport? pollTransport,
     Duration pollDelay = const Duration(milliseconds: 1500),
     int? nowMs,
+    OnAccepted? onAccepted,
   }) async {
+    if (account.channel != AccountChannel.xiaodou) {
+      throw XiaodouSendException('小豆渠道账号不匹配,拒绝发送',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.protocolChanged);
+    }
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw XiaodouSendException('小豆 prompt 为空或超长,拒绝发送',
+          outcome: TurnOutcome.notSubmitted);
+    }
     ChannelFlow.requireVerifiedSend(account);
+    // 门 epoch:注入 transport 与生产原生桥同查,直调 sendOnce
+    // 不得绕门(无 Zone epoch 时捕获当前 epoch 逐阶段复查)。
+    final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+    void gateStep({required bool submittedPhase, String partialText = ''}) {
+      try {
+        AccountChannelGate.requireEpoch(AccountChannel.xiaodou, epoch0);
+      } on AccountGateClosedException {
+        throw XiaodouSendException('小豆发送期间渠道门翻转',
+            outcome: submittedPhase ? TurnOutcome.unknown : TurnOutcome.notSubmitted,
+            partialText: partialText);
+      }
+    }
+
+    // onAccepted 恰一次:只在受理证据确立后 await(ACK
+    // question_id/助手文本/终态/POST_ 或结构化错误);PRE_/
+    // 未知相不触发,不冒充已受理。落盘失败中止上抛
+    // submitted,受理不可逆绝不重发。
+    var acceptedFired = false;
+    Future<void> fireAccepted({String partialText = ''}) async {
+      if (onAccepted == null || acceptedFired) return;
+      acceptedFired = true;
+      try {
+        await onAccepted();
+      } catch (e) {
+        throw XiaodouSendException('小豆已受理但 accepted 落盘失败,中止不重发: $e',
+            outcome: TurnOutcome.submitted, partialText: partialText);
+      }
+    }
+
+    gateStep(submittedPhase: false);
     final t = transport ?? AccountProfileStoreBridge.xiaodouSend;
     final startedMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final XiaodouNativeResult result;
     try {
       result = await t(account, prompt: prompt, clearContext: clearContext);
-    } on XiaodouSendException {
+    } on XiaodouSendException catch (e) {
+      if (e.outcome == TurnOutcome.submitted) {
+        await fireAccepted(partialText: e.partialText);
+      }
       rethrow;
     } catch (e) {
       // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
@@ -1404,18 +1545,41 @@ abstract final class XiaodouSender {
       var mergedKind = kind;
       if (structured != null) mergedKind = ChannelFlow.mergeKind(mergedKind, structured);
       if (accError != null) mergedKind = ChannelFlow.mergeKind(mergedKind, ChannelFlow.classifyNativeError(accError));
+      // 出站后门翻转:PRE_ 未提交结论失效,按 unknown 停号。
+      final effOutcome = outcome == TurnOutcome.notSubmitted &&
+              AccountChannelGate.epoch != epoch0
+          ? TurnOutcome.unknown
+          : outcome;
+      if (effOutcome == TurnOutcome.submitted) {
+        await fireAccepted(partialText: partial);
+      }
       if (s.contains('XIAODOU_NEEDS_AUTH')) {
-        throw XiaodouSendException('小豆登录已失效', outcome: outcome,
+        throw XiaodouSendException('小豆登录已失效', outcome: effOutcome,
             kind: ChannelFlow.mergeKind(ChannelErrorKind.auth, mergedKind), partialText: partial);
       }
       throw XiaodouSendException(
-          outcome == TurnOutcome.notSubmitted ? '小豆提交前失败: $s' : '小豆发送失败(不重发): $s',
-          outcome: outcome, kind: mergedKind, partialText: partial);
+          effOutcome == TurnOutcome.notSubmitted ? '小豆提交前失败: $s' : '小豆发送失败(不重发): $s',
+          outcome: effOutcome, kind: mergedKind, partialText: partial);
     }
     final acc = XiaodouSseAccumulator(prompt: prompt);
     for (final (ev, data) in result.events) {
       if (acc.boundExceeded) break; // 原生事件洪超界停收
       acc.pushEvent(ev, data);
+    }
+    // transport 返回后复查 epoch:翻转则结局未知停号(已出站),
+    // 带已收部分文本,不以新代际续跑轮询。
+    gateStep(submittedPhase: true, partialText: acc.combinedText);
+    // 受理证据:ACK qid/助手文本/终态/错误码任一即已受理,
+    // 轮询等待前先落 accepted;全无证据(空流)不触发,待
+    // 轮询找到本轮回复才算受理证据(见下)。
+    if (acc.questionId != null ||
+        acc.pendingQuestionId != null ||
+        acc.combinedText.isNotEmpty ||
+        acc.finished ||
+        acc.errorCode != null ||
+        acc.errorMsg != null ||
+        acc.structuredKind != null) {
+      await fireAccepted(partialText: acc.combinedText);
     }
     if (acc.errorCode == 710012001 || acc.errorCode == 710012002) {
       // SSE 已开流收到 auth 码=已提交,auth 只定 kind 不降三态。
@@ -1453,6 +1617,7 @@ abstract final class XiaodouSender {
       for (var i = 0; i < 8 && !pollCompleted && (text.isEmpty || !acc.finished || prevFound.isNotEmpty); i++) {
         if (i >= 6 && prevFound.isEmpty) break;
         if (pollDelay > Duration.zero) await Future<void>.delayed(pollDelay);
+        gateStep(submittedPhase: true, partialText: text);
         try {
           final messages = await poll(account, limit: 12);
           final found = findXiaodouReplyInRecent(
@@ -1463,6 +1628,7 @@ abstract final class XiaodouSender {
             prompt: prompt,
           );
           if (found != null && found.isNotEmpty) {
+            await fireAccepted(partialText: found);
             if (found == prevFound && found.length >= text.length) {
               text = found; pollCompleted = true;
             } else if (found.length > text.length) {
@@ -1472,6 +1638,14 @@ abstract final class XiaodouSender {
             prevFound = found;
           }
         } catch (e) {
+          // accepted 落盘失败不得被分类吞掉;轮询在 POST 后,
+          // 自报 notSubmitted 不得回 pending 重发,归一 submitted。
+          if (e is XiaodouSendException) {
+            throw XiaodouSendException(e.message,
+                outcome: TurnOutcome.submitted,
+                kind: e.kind,
+                partialText: e.partialText.isNotEmpty ? e.partialText : text);
+          }
           // 轮询 429/auth/风控不得吞:重抛停号带部分文本。
           final kind = ChannelFlow.classifyNativeError(e is PlatformException ? e.code : '$e');
           if (kind != ChannelErrorKind.network && kind != ChannelErrorKind.unknown) {
@@ -1486,6 +1660,8 @@ abstract final class XiaodouSender {
       // 轮询补全后仍未终态:部分文本抛错不冒充完整回复。
       throw XiaodouSendException('小豆流未终态(截断)', outcome: TurnOutcome.submitted, partialText: text);
     }
+    // 终态门复查:轮询 await 期间翻转不认领回复成功。
+    gateStep(submittedPhase: true, partialText: text);
     if (text.isEmpty) {
       // 已提交但无有效回复:小豆永不 DOM 回退,只如实抛。
       throw XiaodouSendException(
@@ -1507,8 +1683,12 @@ abstract final class XiaodouSender {
     XiaodouPollTransport? pollTransport,
     int? nowMs,
     AccountReservation? existingReservation,
+    OnAccepted? onAccepted,
   }) async {
     AccountChannelGate.require(AccountChannel.xiaodou);
+    // epoch 入口冻结:选号/markUsed/相位推进期间翻转不得靠
+    // 发送前重捕获新 epoch 洗白旧代际发送(同 Hark)。
+    final entryEpoch = AccountChannelGate.epoch;
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
     final picked = existingReservation != null
@@ -1525,7 +1705,8 @@ abstract final class XiaodouSender {
       throw XiaodouSendException('小豆账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
-    var gateEpoch = AccountChannelGate.epoch;
+    final gateEpoch = entryEpoch;
+    var egressStarted = false;
     String? phaseToken;
     var phaseSubmitting = false;
     try {
@@ -1552,8 +1733,18 @@ abstract final class XiaodouSender {
       } catch (_) {
         throw XiaodouSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
       }
-      gateEpoch = AccountChannelGate.epoch;
-      final result = await runZoned(() => sendOnce(account, prompt, transport: transport, pollTransport: pollTransport), zoneValues: {#accountGateEpoch: gateEpoch});
+      // 出站前 epoch 复查:入口后翻转(关/关后重开)一律未
+      // 提交拒发,不沿用旧选号/额度快照续打。
+      try {
+        AccountChannelGate.requireEpoch(AccountChannel.xiaodou, gateEpoch);
+      } on AccountGateClosedException {
+        throw XiaodouSendException('发送前渠道门翻转,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
+      egressStarted = true;
+      final result = await runZoned(
+          () => sendOnce(account, prompt,
+              transport: transport, pollTransport: pollTransport, onAccepted: onAccepted),
+          zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw XiaodouSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
@@ -1565,7 +1756,7 @@ abstract final class XiaodouSender {
       }
       return result;
     } on XiaodouSendException catch (e) {
-      final eff = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
+      final eff = egressStarted && AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
           ? XiaodouSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
           : e;
       await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
@@ -1595,7 +1786,10 @@ void registerXiaodouExecutors(AccountStore store, List<AccountRecord> accounts) 
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
+        channel: AccountChannel.xiaodou,
         send: (prompt, {reservation}) => XiaodouSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
+        sendWithAccepted: (prompt, {reservation, required onAccepted}) =>
+            XiaodouSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation, onAccepted: onAccepted),
       ),
     );
   }

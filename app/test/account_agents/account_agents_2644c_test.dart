@@ -55,7 +55,7 @@ XiaodouSseAccumulator _xdPartial() {
 }
 
 void main() {
-  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue, AccountChannel.grok}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('C1 小豆裸 END 非 JSON 分类 fail-closed 带 partial', () {

@@ -144,13 +144,14 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final q = ApprovalQueue(prefs: prefs, auditOptIn: true);
+    final realNow = DateTime.now().millisecondsSinceEpoch;
     final r = ApprovalRequest(
       id: 'alias-1',
       accountId: 'a',
       toolId: 'Pay',
       args: const {'x': 1},
       summary: 's',
-      expiryMs: now + 9999,
+      expiryMs: realNow + 999999,
       autoApproveAllowed: true,
     );
     expect(r.toolId, 'payment');
@@ -158,9 +159,9 @@ void main() {
     expect(await q.enqueue(r), isTrue);
     await q.flushPersistence();
     expect(prefs.getString('account_agents.approval_pending.v1'), contains('alias-1'));
-    expect(await q.tryAutoApprove('alias-1', nowMs: now), ApprovalOutcome.invalid);
+    expect(await q.tryAutoApprove('alias-1', nowMs: realNow), ApprovalOutcome.invalid);
     expect(
-      await q.decide('alias-1', accountId: 'a', toolId: 'PAYMENTS', argsHash: r.argsHash, nowMs: now, approved: false),
+      await q.decide('alias-1', accountId: 'a', toolId: 'PAYMENTS', argsHash: r.argsHash, nowMs: realNow, approved: false),
       ApprovalOutcome.rejected,
     );
     expect(prefs.getString('account_agents.approval_pending.v1'), isNot(contains('alias-1')));

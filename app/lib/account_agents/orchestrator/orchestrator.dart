@@ -234,8 +234,16 @@ class ApprovalRequest {
     if (flat.contains('fillpassword') || flat.contains('fillcredential') ||
         flat.contains('enterpassword')) { return 'credential_fill'; }
     if (flat.contains('payment') || flat.contains('transfermoney') ||
-        flat.contains('sendmoney') || flat.contains('wiremoney')) {
+        flat.contains('sendmoney') || flat.contains('wiremoney') ||
+        flat.contains('cashout') || flat.contains('movemoney') ||
+        flat.contains('sendfunds') || flat.contains('withdrawal') ||
+        flat.contains('disbursement')) {
       return 'payment';
+    }
+    if (flat.contains('formatdisk') || flat.contains('killprocess') ||
+        flat.contains('launchprocess') || flat.contains('enterverificationcode') ||
+        flat.contains('verificationcode')) {
+      return flat.contains('verification') ? 'credential_fill' : 'command_exec';
     }
     if (flat.contains('executecode') || flat.contains('executecommand') ||
         flat.contains('evalcode') || flat.contains('runshell')) {
@@ -253,15 +261,15 @@ class ApprovalRequest {
         .replaceAll('7', 't')
         .split('_')
         .toSet();
-    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge', 'refund', 'withdraw', 'deposit', 'remit', 'remittance', 'checkout', 'buy', 'purchase'}).isNotEmpty) return 'payment';
-    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy', 'wipe', 'shred', 'purge'}).isNotEmpty) return 'file_delete';
-    if (seg.intersection({'exec', 'execute', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn', 'eval', 'subprocess', 'popen'}).isNotEmpty) {
+    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge', 'refund', 'withdraw', 'deposit', 'remit', 'remittance', 'checkout', 'buy', 'purchase', 'withdrawal', 'disburse', 'disbursement'}).isNotEmpty) return 'payment';
+    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy', 'wipe', 'shred', 'purge', 'format'}).isNotEmpty) return 'file_delete';
+    if (seg.intersection({'exec', 'execute', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn', 'eval', 'subprocess', 'popen', 'kill', 'launch'}).isNotEmpty) {
       return 'command_exec';
     }
-    if (seg.intersection({'credential', 'password', 'passwd', 'autofill', 'secret', 'otp', 'totp'}).isNotEmpty) {
+    if (seg.intersection({'credential', 'password', 'passwd', 'autofill', 'secret', 'otp', 'totp', 'passcode', 'verification'}).isNotEmpty) {
       return 'credential_fill';
     }
-    if (seg.intersection({'send', 'message', 'email', 'mail', 'notify', 'post', 'sms'}).isNotEmpty) {
+    if (seg.intersection({'send', 'message', 'email', 'mail', 'notify', 'post', 'sms', 'publish', 'upload'}).isNotEmpty) {
       return 'send_to_recipient';
     }
     return n;
@@ -305,15 +313,9 @@ class ApprovalRequest {
     return Map<String, Object?>.unmodifiable({for (final e in args.entries) e.key: _freeze(e.value)});
   }
 
-  static String _canonicalKey(String k) =>
-      const {
-        'pwd': 'password',
-        'passwd': 'password',
-        'api_key': 'apikey',
-        'apiKey': 'apikey',
-        'auth_token': 'token',
-      }[k] ??
-      k;
+  // 哈希绑精确键名:pwd/password、api_key/apikey 是不同参数,
+  // 别名归一会让批 A 的哈希与执行 B 的参数同哈希(串批)。
+  static String _canonicalKey(String k) => k;
   static Object? _canonical(Object? v) => switch (v) {
     // 键带类型前缀:{1:'a'} 与 {'1':'a'} 不得同哈希。
     Map m => {
@@ -727,7 +729,7 @@ final class ApprovalQueue {
             m['summary'] is String && (m['summary'] as String).length <= 4096 &&
             m['expiryMs'] is int && (m['expiryMs'] as int) > 0 &&
             (m['autoApproveAllowed'] == null || m['autoApproveAllowed'] is bool) &&
-            (m['source'] == null || (m['source'] is String && (m['source'] as String).trim().isNotEmpty))) {
+            (m['source'] == null || (m['source'] is String && (m['source'] as String).trim().isNotEmpty && (m['source'] as String).length <= 256))) {
           r = ApprovalRequest._restored(
             id: rawId,
             accountId: m['accountId'] as String,
@@ -911,8 +913,14 @@ final class ApprovalQueue {
   Future<bool> enqueue(ApprovalRequest r) {
     final run = _lock.then((_) async {
       if (!_loaded) await _loadAuditLocked(); // 先合并磁盘 pending/audit,不覆盖
-      if (r.id.isEmpty || r.accountId.isEmpty || r.toolId.isEmpty ||
-          r.summary.trim().isEmpty || r.expiryMs <= 0 || r.source.trim().isEmpty) {
+      // 形态严格:id/account/source 带首尾空白是冒充变体
+      // (与原 id 不同键可重放),超长字段不入队落盘。
+      if (r.id.isEmpty || r.id != r.id.trim() || r.id.length > 512 ||
+          r.accountId.isEmpty || r.accountId != r.accountId.trim() ||
+          r.accountId.length > 512 || r.toolId.isEmpty ||
+          r.summary.trim().isEmpty || r.summary.length > 4096 ||
+          r.expiryMs <= 0 || r.source.trim().isEmpty ||
+          r.source != r.source.trim() || r.source.length > 256) {
         return false;
       }
       // 损坏阻断期不入队:_persistPending 会重写 pending 键抹掉
@@ -976,6 +984,9 @@ final class ApprovalQueue {
     required bool approved,
     String source = '',
   }) async {
+    // 时钟下限:调用方回拨 nowMs 不得批准已过期请求。
+    final realNow = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs < realNow) nowMs = realNow;
     if (!_loaded) await _loadAuditLocked();
     // 审计 opt-in 但同意未开:不得无审计批准(fail-closed,不消费)。
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
@@ -1026,6 +1037,9 @@ final class ApprovalQueue {
   }
 
   Future<ApprovalOutcome> _tryAutoLocked(String id, {required int nowMs, String source = ''}) async {
+    // 时钟下限:回拨 nowMs 不得复活过期 auto 注册/过期请求。
+    final realNow = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs < realNow) nowMs = realNow;
     if (!_loaded) await _loadAuditLocked();
     if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
     if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
@@ -1307,8 +1321,9 @@ final class Outbox {
       _locked(() async {
         await _ensureLoaded();
         _requireUsable();
-        if (key.trim().isEmpty || key.length > 256 ||
-            targetId.trim().isEmpty || targetId.length > 512) {
+        if (key.trim().isEmpty || key != key.trim() || key.length > 256 ||
+            targetId.trim().isEmpty || targetId != targetId.trim() ||
+            targetId.length > 512) {
           throw ArgumentError('OUTBOX_KEY_INVALID');
         }
         final promptHash = sha256.convert(utf8.encode(prompt)).toString();
@@ -1360,6 +1375,10 @@ final class Outbox {
         if (e.state == OutboxState.accepted) return e;
         if (e.state == OutboxState.noReply) {
           throw StateError('OUTBOX_ACCEPTED_AFTER_NO_REPLY:$key');
+        }
+        // 未派发不得伪报已受理(与 markNoReply 前置同规)。
+        if (!e.dispatchStarted) {
+          throw StateError('OUTBOX_ACCEPTED_BEFORE_DISPATCH:$key');
         }
         return _mutate(() {
           final next = e.copyWith(
@@ -1631,7 +1650,9 @@ abstract final class Orchestrator {
                 reservation: t.reservation,
                 channel: t.member.kind == MemberKind.accountChannel ? ch : null,
               );
-        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: outbox != null ? 'accepted' : 'submitted', kind: null, cvmFallback: false);
+        // outcome 如实:outbox 态以落盘条目为准,accepted
+        // 落盘失败时是 pending,不冒充 accepted 成功。
+        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: outbox != null ? (outbox.entryOf('$outboxKeyPrefix:${t.id}')?.state.name ?? 'pending') : 'submitted', kind: null, cvmFallback: false);
       } catch (e) {
         final failCh = t.member.kind == MemberKind.accountChannel ? t.effectiveChannel : null;
         if (failCh != null) failedChannels.add(failCh);
@@ -1700,12 +1721,25 @@ abstract final class Orchestrator {
     } catch (_) {}
     if (e is! StateError) return false;
     final m = e.message;
-    return m.startsWith('EXECUTOR_NOT_REGISTERED') ||
-        m.startsWith('EXECUTOR_ON_ACCEPTED_UNSUPPORTED') ||
-        m.startsWith('PROVIDER_ON_ACCEPTED_UNSUPPORTED') ||
-        m.startsWith('DISPATCH_') ||
-        m.startsWith('RESERVATION_') ||
-        m.startsWith('HIVE_SEAT_');
+    // 精确已知派发前拒绝码:泛前缀(DISPATCH_*)可被已发送的
+    // 执行器冒充确知未发送,回 pending 重发即双发。
+    const known = [
+      'EXECUTOR_NOT_REGISTERED',
+      'EXECUTOR_ON_ACCEPTED_UNSUPPORTED',
+      'EXECUTOR_CHANNEL_MISMATCH',
+      'EXECUTOR_PROMPT_INVALID',
+      'PROVIDER_ON_ACCEPTED_UNSUPPORTED',
+      'DISPATCH_CHANNEL_REQUIRED',
+      'DISPATCH_RESERVATION_KIND_MISMATCH',
+      'DISPATCH_DUPLICATE_IN_FLIGHT',
+      'DISPATCH_CHANNEL_IN_FLIGHT',
+      'DISPATCH_STOP_ROUND',
+      'DISPATCH_QUOTA_SNAPSHOT_STALE',
+      'DISPATCH_CHANNEL_PLACEHOLDER_BUSY',
+      'RESERVATION_ACCOUNT_MISMATCH',
+      'HIVE_SEAT_NO_EXECUTOR',
+    ];
+    return known.any(m.startsWith);
   }
 
   static Future<void> _bestEffort(Future<void> Function() f) async {

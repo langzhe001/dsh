@@ -21,6 +21,10 @@
 // 未提交时许 DOM 回退(ChannelFlow.fallbackStep 精确 CVM 词界),
 // 其余失败只抛不降级重发。
 // 诚实标注:未真机联调,实验性;附件上传/媒体/额度/旁聊未接。
+// 期4b onAccepted:原生一轮整包返回事件行,Dart 无中途 ack
+// 回调;受理证据(POST 相位/部分文本/审批/结构错误)确认后
+// 返回回复/抛 submitted 前恰一次 await onAccepted 落盘,
+// 无证据(空结果/PRE/未知)不触发不冒充(同 Cue 迟记姿势)。
 import 'dart:async';
 import 'dart:convert';
 
@@ -28,7 +32,9 @@ import 'package:flutter/services.dart' show PlatformException;
 
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
-import '../registry/account_registry.dart' show MemberKind;
+import '../registry/account_registry.dart'
+    show ApprovalCapability, MemberKind, ProviderCapabilityDescriptor,
+        ProxyCapability, QuotaCapability;
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
@@ -283,6 +289,18 @@ bool isMuseApprovalEvent(String raw) {
 /// display_text/transcript 兜底并收尾,message.assistant 全文,
 /// message.user 跳过,审批 sentinel 只记录不上报批准。
 class MuseStreamAccumulator {
+  MuseStreamAccumulator({this.expectedNodeId = ''});
+
+  /// 本轮 node_id(fidelity A):原版以 message.user 匹配
+  /// node 后绑定 origin/execution,异轮事件整行丢弃;
+  /// 空=不绑定(直调累加器测试)。
+  final String expectedNodeId;
+  String? _originId;
+  String? _executionId;
+  final _ignoredExecutions = <String>{};
+  String _activityCode = '';
+  int _subagentCount = 0;
+  bool _sawBenignDone = false;
   String _text = '';
   String _bubble = '';
   bool finished = false;
@@ -531,6 +549,61 @@ class MuseStreamAccumulator {
         return;
       }
     }
+    // origin/execution 绑定(fidelity A,原版 process_muse_
+    // event_line):message.user 匹配本轮 node 才绑定;异轮
+    // execution 记忽略集,origin/execution 不符的 delta/
+    // assistant/done/审批/错误整行不采信。
+    String? metaStr(List<String> path) {
+      Object? cur = payload;
+      for (final k in path) {
+        if (cur is Map) {
+          cur = cur[k];
+        } else {
+          return null;
+        }
+      }
+      final s = cur is String ? cur.trim() : '';
+      return s.isEmpty ? null : s;
+    }
+
+    final evOrigin = metaStr(['chat_context', 'device_id']) ??
+        metaStr(['metadata', 'client_device_id']);
+    final evExecution =
+        metaStr(['metadata', 'root_message_execution_id']);
+    if (expectedNodeId.isNotEmpty) {
+      if (low == 'message_user') {
+        final candidates = <Object?>[
+          ev['node_id'], ev['client_node_id'], ev['request_id'],
+          ev['message_id'], ev['id'],
+          payload['node_id'], payload['client_node_id'],
+          payload['request_id'], payload['message_id'], payload['id'],
+          metaStr(['metadata', 'node_id']),
+          metaStr(['metadata', 'client_node_id']),
+        ];
+        if (candidates.any((c) => '$c'.trim() == expectedNodeId)) {
+          _executionId ??= evExecution;
+          _originId ??= evOrigin;
+        } else if (evExecution != null && evExecution != _executionId) {
+          _ignoredExecutions.add(evExecution);
+        }
+      }
+      if (evExecution != null &&
+          _ignoredExecutions.contains(evExecution)) {
+        return;
+      }
+      if ((_originId != null && evOrigin != null && _originId != evOrigin) ||
+          (_executionId != null &&
+              evExecution != null &&
+              _executionId != evExecution)) {
+        return;
+      }
+    }
+    // subagent lane(fidelity A):stream_lane/transcript_surface
+    // =subagent 的文本/done 不是根回复,原版只计活动/审批。
+    final isSubagentLane = [ev, payload].any((m) =>
+        '${m['stream_lane'] ?? ''}'.trim().toLowerCase() == 'subagent' ||
+        '${m['transcript_surface'] ?? ''}'.trim().toLowerCase() ==
+            'subagent');
     // 终态审批事件的 status=denied/expired 不是账号错误,不进结构分类。
     final lowStatus0 = _statusNorm(payload['status'] ?? payload['state'] ?? ev['status'] ?? ev['state']);
     final nameTokens = _normTokens(name).toSet();
@@ -778,8 +851,34 @@ class MuseStreamAccumulator {
     switch (low) {
       case 'message_user':
         return;
+      case 'agent_status':
+        // 活动跟踪(fidelity A):waiting/running_tool/子代理
+        // 未清时 message_done 不算终态;done 后 idle 才收尾。
+        _activityCode = _statusNorm(payload['activity_code'] ??
+            payload['status'] ??
+            payload['state'] ??
+            payload['phase'] ??
+            payload['activity'] ??
+            ev['activity_code']);
+        final cnt = payload['count'] ?? payload['subagent_count'];
+        _subagentCount = cnt is num ? cnt.toInt() : 0;
+        const idleCodes = {
+          '', 'idle', 'ready', 'done', 'completed', 'finished',
+          'stopped', 'available', 'standby', 'online', 'sleeping',
+          'waiting_for_user', 'waiting_input',
+        };
+        if (idleCodes.contains(_activityCode) &&
+            _subagentCount == 0 &&
+            _sawBenignDone) {
+          finished = true;
+        } else if (!idleCodes.contains(_activityCode) ||
+            _subagentCount > 0) {
+          finished = false;
+        }
       case 'delta_message_start' || 'message_start':
+        if (isSubagentLane) return;
         finished = false;
+        _sawBenignDone = false;
         // 完成气泡入指纹集(C7),重置后重放同气泡不双计。
         if (_bubble.trim().length >= 16) _seenBubbles.add(_bubble.trim());
         _bubble = '';
@@ -787,12 +886,15 @@ class MuseStreamAccumulator {
         _heldSeen = '';
         if (_text.trim().isNotEmpty && !_text.endsWith('\n')) _text += '\n\n';
       case 'delta_text_append' || 'text_append':
+        if (isSubagentLane) return;
         if (finished) finished = false; // done 后 append 重开,旧 finished 不掩盖截断
+        _sawBenignDone = false;
         final (chunk, badChunk) = _extractText(
             payload['text'] ?? payload['content'] ?? payload['delta'] ?? ev['text']);
         if (badChunk) malformedSentinel = true;
         _append(chunk);
       case 'message_assistant' || 'assistant_message':
+        if (isSubagentLane) return;
         final (t, badT) = _extractText(
             payload['text'] ?? payload['content'] ?? ev['text'] ?? ev['content']);
         if (badT) malformedSentinel = true;
@@ -818,6 +920,7 @@ class MuseStreamAccumulator {
           }
         }
       case 'delta_message_done' || 'message_done':
+        if (isSubagentLane) return;
         // 未补全扣住片是重放残片,done 时丢弃不入正文(C7)。
         _heldReplay = '';
         _heldSeen = '';
@@ -844,9 +947,85 @@ class MuseStreamAccumulator {
         const badStatus = {
           'failed', 'error', 'cancelled', 'canceled', 'incomplete',
           'truncated', 'timeout', 'aborted',
+          // 原版 muse_message_done_has_pending_work:运行中
+          // 状态不是终态。
+          'running', 'in_progress', 'waiting_for_subagents',
+          'waiting_subagent', 'running_tool', 'executing',
         };
-        finished = benignFinish.contains(finishReason) &&
-            !badStatus.contains(lowStatus0);
+        // pending work(fidelity A,原版同名判定):actions/
+        // 后台任务/未决 placeholders/transcript 未决 tool
+        // 任一存在,done 只是阶段完成不得冒充整轮终态。
+        bool pendingWork() {
+          final actions = payload['actions'] ?? ev['actions'];
+          if (actions is List && actions.isNotEmpty) return true;
+          final bg = payload['background_job_id'] ?? ev['background_job_id'];
+          if (bg is String && bg.trim().isNotEmpty) return true;
+          if (payload['is_background'] == true ||
+              ev['is_background'] == true) {
+            return true;
+          }
+          final placeholders =
+              payload['placeholders'] ?? ev['placeholders'];
+          if (placeholders is List &&
+              placeholders.any((ph) =>
+                  ph is Map &&
+                  (ph['resolved'] == false ||
+                      const {'pending', 'running', 'in_progress',
+                          'generating', 'loading'}
+                          .contains(_statusNorm(ph['status']))))) {
+            return true;
+          }
+          final transcript = payload['transcript'] ?? ev['transcript'];
+          final msgs = transcript is Map
+              ? transcript['messages']
+              : (transcript is List ? transcript : null);
+          if (msgs is List) {
+            for (final m in msgs.reversed) {
+              if (m is Map && '${m['role'] ?? ''}' == 'assistant') {
+                final parts = m['content'];
+                if (parts is List) {
+                  return parts.any((part) {
+                    if (part is! Map) return false;
+                    final ptype = '${part['type'] ?? ''}'.toLowerCase();
+                    final pstatus = _statusNorm(part['status']);
+                    if (const {'approval', 'permission',
+                        'egress_approval'}.contains(ptype)) {
+                      return true;
+                    }
+                    if (const {'tool_use', 'tool_call', 'sub_agent'}
+                        .contains(ptype)) {
+                      final hasResult = part['result'] != null;
+                      final terminal = const {
+                        'completed', 'done', 'succeeded', 'success',
+                        'failed', 'error', 'cancelled',
+                      }.contains(pstatus);
+                      return const {'running', 'pending', 'in_progress'}
+                              .contains(pstatus) ||
+                          (!hasResult && !terminal);
+                    }
+                    return false;
+                  });
+                }
+                break;
+              }
+            }
+          }
+          return false;
+        }
+
+        final waitingWork = _subagentCount > 0 ||
+            const {
+              'waiting_for_subagents', 'waiting_subagent',
+              'running_tool', 'executing', 'tool_use', 'tool_call',
+              'subagent_running',
+            }.contains(_activityCode);
+        final benignDone = benignFinish.contains(finishReason) &&
+            !badStatus.contains(lowStatus0) &&
+            !pendingWork();
+        finished = benignDone && !waitingWork;
+        // 等待子代理时 done 仍记已见良性终态:idle 后据此
+        // 收尾,不须服务端再发一次 done(fidelity A)。
+        _sawBenignDone = benignDone;
         if (_text.trim().isEmpty) {
           final (dt, badDt) = _extractText(payload['display_text'] ??
               payload['displayText'] ??
@@ -1050,12 +1229,25 @@ ChannelErrorKind? museApprovalJsonErrorKind(String? approvalJson) {
 }
 
 abstract final class MuseSender {
+  /// 能力描述符:期4b 受理证据接线已通(见 sendOnce);
+  /// registry 默认描述符 supportsOnAccepted 翻转归并行切片,
+  /// 翻转前 provider 面仍 fail-closed,不提前放行。
+  static const capability = ProviderCapabilityDescriptor(
+    channel: AccountChannel.muse,
+    approval: ApprovalCapability.none,
+    quota: QuotaCapability.manual,
+    proxy: ProxyCapability.bindableNotWired,
+    experimental: true,
+    supportsOnAccepted: true,
+  );
+
   /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
   static Future<String> sendOnce(
     AccountRecord account,
     String prompt, {
     required String nodeId,
     MuseTransport? transport,
+    OnAccepted? onAccepted,
   }) async {
     // 直调 sendOnce 同样守抗风控硬线,不因绕过 sendWithAntiBan
     // 选号而放行:渠道/verified/额度未知·过期·来源伪造·>=85/
@@ -1094,17 +1286,45 @@ abstract final class MuseSender {
         nodeId.runes.any((r) => r < 0x21 || r > 0x7E)) {
       throw refuse('Muse nodeId 畸形,拒绝发送');
     }
+    // 门 epoch 复查(期4b,同 Hark blocker3):生产 transport
+    // 与注入 transport 一律守门,无 Zone epoch 时捕获当前
+    // epoch,测试缝不得成为绕门路径;开关默认关零出站拒发。
+    final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+    bool gateFlipped() =>
+        !AccountChannelGate.allows(AccountChannel.muse) ||
+        AccountChannelGate.epoch != epoch0;
+    if (gateFlipped()) {
+      throw refuse('Muse 渠道门关闭/代际翻转,未提交拒发');
+    }
+    // onAccepted 恰一次;落盘失败中止上抛 submitted,不返回
+    // 回复冒充成功(受理不可逆,绝不重发)。
+    var acceptedFired = false;
+    Future<void> fireAccepted({String partialText = ''}) async {
+      if (onAccepted == null || acceptedFired) return;
+      acceptedFired = true;
+      try {
+        await onAccepted();
+      } catch (e) {
+        throw MuseSendException('Muse 已受理但 accepted 落盘失败,中止不重发: $e',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.unknown,
+            partialText: partialText);
+      }
+    }
     final t = transport ?? AccountProfileStoreBridge.museSend;
     final MuseNativeResult result;
     try {
       result = await t(account, prompt: prompt, nodeId: nodeId);
-    } on MuseSendException {
+    } on MuseSendException catch (e) {
+      if (e.outcome == TurnOutcome.submitted) {
+        await fireAccepted(partialText: e.partialText);
+      }
       rethrow;
     } catch (e) {
       final s = e is PlatformException
           ? '${e.code} ${e.message ?? ''}'
           : '$e';
-      final acc = MuseStreamAccumulator();
+      final acc = MuseStreamAccumulator(expectedNodeId: nodeId);
       if (e is PlatformException) {
         // details 变体:String 多行 / List 行 / Map{lines:[...]}。
         void feedDetails(Object? d, int depth) {
@@ -1178,6 +1398,10 @@ abstract final class MuseSender {
           : hasPre
               ? TurnOutcome.notSubmitted
               : TurnOutcome.unknown;
+      // POST/证据确认已提交才记受理;PRE/未知不触发。
+      if (phaseOutcome == TurnOutcome.submitted) {
+        await fireAccepted(partialText: partial);
+      }
       if (phaseNorm.contains('MUSE_NEEDS_AUTH') ||
           phaseNorm.contains('NEEDS_AUTH') ||
           phaseNorm.contains('NEEDS AUTH')) {
@@ -1204,7 +1428,7 @@ abstract final class MuseSender {
       throw MuseSendException('Muse 发送失败[$stage]: $s', outcome: outcome, kind: kind,
           partialText: partial, needsApproval: needsAp, approvalId: acc.approvalId);
     }
-    final acc = MuseStreamAccumulator();
+    final acc = MuseStreamAccumulator(expectedNodeId: nodeId);
     for (final line in result.lines) {
       acc.pushLine(line);
     }
@@ -1221,6 +1445,19 @@ abstract final class MuseSender {
     final approvalId = acc.approvalId ??
         (sentinelId != null && acc.decidedApprovalIds.contains(sentinelId) ? null : sentinelId);
     final sentinelKind = museApprovalJsonErrorKind(result.approvalJson);
+    // 受理证据确认:先落盘 accepted,再判哨兵/错误/终态/返回;
+    // 空结果无证据不触发(结局仍 submitted 不重发,同 Cue)。
+    if (acc.text.isNotEmpty ||
+        acc.finished ||
+        acc.structuredKind != null ||
+        acc.errorMsg != null ||
+        acc.approvalSignal ||
+        acc.hasPendingApproval ||
+        acc.malformedSentinel ||
+        sentinelKind != null ||
+        approvalId != null) {
+      await fireAccepted(partialText: acc.text);
+    }
     if (acc.malformedSentinel ||
         (museApprovalJsonMalformed(result.approvalJson) &&
             !(sentinelKind != null &&
@@ -1271,6 +1508,12 @@ abstract final class MuseSender {
     if (!acc.finished) {
       throw MuseSendException('Muse 流未终态(截断)', outcome: TurnOutcome.submitted, partialText: acc.text);
     }
+    // 在途门翻转:受理已先落盘(不可逆),回复按未知已提交
+    // 上抛停号,不当正常成功返回(同 Cue)。
+    if (gateFlipped()) {
+      throw MuseSendException('Muse 发送期间渠道门翻转,结果按未知已提交停号',
+          outcome: TurnOutcome.unknown, partialText: acc.text);
+    }
     return acc.text;
   }
 
@@ -1283,6 +1526,7 @@ abstract final class MuseSender {
     MuseTransport? transport,
     int? nowMs,
     AccountReservation? existingReservation,
+    OnAccepted? onAccepted,
   }) async {
     AccountChannelGate.require(AccountChannel.muse);
     // epoch 入口冻结:选号/markUsed/相位推进期间门翻转(关后重开
@@ -1360,7 +1604,7 @@ abstract final class MuseSender {
         throw MuseSendException('发送前渠道门翻转,未提交拒发',
             outcome: TurnOutcome.notSubmitted);
       }
-      final result = await runZoned(() => sendOnce(account, prompt, nodeId: nodeId, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
+      final result = await runZoned(() => sendOnce(account, prompt, nodeId: nodeId, transport: transport, onAccepted: onAccepted), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw MuseSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
@@ -1408,7 +1652,10 @@ void registerMuseExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
+        channel: AccountChannel.muse,
         send: (prompt, {reservation}) => MuseSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
+        sendWithAccepted: (prompt, {reservation, required onAccepted}) =>
+            MuseSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation, onAccepted: onAccepted),
       ),
     );
   }

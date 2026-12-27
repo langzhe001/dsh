@@ -13,6 +13,20 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  // gate setUp/tearDown:B7 sendOnce 直调守门,不靠他文件残留
+  // 开态(单跑本文件曾因门关误拒);每例开 muse,例后关门复位。
+  var gateEpoch = 264400;
+  setUp(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        master: true,
+        channels: const {AccountChannel.muse},
+        loaded: true,
+        epoch: ++gateEpoch));
+  });
+  tearDown(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        loaded: true, epoch: ++gateEpoch));
+  });
   CueStreamAccumulator acked({int start = 10000}) {
     final a =
         CueStreamAccumulator(expectedUserMsgId: 'u1', sendStartedMs: start);

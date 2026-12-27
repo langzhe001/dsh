@@ -88,6 +88,10 @@ void main() {
   });
 
   test('DOM sendOnce 正常/空回复 submitted 不重发', () async {
+    // sendOnce 直调同查门:先开 instinct 渠道门。
+    AccountChannelGate.rememberForTest(
+      const AccountChannelSwitches(master: true, channels: {AccountChannel.instinct}, loaded: true),
+    );
     final ok = await DomSender.sendOnce(
       _rec(AccountChannel.instinct),
       'hi',

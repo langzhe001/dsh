@@ -19,6 +19,7 @@ class AccountGateClosedException extends StateError {
 }
 
 class AccountChannelSwitches {
+  static const maxEpoch = 9007199254740990;
   const AccountChannelSwitches({
     this.master = false,
     this.channels = const {},
@@ -52,6 +53,18 @@ class AccountChannelSwitches {
         !nextChannels.containsAll(this.channels) ||
         nextOrigins.length != this.customOrigins.length ||
         !nextOrigins.containsAll(this.customOrigins);
+    // epoch 耗尽(上限)时翻转无法再递增代际:只许更关(关渠道/
+    // 撤销 origin),开/重开一律强制全关,防同 epoch 旧缓存复活。
+    final moreClosed =
+        (!nextMaster || this.master) &&
+        nextChannels.every(this.channels.contains) &&
+        nextOrigins.every(this.customOrigins.contains);
+    if (flipped && this.epoch >= maxEpoch && !moreClosed) {
+      return AccountChannelSwitches(
+        loaded: loaded ?? this.loaded,
+        epoch: this.epoch,
+      );
+    }
     return AccountChannelSwitches(
       master: nextMaster,
       channels: nextChannels,
@@ -60,9 +73,11 @@ class AccountChannelSwitches {
       // 代际单调:显式传小 epoch 也不得回退,防旧缓存复活。
       epoch: flipped
           ? (epoch == null || epoch <= this.epoch
-                ? (this.epoch >= 9007199254740990 ? this.epoch : this.epoch + 1)
-                : epoch)
-          : (epoch == null || epoch < this.epoch ? this.epoch : epoch),
+                ? (this.epoch >= maxEpoch ? this.epoch : this.epoch + 1)
+                : (epoch > maxEpoch ? maxEpoch : epoch))
+          : (epoch == null || epoch < this.epoch
+                ? this.epoch
+                : (epoch > maxEpoch ? maxEpoch : epoch)),
     );
   }
 }
@@ -92,7 +107,7 @@ bool isValidCustomOrigin(String? origin) {
       (uri.hasPort && (uri.port == 443 || uri.port < 1 || uri.port > 65535))) {
     return false;
   }
-  if (host.endsWith('.') || !host.contains('.')) return false;
+  if (host.endsWith('.') || !host.contains('.') || host.length > 253) return false;
   if (host == 'localhost' ||
       host.endsWith('.localhost') ||
       host.endsWith('.local') ||
@@ -103,6 +118,9 @@ bool isValidCustomOrigin(String? origin) {
       host.endsWith('.invalid') ||
       host.endsWith('.test') ||
       host.endsWith('.home.arpa') ||
+      host.endsWith('.arpa') ||
+      host.endsWith('.localdomain') ||
+      host.endsWith('.example') ||
       host.endsWith('.onion') ||
       host.endsWith('.alt') ||
       host.contains('xn--')) {
@@ -144,6 +162,14 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   static const _masterKey = 'account_agents_master';
   static const _epochKey = 'account_agents_epoch';
   static String _key(AccountChannel c) => 'account_agents_${c.name}';
+  // 关闭墓碑 epoch 递增封顶上限:超界写盘会被 _decode 判损坏
+  // 循环清盘;封顶后重开由 copyWith 上限守卫强制全关。
+  static int _closedEpoch(int a, [int b = 0, int c = 0]) {
+    final m = [a, b, c].reduce((x, y) => x > y ? x : y);
+    return m >= AccountChannelSwitches.maxEpoch
+        ? AccountChannelSwitches.maxEpoch
+        : m + 1;
+  }
   // 串行锁:并发 setMaster/setChannel 排队,防读-改-写互相覆盖。
   // 跨控制器实例单例锁:多实例读-改-写也串行。
   static Future<void> _lock = Future<void>.value();
@@ -175,7 +201,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         j['channels'] is! List ||
         j['epoch'] is! int ||
         (j['epoch'] as int) < 0 ||
-        (j['epoch'] as int) > 9007199254740990) {
+        (j['epoch'] as int) > AccountChannelSwitches.maxEpoch) {
       throw const FormatException('GATE_STATE_CORRUPT');
     }
     final names = j['channels'] as List;
@@ -229,7 +255,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         for (final k in legacyKeys) {
           await prefs.remove(k);
         }
-        final closed = AccountChannelSwitches(loaded: true, epoch: [legacyEpoch, state.epoch, AccountChannelGate._memory?.epoch ?? 0].reduce((a,b)=>a>b?a:b) + 1);
+        final closed = AccountChannelSwitches(loaded: true, epoch: _closedEpoch(legacyEpoch, state.epoch, AccountChannelGate._memory?.epoch ?? 0));
         if (!await prefs.setString(_stateKey, _encode(closed)) ||
             prefs.getString(_stateKey) != _encode(closed) ||
             legacyKeys.any(prefs.containsKey)) {
@@ -241,7 +267,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       }
       if (loaded == null) {
         final legacyEpochRaw = prefs.getInt(_epochKey);
-        if (legacyEpochRaw != null && (legacyEpochRaw < 0 || legacyEpochRaw > 9007199254740990)) {
+        if (legacyEpochRaw != null && (legacyEpochRaw < 0 || legacyEpochRaw > AccountChannelSwitches.maxEpoch)) {
           // 旧 epoch 畸形(负/超界):整态按损坏全关,不迁移开态。
           throw StateError('GATE_LEGACY_EPOCH_CORRUPT');
         }
@@ -254,7 +280,8 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
           loaded: true,
           epoch: prefs.getInt(_epochKey) ?? 0,
         );
-        if (!await prefs.setString(_stateKey, _encode(legacy))) {
+        if (!await prefs.setString(_stateKey, _encode(legacy)) ||
+            prefs.getString(_stateKey) != _encode(legacy)) {
           throw StateError('GATE_PERSIST_FAILED');
         }
         loaded = legacy;
@@ -272,28 +299,47 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         throw StateError('GATE_LEGACY_KEY_RESIDUAL');
       }
       // 双控制器:本实例态与全局记忆交集,过期开态不得覆盖已关。
-      final mem = AccountChannelGate._memory;
-      if (ref.mounted) {
-        state = mem == null
-            ? loaded
-            : AccountChannelSwitches(
-                master: loaded.master && mem.master,
-                channels: loaded.channels.intersection(mem.channels),
-                customOrigins: loaded.customOrigins.intersection(mem.customOrigins),
-                loaded: loaded.loaded && mem.loaded,
-                epoch: loaded.epoch > mem.epoch ? loaded.epoch : mem.epoch,
-              );
+      // 未加载记忆不算权威关闭,不交集不落盘。
+      final memRaw = AccountChannelGate._memory;
+      final mem = (memRaw?.loaded ?? false) ? memRaw : null;
+      final merged = mem == null
+          ? loaded
+          : AccountChannelSwitches(
+              master: loaded.master && mem.master,
+              channels: loaded.channels.intersection(mem.channels),
+              customOrigins: loaded.customOrigins.intersection(mem.customOrigins),
+              loaded: loaded.loaded && mem.loaded,
+              epoch: loaded.epoch > mem.epoch ? loaded.epoch : mem.epoch,
+            );
+      // 交集比磁盘更关/代际更高时必须落盘:只关内存不写盘,
+      // 重启会按磁盘旧开态复活(墓碑写失败后的二次加载同理)。
+      if (merged.master != loaded.master ||
+          merged.channels.length != loaded.channels.length ||
+          merged.customOrigins.length != loaded.customOrigins.length ||
+          merged.epoch != loaded.epoch) {
+        final enc = _encode(merged);
+        if (!await prefs.setString(_stateKey, enc) ||
+            prefs.getString(_stateKey) != enc) {
+          throw StateError('GATE_MERGED_PERSIST_FAILED');
+        }
       }
-      AccountChannelGate._remember(state, authoritative: true);
+      if (ref.mounted) state = merged;
+      AccountChannelGate._remember(merged, authoritative: true);
     } catch (_) {
       // 失败一律全关并写全关墓碑核实,磁盘开态不得重启复活。
-      final closed = AccountChannelSwitches(loaded: true, epoch: [state.epoch, AccountChannelGate._memory?.epoch ?? 0].reduce((a,b)=>a>b?a:b) + 1);
+      final closed = AccountChannelSwitches(loaded: true, epoch: _closedEpoch(state.epoch, AccountChannelGate._memory?.epoch ?? 0));
       try {
         final prefs = await SharedPreferences.getInstance();
         for (final k in legacyKeys) {
           await prefs.remove(k);
         }
-        await prefs.setString(_stateKey, _encode(closed));
+        final enc = _encode(closed);
+        if (!await prefs.setString(_stateKey, enc) ||
+            prefs.getString(_stateKey) != enc) {
+          // 墓碑写不进则删键:无键加载走旧键(已清)全关,
+          // 不留磁盘开态重启复活。
+          await prefs.remove(_stateKey);
+        }
       } catch (_) {}
       AccountChannelGate._remember(closed, authoritative: true);
       if (ref.mounted) state = closed;
@@ -313,7 +359,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       disk = _decode(prefs.getString(_stateKey));
     } catch (_) {
       // 磁盘损坏:写全关墓碑并抛错,绝不用过期内存开态继续供数。
-      final closed = AccountChannelSwitches(loaded: true, epoch: [state.epoch, AccountChannelGate._memory?.epoch ?? 0].reduce((a,b)=>a>b?a:b) + 1);
+      final closed = AccountChannelSwitches(loaded: true, epoch: _closedEpoch(state.epoch, AccountChannelGate._memory?.epoch ?? 0));
       try {
         await prefs.setString(_stateKey, _encode(closed));
       } catch (_) {}
@@ -321,7 +367,12 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       AccountChannelGate._remember(closed, authoritative: true);
       throw StateError('GATE_STATE_CORRUPT');
     }
-    final prev = disk == null
+    // 基态三方交集(本实例/磁盘/全局记忆):记忆已关(墓碑写
+    // 失败等)时不得按磁盘旧开态写回确认开态重启复活;
+    // epoch 取三方最大,新写代际不低于记忆代际。
+    final memRaw = AccountChannelGate._memory;
+    final mem = (memRaw?.loaded ?? false) ? memRaw : null;
+    var prev = disk == null
         ? state
         : AccountChannelSwitches(
             master: state.master && disk.master,
@@ -330,6 +381,15 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
             loaded: state.loaded && disk.loaded,
             epoch: state.epoch > disk.epoch ? state.epoch : disk.epoch,
           );
+    if (mem != null) {
+      prev = AccountChannelSwitches(
+        master: prev.master && mem.master,
+        channels: prev.channels.intersection(mem.channels),
+        customOrigins: prev.customOrigins.intersection(mem.customOrigins),
+        loaded: prev.loaded && mem.loaded,
+        epoch: prev.epoch > mem.epoch ? prev.epoch : mem.epoch,
+      );
+    }
     final target = next(prev);
     try {
       final unconfirmed = _encode(target, confirmed: false);
@@ -482,6 +542,12 @@ abstract final class AccountChannelGate {
   }
 
   static int get epoch => _memory?.epoch ?? 0;
+
+  /// 总开关面:无 AccountChannel 枚举位的渠道(api/cli)用此判总门;
+  /// 未加载/总关一律 false,逐渠道 opt-in 由其描述符 enabled 承担。
+  static bool get masterAllows =>
+      (_memory?.loaded ?? false) && (_memory?.master ?? false);
+
   static bool allows(AccountChannel channel) => _memory?.allows(channel) ?? false;
   static bool allowsCustomOrigin(String? origin) =>
       origin != null && allows(AccountChannel.custom) && (_memory?.customOrigins.contains(origin) ?? false);
@@ -495,10 +561,21 @@ abstract final class AccountChannelGate {
   }
 
   /// 缓存条目是否仍有效:epoch 变了(开关翻过)或门关着,缓存不供数。
-  static bool cacheUsable(AccountChannel channel, int entryEpoch) => allows(channel) && entryEpoch == epoch;
+  /// custom 须带 targetOrigin 逐 origin 复验:渠道开不等于该
+  /// 站点缓存可供数,origin 已撤销/未传一律不可用。
+  static bool cacheUsable(AccountChannel channel, int entryEpoch,
+          {String? targetOrigin}) =>
+      entryEpoch >= 0 &&
+      allows(channel) &&
+      entryEpoch == epoch &&
+      (channel != AccountChannel.custom || allowsCustomOrigin(targetOrigin));
   /// 发送捕获 epoch 后逐阶段复查:关门/翻转即停,不续下一阶段。
-  static void requireEpoch(AccountChannel channel, int capturedEpoch) {
-    if (!allows(channel) || epoch != capturedEpoch) throw AccountGateClosedException(channel);
+  /// custom 同 cacheUsable 须带 targetOrigin 复验。
+  static void requireEpoch(AccountChannel channel, int capturedEpoch,
+      {String? targetOrigin}) {
+    if (!cacheUsable(channel, capturedEpoch, targetOrigin: targetOrigin)) {
+      throw AccountGateClosedException(channel);
+    }
   }
 
   // ---- 期0/1 四处拦截定版(计划 §3/§7):请求/重定向/WebView 导航/
@@ -515,14 +592,20 @@ abstract final class AccountChannelGate {
   }) {
     if (!allows(channel)) return false;
     if (capturedEpoch != null && capturedEpoch != epoch) return false;
+    // 传了目标 origin 四处全验:request/backgroundPoll 带私网/
+    // 明文/畸形 origin 不得因拦截点不同放行。
+    if (targetOrigin != null && !isValidCustomOrigin(targetOrigin)) {
+      return false;
+    }
     if (channel == AccountChannel.custom) {
       return allowsCustomOrigin(targetOrigin);
     }
     if (point == GateInterceptionPoint.redirect ||
         point == GateInterceptionPoint.webviewNavigation) {
       // 重定向/导航必须携带可复验目标:null=无目标可验,拒绝
-      // (防调用方漏传 origin 绕过逐跳复验)。
-      if (targetOrigin == null || !isValidCustomOrigin(targetOrigin)) return false;
+      // (防调用方漏传 origin 绕过逐跳复验)。渠道认证域精确
+      // 白名单由 WebView 导航判定/原生逐跳执行,本层封私网明文。
+      if (targetOrigin == null) return false;
     }
     return true;
   }
@@ -540,8 +623,9 @@ abstract final class AccountChannelGate {
 
   /// 在途取消令牌:门关/代际翻转即取消(关开关取消在途)。
   /// 门本就关时返回已取消令牌,调用方不得先跑后查。
-  static GateCancellationToken trackInFlight(AccountChannel channel) =>
-      GateCancellationToken._(channel);
+  static GateCancellationToken trackInFlight(AccountChannel channel,
+          {String? targetOrigin}) =>
+      GateCancellationToken._(channel, targetOrigin: targetOrigin);
 }
 
 /// 四处拦截点(计划 §3 gate 行):新出站面必须归入其一并经 requireAt。
@@ -551,8 +635,13 @@ enum GateInterceptionPoint { request, redirect, webviewNavigation, backgroundPol
 /// (转关或代际变化,含关后重开)即取消。dispose 后不再监听,
 /// 已取消状态不回退。长任务逐阶段 throwIfCancelled 复查。
 class GateCancellationToken {
-  GateCancellationToken._(this.channel) : capturedEpoch = AccountChannelGate.epoch {
-    if (!AccountChannelGate.allows(channel)) {
+  GateCancellationToken._(this.channel, {this.targetOrigin})
+      : capturedEpoch = AccountChannelGate.epoch {
+    // custom 无 opt-in origin 创建即取消:渠道开不等于站点开,
+    // 不得先跑后查才发现 throwIfCancelled 恒抛。
+    if (!AccountChannelGate.allowsAt(
+        GateInterceptionPoint.request, channel,
+        targetOrigin: targetOrigin)) {
       _cancelled = true;
       _completer.complete();
       return;
@@ -560,6 +649,7 @@ class GateCancellationToken {
     AccountChannelGate.addFlipListener(_onFlip);
   }
   final AccountChannel channel;
+  final String? targetOrigin;
   final int capturedEpoch;
   bool _cancelled = false;
   bool _disposed = false;
@@ -568,10 +658,15 @@ class GateCancellationToken {
   bool get isCancelled => _cancelled;
   Future<void> get onCancel => _completer.future;
 
-  void _onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool stillAllowed) {
+  void _onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool _) {
     if (c != channel) return;
-    // 代际变或转关:旧代际在途一律取消,不因重开续跑。
-    if (newEpoch != capturedEpoch || !stillAllowed) cancel();
+    // 代际变或本渠道/本 origin 转关:旧代际在途一律取消,
+    // 不因重开续跑;custom 异 origin 撤销不误杀本 origin 在途。
+    if (newEpoch != capturedEpoch ||
+        !AccountChannelGate.allowsAt(GateInterceptionPoint.request, channel,
+            capturedEpoch: capturedEpoch, targetOrigin: targetOrigin)) {
+      cancel();
+    }
   }
 
   void cancel() {
@@ -586,6 +681,7 @@ class GateCancellationToken {
       GateInterceptionPoint.request,
       channel,
       capturedEpoch: capturedEpoch,
+      targetOrigin: targetOrigin,
     )) {
       cancel();
       throw AccountGateClosedException(channel);
@@ -603,11 +699,16 @@ class GateCancellationToken {
 /// 不建 timer(零轮询);运行中门翻转/转关立即停 timer,不等下一拍;
 /// 每拍执行前 requireAt 复查,上一拍未完跳过本拍防叠加。
 class AccountGatePoller {
-  AccountGatePoller(this.channel);
+  AccountGatePoller(this.channel, {this.targetOrigin});
   final AccountChannel channel;
+
+  /// custom 轮询须绑定 opt-in origin:无 origin 不启动,
+  /// 本 origin 撤销即停,异 origin 撤销不误停。
+  final String? targetOrigin;
   Timer? _timer;
   bool _tickRunning = false;
   int _ticks = 0;
+  int? _capturedEpoch;
 
   bool get isRunning => _timer?.isActive ?? false;
   int get ticks => _ticks;
@@ -615,10 +716,13 @@ class AccountGatePoller {
   bool start(Duration interval, FutureOr<void> Function() tick) {
     stop();
     if (interval <= Duration.zero) throw ArgumentError('POLL_INTERVAL_INVALID');
-    if (!AccountChannelGate.allowsAt(GateInterceptionPoint.backgroundPoll, channel)) {
+    if (!AccountChannelGate.allowsAt(GateInterceptionPoint.backgroundPoll,
+        channel,
+        targetOrigin: targetOrigin)) {
       return false;
     }
     final capturedEpoch = AccountChannelGate.epoch;
+    _capturedEpoch = capturedEpoch;
     AccountChannelGate.addFlipListener(_onFlip);
     _timer = Timer.periodic(interval, (_) async {
       if (_tickRunning) return;
@@ -626,6 +730,7 @@ class AccountGatePoller {
         GateInterceptionPoint.backgroundPoll,
         channel,
         capturedEpoch: capturedEpoch,
+        targetOrigin: targetOrigin,
       )) {
         stop();
         return;
@@ -643,13 +748,22 @@ class AccountGatePoller {
     return true;
   }
 
-  void _onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool stillAllowed) {
-    if (c == channel) stop();
+  void _onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool _) {
+    if (c != channel) return;
+    // 代际变/本渠道/本 origin 转关立即停 timer,不等下一拍;
+    // custom 异 origin 同 epoch 撤销不误停本 origin 轮询。
+    // 在途一拍无法取消 Future,tick 内须自查 token/epoch。
+    if (!AccountChannelGate.allowsAt(GateInterceptionPoint.backgroundPoll,
+        channel,
+        capturedEpoch: _capturedEpoch, targetOrigin: targetOrigin)) {
+      stop();
+    }
   }
 
   void stop() {
     _timer?.cancel();
     _timer = null;
+    _capturedEpoch = null;
     AccountChannelGate.removeFlipListener(_onFlip);
   }
 }

@@ -127,7 +127,10 @@ class CueStreamAccumulator {
           'inprogress' || 'processing' || 'queued' || 'streaming' ||
           'generating' || 'thinking' || 'working' || 'pending' =>
             t == 'pending' ? 'pending' : 'running',
-          'finished' || 'finish' || 'idle' || 'ready' => 'completed',
+          // fidelity A:原版 statusUpdate 终态只有 stopped/error;
+          // idle/ready 是等待态,不得冒充 completed 提前结算
+          // 部分文本。finished 保留显式完成词。
+          'finished' || 'finish' => 'completed',
           'timedout' || 'timeout' => 'error',
           _ => v.trim().toLowerCase(),
         };
@@ -1353,11 +1356,13 @@ class CueStreamAccumulator {
         final seqMark = ev['seq'] ?? ev['sequence'] ?? ev['index'] ??
             ev['offset'] ?? ev['chunkIndex'] ?? ev['deltaIndex'] ??
             deltaMap?['seq'] ?? deltaMap?['offset'];
+        // fidelity A:原版只按 delta id 去重;无 id/seq 标记的
+        // 同 ts 同文合法重复 chunk 不得按 ts|chunk 误杀截断。
         final dedupKey = deltaId.isNotEmpty
             ? '$target|id|$deltaId'
             : seqMark != null
                 ? '$target|seq|$seqMark'
-                : (ts != null ? '$target|$ts|$chunk' : '');
+                : '';
         if (dedupKey.isNotEmpty && !_seenDeltas.add(dedupKey)) return;
         seenRunning = true;
         if (!_terminalSuccess) settled = false; // settled 后宽限收 delta 不 unset
@@ -1472,6 +1477,18 @@ abstract final class CueSender {
     int? nowMs,
     OnAccepted? onAccepted,
   }) async {
+    if (account.channel != AccountChannel.cue) {
+      throw CueSendException('Cue 渠道账号不匹配,拒绝发送',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.protocolChanged);
+    }
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw CueSendException('Cue prompt 为空或超长,拒绝发送',
+          outcome: TurnOutcome.notSubmitted);
+    }
+    if (account.proxyConfigured) {
+      throw CueSendException('代理尚未接线:拒绝直连发送防出口泄漏',
+          outcome: TurnOutcome.notSubmitted);
+    }
     ChannelFlow.requireVerifiedSend(account);
     // 门 epoch 复查:生产 transport 与 sendWithAntiBan 注入的
     // Zone epoch 两路都查(同 Hark);注入 transport 直调是
@@ -1507,7 +1524,12 @@ abstract final class CueSender {
     final CueNativeResult result;
     try {
       result = await t(account, prompt: prompt, msgId: msgId, sentAtMs: sentAtMs);
-    } on CueSendException {
+    } on CueSendException catch (e) {
+      // transport 自报 submitted 是受理证据:先恰一次落盘
+      // accepted 再上抛,不留零触发窗口。
+      if (e.outcome == TurnOutcome.submitted) {
+        await fireAccepted(partialText: e.partialText);
+      }
       rethrow;
     } catch (e) {
       // 原生错误码带阶段前缀:PRE_=提交前,POST_=已提交,其余未知。
@@ -1590,6 +1612,9 @@ abstract final class CueSender {
         kind: ChannelFlow.classifyNativeError(acc.errorMsg ?? ''),
       );
     }
+    // 成功文本本身是受理证据:无 ack 也须在返回/门翻转上抛
+    // 前恰一次落盘 accepted,不以零触发冒充幂等成功。
+    await fireAccepted(partialText: text);
     // 在途门翻转:受理已先落盘(不可逆),回复按未知已提交
     // 上抛停号,不当正常成功返回(同 sendWithAntiBan 既有判)。
     if (gateFlipped()) {
@@ -1706,6 +1731,7 @@ void registerCueExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
+        channel: AccountChannel.cue,
         send: (prompt, {reservation}) => CueSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
         sendWithAccepted: (prompt, {reservation, required onAccepted}) =>
             CueSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation, onAccepted: onAccepted),

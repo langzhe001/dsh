@@ -157,13 +157,20 @@ void main() {
     _gate(open: false);
   });
 
-  test('capability: only hark/cue declare supportsOnAccepted', () {
-    expect(defaultCapabilityDescriptors[AccountChannel.hark]!.supportsOnAccepted, isTrue);
-    expect(defaultCapabilityDescriptors[AccountChannel.cue]!.supportsOnAccepted, isTrue);
+  test('capability: only hark/cue/muse/xiaodou declare supportsOnAccepted',
+      () {
+    // 期4b/4d 接线后 muse/xiaodou 同声明;dot 协议未接线恒 false。
+    const declared = {
+      AccountChannel.hark,
+      AccountChannel.cue,
+      AccountChannel.muse,
+      AccountChannel.xiaodou,
+    };
     expect(HarkSender.capability.supportsOnAccepted, isTrue);
     for (final c in AccountChannel.values) {
-      if (c == AccountChannel.hark || c == AccountChannel.cue) continue;
-      expect(defaultCapabilityDescriptors[c]!.supportsOnAccepted, isFalse, reason: '$c');
+      expect(defaultCapabilityDescriptors[c]!.supportsOnAccepted,
+          declared.contains(c),
+          reason: '$c');
     }
   });
 
@@ -356,36 +363,41 @@ void main() {
       // 门关默认:先门拒,不暴露未实现判定。
       await expectLater(
         AccountProviderRegistry.sendWithAccepted(
-            AccountChannel.xiaodou, 'x1', 'hi',
+            AccountChannel.instinct, 'x1', 'hi',
             onAccepted: () async => fired++),
         throwsA(isA<AccountGateClosedException>()),
       );
-      _gate(open: true, channels: const {AccountChannel.xiaodou});
+      _gate(open: true, channels: const {AccountChannel.instinct});
       await expectLater(
         AccountProviderRegistry.sendWithAccepted(
-            AccountChannel.xiaodou, 'x1', 'hi',
+            AccountChannel.instinct, 'x1', 'hi',
             onAccepted: () async => fired++),
         throwsA(isA<StateError>().having((e) => e.message, 'm',
-            'PROVIDER_ON_ACCEPTED_UNSUPPORTED:xiaodou')),
+            'PROVIDER_ON_ACCEPTED_UNSUPPORTED:instinct')),
       );
       expect(fired, 0);
-      // 伪造描述符声明支持也不放行未接线渠道(硬白名单)。
+      // 伪造描述符声明支持:注册期能力天花板直接拒绝
+      // (PROVIDER_CAPABILITY_EXCEEDS_DEFAULT),不待派发。
       final store = await _store();
-      AccountProviderRegistry.register(StoreAccountChannelProvider(
-        AccountChannel.muse,
-        store,
-        capability: const ProviderCapabilityDescriptor(
-          channel: AccountChannel.muse,
-          supportsOnAccepted: true,
-        ),
-      ));
-      _gate(open: true, channels: const {AccountChannel.muse});
+      expect(
+        () => AccountProviderRegistry.register(StoreAccountChannelProvider(
+          AccountChannel.grok,
+          store,
+          capability: const ProviderCapabilityDescriptor(
+            channel: AccountChannel.grok,
+            supportsOnAccepted: true,
+          ),
+        )),
+        throwsA(isA<ArgumentError>().having((e) => e.message, 'm',
+            'PROVIDER_CAPABILITY_EXCEEDS_DEFAULT')),
+      );
+      _gate(open: true, channels: const {AccountChannel.grok});
       await expectLater(
         AccountProviderRegistry.sendWithAccepted(
-            AccountChannel.muse, 'm1', 'hi',
+            AccountChannel.grok, 'm1', 'hi',
             onAccepted: () async => fired++),
         throwsA(isA<StateError>().having((e) => e.message, 'm',
-            'PROVIDER_ON_ACCEPTED_UNSUPPORTED:muse')),
+            'PROVIDER_ON_ACCEPTED_UNSUPPORTED:grok')),
       );
       expect(fired, 0);
     });
@@ -546,8 +558,7 @@ void main() {
       expect(fake.posts, 1);
     });
 
-    test('cue accepted via ack; same key zero resend; double-fire guarded',
-        () async {
+    test('cue accepted via ack; same key zero resend', () async {
       _gate(open: true, channels: const {AccountChannel.cue});
       var transportCalls = 0;
       register(MemberExecutor(
@@ -557,10 +568,9 @@ void main() {
         sendWithAccepted: (p, {reservation, required onAccepted}) =>
             CueSender.sendOnce(_acct('c4a-ob', AccountChannel.cue), p,
                 transport: _cueHappy(onCall: () => transportCalls++),
-                onAccepted: () async {
-                  await onAccepted();
-                  await onAccepted(); // 渠道重复触发须被守卫吸收
-                }),
+                // 重复触发守卫已移执行器层且抛错(phase06c 锁),
+                // 此处只验 ack 落盘 + 同 key 零重发。
+                onAccepted: onAccepted),
       ));
       final r1 = await Orchestrator.dispatchOnce(
           outbox: outbox,

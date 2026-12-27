@@ -105,6 +105,12 @@ class _Msg {
   // tool/function/developer/user 即永久封堵,assistant 标注
   // 不洗白扩展冒充。
   bool roleBlocked = false;
+  // 原版 jobStatus/error/userInputRequest(fidelity A):active
+  // 状态阻止收尾,failed/error 与待授权是终态信号,不得只看
+  // isStreaming 把失败/待批的部分文本当成功回复。
+  String jobStatus = '';
+  String errorText = '';
+  bool approvalPending = false;
 }
 
 /// 占位合并:base 与先到 pending 按最大重叠拼接,不重复不丢字。
@@ -167,7 +173,8 @@ abstract final class HarkSender {
     AccountRecord account,
     String prompt, {
     HarkTransport? transport,
-    Duration pollDeadline = const Duration(seconds: 120),
+    // 原版 poll_hark_reply 硬截止 240s(fidelity A 对齐)。
+    Duration pollDeadline = const Duration(seconds: 240),
     Duration pollInterval = const Duration(milliseconds: 450),
     OnAccepted? onAccepted,
   }) async {
@@ -188,6 +195,9 @@ abstract final class HarkSender {
     }
     if (account.proxyConfigured) {
       throw refuse('代理尚未接线:拒绝直连发送防出口泄漏', ChannelErrorKind.unknown);
+    }
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw refuse('Hark prompt 为空或超长,拒绝发送', ChannelErrorKind.unknown);
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (account.quotaUsedPercent == null ||
@@ -327,8 +337,10 @@ abstract final class HarkSender {
     // 受理确认点:先落盘 accepted 再轮询;门在此期间翻转也
     // 先记受理(本地落盘非出站),轮询首轮 gateStep 即停出站。
     await fireAccepted();
-    // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮。
-    final deadline = DateTime.now().add(pollDeadline);
+    // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮
+    // (原版:<=80 字且 15s 内的早期短回复须稳定 7 轮)。
+    final pollStartedAt = DateTime.now();
+    final deadline = pollStartedAt.add(pollDeadline);
     var settled = 0;
     var lastText = '';
     var maxText = '';
@@ -346,10 +358,34 @@ abstract final class HarkSender {
               partialText: e.partialText.isNotEmpty ? e.partialText : _partialText(messages, beforeIds, responseId, beforeText, prompt));
         }
       }
-      final (text, streaming) = _replyInfo(messages, beforeIds, beforeText, responseId, prompt);
-      // 稳定终态:终态/未知标记稳定 3 轮;streaming=true 标记卡死时
-      // 文本稳定 6 轮也收尾,不等到超时把完整回复降 partial。
-      final needStable = streaming == false ? 3 : 12; // 流式/未知标记稳定截断不冒充完整,须更长稳定窗
+      // jobStatus/error/待授权终态(fidelity A,原版 evaluate):
+      // 新 assistant 失败/待批即 submitted 上抛带部分文本,
+      // 不把部分文本稳定凑轮冒充成功;基线已有记录不触发。
+      final term = _terminalSignal(messages, beforeIds);
+      if (term != null) {
+        throw HarkSendException(term.$2,
+            outcome: TurnOutcome.submitted,
+            kind: term.$1,
+            partialText: _partialText(
+                messages, beforeIds, responseId, beforeText, prompt));
+      }
+      final (text, streaming, jobStatus) =
+          _replyInfo(messages, beforeIds, beforeText, responseId, prompt);
+      // 稳定终态:终态标记稳定 3 轮(早期短回复 7 轮,原版);
+      // jobStatus active(running/pending/...)阻止收尾,原版
+      // any_active 不 Complete;流式/未知标记须更长稳定窗。
+      final activeJob = const {
+        'running', 'pending', 'queued', 'generating', 'searching',
+        'processing',
+      }.contains(jobStatus);
+      final earlyShort = text.length <= 80 &&
+          DateTime.now().difference(pollStartedAt) <
+              const Duration(seconds: 15);
+      final needStable = activeJob
+          ? 1 << 30
+          : streaming == false
+              ? (earlyShort ? 7 : 3)
+              : 12;
       // 空截/回截单调:文本曾达 max 后变空或回截为其前缀,
       // 不凑稳定不认截断版完整,max 保留作 partial 证据。
       final truncated = maxText.isNotEmpty &&
@@ -362,7 +398,16 @@ abstract final class HarkSender {
       } else if (text.isNotEmpty && text == lastText) {
         // streaming 标记翻转重置稳定计数,不跨状态凑轮。
         if (streaming != lastStreaming) settled = 0;
-        if (++settled >= needStable) return text;
+        if (++settled >= needStable) {
+          // 轮询 await 期间门翻转:返回前复查,不以新代际认领。
+          try {
+            AccountChannelGate.requireEpoch(AccountChannel.hark, epoch0);
+          } on AccountGateClosedException {
+            throw HarkSendException('Hark 发送期间渠道门翻转',
+                outcome: TurnOutcome.unknown, partialText: text);
+          }
+          return text;
+        }
       } else {
         settled = 0;
         lastText = text;
@@ -377,8 +422,11 @@ abstract final class HarkSender {
   static Future<(int, String)> _get(HarkTransport t, AccountRecord a, String path, Map<String, String> query) async {
     try {
       return await t(a, method: 'GET', path: path, query: query);
-    } on HarkSendException {
-      rethrow;
+    } on HarkSendException catch (e) {
+      // GET 相位未提交:transport 自报 submitted/unknown 不得
+      // 冒充已提交三态外泄(轮询相位由 _poll 按 submitted 归一)。
+      throw HarkSendException(e.message,
+          outcome: TurnOutcome.notSubmitted, kind: e.kind);
     } on AccountGateClosedException {
       throw HarkSendException('Hark 渠道门关闭', outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.unknown);
     } catch (e) {
@@ -457,7 +505,11 @@ abstract final class HarkSender {
       if (submitted) throw HarkSendException('Hark 轮询 2xx 非 JSON', outcome: TurnOutcome.submitted, kind: ChannelErrorKind.protocolChanged);
       return false;
     }
-    final pollErr = ChannelFlow.structuredErrorKind(decoded);
+    // 只查信封层错误:frames 内消息级 jobStatus/error 是
+    // _terminalSignal 的终态信号(带 partial 上抛),深扫整包
+    // 会在应用帧前抛错丢 partial(fidelity A)。
+    final pollErr = ChannelFlow.structuredErrorKind(
+        {...decoded}..remove('frames'));
     if (pollErr != null) {
       throw HarkSendException('Hark 轮询错误体',
           outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted, kind: pollErr);
@@ -471,11 +523,17 @@ abstract final class HarkSender {
       if (v == null) return false;
       // frame 严格:未知 type/结构错误不算基线成功。
       final type = v['type'];
-      if (type == 'error' || ChannelFlow.structuredErrorKind(v) != null) {
-        // 帧级结构化错误统一停号,不当畸形帧吞成 network。
+      // 帧信封层结构化错误统一停号,不当畸形帧吞成 network;
+      // data/patches 内消息级 error 交 _terminalSignal 带
+      // partial 上抛,不在此深扫误杀。
+      final frameErr = type == 'error'
+          ? ChannelFlow.structuredErrorKind(v)
+          : ChannelFlow.structuredErrorKind(
+              {...v}..remove('data')..remove('patches'));
+      if (type == 'error' || frameErr != null) {
         throw HarkSendException('Hark 帧错误体',
             outcome: submitted ? TurnOutcome.submitted : TurnOutcome.notSubmitted,
-            kind: ChannelFlow.structuredErrorKind(v) ?? ChannelErrorKind.protocolChanged);
+            kind: frameErr ?? ChannelErrorKind.protocolChanged);
       }
       if (type == 'snapshot') {
         final data = v['data'] is Map ? (v['data'] as Map).cast<String, dynamic>() : v;
@@ -509,12 +567,23 @@ abstract final class HarkSender {
           // snapshot 注),良性畸形仍整帧拒绝。
           final patchBlocked =
               _blockedRoleOf(p.cast<String, dynamic>()) != null;
+          // panel/tool_use 是原版已知 op(fidelity A):承载
+          // userInputRequest 待授权,不得整帧拒绝拖到超时。
           if (op != 'entry_add' && op != 'message_add' && op != 'message_update' &&
+              op != 'panel_add' && op != 'panel_update' &&
+              op != 'tool_use_add' && op != 'tool_use_update' &&
               !patchBlocked) return false;
-          final pid = (p['id'] ?? p['messageId'] ?? (p['value'] is Map ? (p['value'] as Map)['id'] : null) ??
+          final pid = (p['id'] ?? p['messageId'] ?? p['requestId'] ??
+                  p['dispatchId'] ??
+                  (p['value'] is Map ? (p['value'] as Map)['id'] : null) ??
                   (p['fields'] is Map ? (p['fields'] as Map)['id'] : null))
               ?.toString().trim() ?? '';
-          if (pid.isEmpty) return false;
+          // panel/tool op 可只带 userInputRequest 无 patch id。
+          if (pid.isEmpty &&
+              op != 'panel_add' && op != 'panel_update' &&
+              op != 'tool_use_add' && op != 'tool_use_update') {
+            return false;
+          }
           final fields = p['fields'];
           if (fields != null && fields is! Map && !patchBlocked) return false;
           final f = fields is Map ? fields : p;
@@ -556,12 +625,19 @@ abstract final class HarkSender {
         // 合并扫描,不因拆单元丢弃。
         final envelope = {...data}..remove('messages');
         if (msgs is List) {
+          if (msgs.isEmpty) {
+            // 空消息表仍保留信封单元:windows/asks 待授权不丢。
+            units.add({'type': 'snapshot', 'data': {...envelope, 'messages': const []}});
+          }
           for (final m in msgs) {
             if (m is Map) {
               units.add({'type': 'snapshot', 'data': {...envelope, 'messages': [m]}});
             }
           }
         } else if (msgs is Map) {
+          if (msgs.isEmpty) {
+            units.add({'type': 'snapshot', 'data': {...envelope, 'messages': const []}});
+          }
           for (final e in msgs.entries) {
             // map 形归一为 list 形单消息单元(空 id 填 key),
             // 与 list 形同消息同指纹,不因容器形状双应用。
@@ -639,6 +715,95 @@ abstract final class HarkSender {
     return out.toString();
   }
 
+  // 原版 extract_hark_pending_approval 精简:未决
+  // userInputRequest(无 userInputResolution、状态非终态)
+  // 的 requestId;审批面未接,只上报待人工不自动批准。
+  static String? _approvalRequestId(Object? node, [int depth = 0]) {
+    if (depth > 8) return null;
+    if (node is Map) {
+      final status = '${node['status'] ?? ''}'.trim().toLowerCase();
+      final terminal = const {
+        'completed', 'cancelled', 'failed', 'resolved', 'approved',
+        'denied',
+      }.contains(status);
+      if (!terminal && node['userInputResolution'] == null) {
+        final req = node['userInputRequest'];
+        if (req is Map) {
+          final rid = '${req['requestId'] ?? req['id'] ?? ''}'.trim();
+          if (rid.isNotEmpty) return rid;
+        }
+      }
+      for (final v in node.values) {
+        final found = _approvalRequestId(v, depth + 1);
+        if (found != null) return found;
+      }
+    } else if (node is List) {
+      for (final v in node) {
+        final found = _approvalRequestId(v, depth + 1);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  static void _noteApproval(Map<String, _Msg> messages, Object? node) {
+    final rid = _approvalRequestId(node);
+    if (rid == null) return;
+    final id = 'hark-approval-$rid';
+    final rec = messages.putIfAbsent(
+        id, () => _Msg('assistant', '', false));
+    rec.jobStatus = 'requires_approval';
+    rec.approvalPending = true;
+  }
+
+  // jobStatus/error/待授权落到消息记录(原版 upsert/update 同步)。
+  static void _applyJobFields(_Msg msg, Map<String, dynamic> m) {
+    final js = m['jobStatus'];
+    if (js is String && js.trim().isNotEmpty) {
+      msg.jobStatus = js.trim().toLowerCase();
+    }
+    final err = m['error'];
+    if (err is String && err.trim().isNotEmpty) {
+      msg.errorText = err.trim();
+    } else if (err is Map && err.isNotEmpty) {
+      msg.errorText = '${err['message'] ?? err['code'] ?? 'error'}';
+    }
+    if (_approvalRequestId(m) != null) msg.approvalPending = true;
+  }
+
+  // 新 assistant 终态信号:待授权 > failed/error/cancelled。
+  static (ChannelErrorKind, String)? _terminalSignal(
+      Map<String, _Msg> messages, Set<String> beforeIds) {
+    for (final e in messages.entries) {
+      if (beforeIds.contains(e.key) || e.value.roleBlocked) continue;
+      if (_normRole(e.value.role) != 'assistant') continue;
+      final js = e.value.jobStatus;
+      if (e.value.approvalPending ||
+          const {
+            'waiting_approval', 'requires_action', 'pending_approval',
+            'awaiting_confirmation', 'waiting_confirmation',
+            'approval_required', 'needs_approval', 'requires_approval',
+          }.contains(js)) {
+        return (
+          ChannelErrorKind.unknown,
+          'Hark 当前操作需要授权或交互确认,请切回网页端处理(已提交,不重发)'
+        );
+      }
+      if (const {'failed', 'error', 'cancelled'}.contains(js) ||
+          e.value.errorText.isNotEmpty) {
+        final detail = e.value.errorText.isNotEmpty
+            ? e.value.errorText
+            : 'Hark 任务状态异常: $js';
+        var kind = ChannelFlow.classifyNativeError(detail);
+        if (kind == ChannelErrorKind.network) {
+          kind = ChannelErrorKind.unknown;
+        }
+        return (kind, detail);
+      }
+    }
+    return null;
+  }
+
   static void _upsert(Map<String, _Msg> messages, String? id, Map<String, dynamic> m, {bool baseSeen = false}) {
     final rawId = m['id']?.toString().trim() ?? '';
     final mid = rawId.isNotEmpty ? rawId : (id ?? '').trim(); // 空 id 复用 key/patch id
@@ -670,10 +835,12 @@ abstract final class HarkSender {
         prev.content = incoming;
       }
       prev.placeholder = false;
+      _applyJobFields(prev, m);
       return;
     }
     if (prev != null && prev.placeholder && incoming.isEmpty && !baseSeen) {
       if (roleIn.isNotEmpty) prev.role = roleIn;
+      _applyJobFields(prev, m);
       return;
     }
     if (prev != null && prev.placeholder && incoming.isEmpty && baseSeen) {
@@ -688,6 +855,7 @@ abstract final class HarkSender {
         prev.streaming = m['isStreaming'] as bool;
         if (prev.streaming == false && prev.content.trim().isNotEmpty) prev.isFinal = true;
       }
+      _applyJobFields(prev, m);
       return;
     }
     var content = incoming;
@@ -716,6 +884,10 @@ abstract final class HarkSender {
     if (msg.streaming == false && msg.content.trim().isNotEmpty) msg.isFinal = true;
     msg.deltaOrigin = prev?.deltaOrigin ?? false;
     msg.roleBlocked = (prev?.roleBlocked ?? false) || blockedIn != null;
+    msg.jobStatus = prev?.jobStatus ?? '';
+    msg.errorText = prev?.errorText ?? '';
+    msg.approvalPending = prev?.approvalPending ?? false;
+    _applyJobFields(msg, m);
     // pending 已合并进 content;占位在 base 到达后解除。
     messages[mid] = msg;
   }
@@ -759,6 +931,9 @@ abstract final class HarkSender {
             if (e.value is Map) upsertSnap(e.key.toString(), (e.value as Map).cast<String, dynamic>());
           }
         }
+        // 原版 snapshot windows/asks 承载待授权请求。
+        _noteApproval(messages, data['windows']);
+        _noteApproval(messages, data['asks']);
       case 'patches':
         final patches = frame['data'] is List ? frame['data'] as List : (frame['patches'] as List? ?? const []);
         for (final p in patches) {
@@ -770,8 +945,21 @@ abstract final class HarkSender {
           final envelopeBlocked = _blockedRoleOf(patch);
           switch (patch['op']) {
             case 'entry_add' || 'message_add':
+              _noteApproval(messages, patch);
               final v = patch['value'] ?? patch['message'];
-              if (v is Map) {
+              final entryKind = '${patch['entry'] ?? 'message'}'.toLowerCase();
+              if (entryKind != 'message' &&
+                  const ['approval', 'permission', 'confirm', 'consent',
+                      'authorize'].any(entryKind.contains)) {
+                // 原版:非 message 的授权类 entry 即待授权信号。
+                final aid = (id != null && id.isNotEmpty)
+                    ? id
+                    : 'hark-approval-prompt';
+                final rec = messages.putIfAbsent(
+                    aid, () => _Msg('assistant', '', false));
+                rec.jobStatus = 'requires_approval';
+                rec.approvalPending = true;
+              } else if (v is Map) {
                 _upsert(messages, id, v.cast<String, dynamic>(), baseSeen: true);
               }
               // patch id 缺失/与 value.id 不符同样双墓碑;
@@ -830,6 +1018,7 @@ abstract final class HarkSender {
                     _normRole('${fields['role'] ?? ''}') != 'user') {
                   existing.content = fc;
                 }
+                _applyJobFields(existing, fields);
               } else if (existing != null) {
                 final c = [fields['content'], fields['text'], fields['message']].whereType<String>().where((e) => e.isNotEmpty).firstOrNull;
                 if (c is String && c.isNotEmpty) {
@@ -881,6 +1070,32 @@ abstract final class HarkSender {
                     existing.isFinal = true;
                   }
                 }
+                _applyJobFields(existing, fields);
+              }
+            case 'panel_add' || 'panel_update' ||
+                'tool_use_add' || 'tool_use_update':
+              // 原版:panel/tool op 只承载待授权提取/已决清理;
+              // 已决(status 终态或带 resolution)清待批标记。
+              final fields = patch['fields'] is Map
+                  ? (patch['fields'] as Map).cast<String, dynamic>()
+                  : patch;
+              final resolved = fields['userInputResolution'] != null ||
+                  patch['userInputResolution'] != null ||
+                  const {'resolved', 'approved', 'denied', 'cancelled',
+                      'completed'}.contains(
+                      '${fields['status'] ?? patch['status'] ?? ''}'
+                          .trim().toLowerCase());
+              if (resolved) {
+                for (final rec in messages.values) {
+                  if (rec.approvalPending) {
+                    rec.approvalPending = false;
+                    if (rec.jobStatus == 'requires_approval') {
+                      rec.jobStatus = '';
+                    }
+                  }
+                }
+              } else {
+                _noteApproval(messages, patch);
               }
             default:
               // 未知 op 未知形状:封堵信封墓碑全部候选 id,
@@ -1227,7 +1442,7 @@ abstract final class HarkSender {
 
   /// 回复候选+streaming 三态:文本先回,终态判定由调用方按稳定
   /// 轮数做(streaming=true 卡死稳定 6 轮、false/未知稳定 3 轮)。
-  static (String, bool?) _replyInfo(
+  static (String, bool?, String) _replyInfo(
     Map<String, _Msg> messages,
     Set<String> beforeIds,
     Map<String, String> beforeText,
@@ -1244,14 +1459,14 @@ abstract final class HarkSender {
         !_isEcho(direct.content, prompt) &&
         (!direct.placeholder || direct.isFinal ||
             _normRole(direct.role) == 'assistant')) {
-      return (direct.content.trim(), direct.streaming);
+      return (direct.content.trim(), direct.streaming, direct.jobStatus);
     }
     // direct 占位未终态不独占(服务器另赋 id 时非直终态可认,
     // 空占位不挡不致死);非直冒充靠下方先见序门约束。
     // 候选按首见序:先见流式候选不被后到终态候选抢占(他端
     // 终态冒充),后到终态仅在延伸先见文本时接替;不取最长。
-    (String, bool?)? finalCandidate;
-    (String, bool?)? streamingCandidate;
+    (String, bool?, String)? finalCandidate;
+    (String, bool?, String)? streamingCandidate;
     var finalIdx = 1 << 30, streamingIdx = 1 << 30, idx = 0;
     for (final e in messages.entries) {
       idx++;
@@ -1271,7 +1486,7 @@ abstract final class HarkSender {
               ((m.placeholder || m.deltaOrigin) &&
                   _normRole(m.role).isEmpty));
       if (!eligible) continue;
-      final cand = (m.content.trim(), m.streaming);
+      final cand = (m.content.trim(), m.streaming, m.jobStatus);
       if (m.streaming == false) {
         if (finalCandidate == null) { finalCandidate = cand; finalIdx = idx; }
       } else {
@@ -1294,9 +1509,9 @@ abstract final class HarkSender {
         direct.content.trim().isNotEmpty &&
         !_isEcho(direct.content, prompt) &&
         !_isBaselineLongText(direct.content.trim(), beforeText)) {
-      return (direct.content.trim(), direct.streaming);
+      return (direct.content.trim(), direct.streaming, direct.jobStatus);
     }
-    return ('', null);
+    return ('', null, '');
   }
 
   /// 完整一轮:门/健康/已验证/代理未接线拒绝 -> 抗封选号预留 ->
@@ -1420,6 +1635,7 @@ void registerHarkExecutors(AccountStore store, List<AccountRecord> accounts) {
       MemberExecutor(
         id: a.id,
         kind: MemberKind.accountChannel,
+        channel: AccountChannel.hark,
         send: (prompt, {reservation}) => HarkSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
         sendWithAccepted: (prompt, {reservation, required onAccepted}) =>
             HarkSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation, onAccepted: onAccepted),

@@ -41,6 +41,20 @@ String _blocks(String text, {String bid = 'b1'}) => jsonEncode({
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  // gate setUp/tearDown:sendOnce 直调守门,不靠他文件残留开态;
+  // 每例开 xiaodou,例后关门复位不污染后续。
+  var gateEpoch = 261600;
+  setUp(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        master: true,
+        channels: const {AccountChannel.xiaodou},
+        loaded: true,
+        epoch: ++gateEpoch));
+  });
+  tearDown(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        loaded: true, epoch: ++gateEpoch));
+  });
 
   test('小豆累加器:心跳忽略/ACK/用户帧跳过/patch 前缀替换/REPLY_END', () {
     final acc = XiaodouSseAccumulator();

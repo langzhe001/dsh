@@ -188,6 +188,11 @@ abstract final class ChannelFlow {
   /// gemini/dot 默认不走协议:手动浏览/custom 回退。
   static List<ChannelFlowStep> steps(AccountChannel channel, {AccountRecord? account}) {
     AccountChannelGate.require(channel);
+    // 带账号时渠道必须匹配:异渠道账号不得借本渠道开门态
+    // 承诺流程步(custom 原有此查,扩到全渠道)。
+    if (account != null && account.channel != channel) {
+      throw StateError('CHANNEL_ACCOUNT_MISMATCH');
+    }
     if (channel == AccountChannel.custom) {
       // custom 逐 origin:无账号/站点未 opt-in 不得承诺流程步。
       if (account == null || account.channel != channel) throw StateError('CUSTOM_ACCOUNT_REQUIRED');

@@ -29,6 +29,20 @@ String _ev(String event, Map<String, dynamic> payload) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  // gate setUp/tearDown:sendOnce 直调守门,不靠他文件残留开态;
+  // 每例开 muse,例后关门复位不污染后续。
+  var gateEpoch = 261700;
+  setUp(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        master: true,
+        channels: const {AccountChannel.muse},
+        loaded: true,
+        epoch: ++gateEpoch));
+  });
+  tearDown(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(
+        loaded: true, epoch: ++gateEpoch));
+  });
 
   test('Muse 累加器:text_append 前缀去重/message_done 收尾/用户帧跳过', () {
     final acc = MuseStreamAccumulator();

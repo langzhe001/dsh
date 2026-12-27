@@ -34,10 +34,15 @@ class MemberExecutor {
     required this.kind,
     required this.send,
     this.sendWithAccepted,
+    this.channel,
   });
   final String id;
   final MemberKind kind;
   final MemberSend send;
+
+  /// 账号渠道绑定:注册时声明,派发渠道不符即拒,防同 id
+  /// 执行器被冒充成另一渠道发送(在飞锁/预留渠道错位)。
+  final AccountChannel? channel;
 
   /// 可选:实现 onAccepted 语义的发送形态,见 [OnAccepted]。
   final MemberSendWithAccepted? sendWithAccepted;
@@ -55,6 +60,14 @@ abstract final class MemberExecutorRegistry {
   static void register(MemberExecutor executor) {
     if (executor.kind == MemberKind.hiveSeat) throw StateError('HIVE_SEAT_NO_EXECUTOR');
     if (!isValidAccountId(executor.id)) throw ArgumentError('EXECUTOR_ID_INVALID');
+    // 同渠道刷新注册可覆盖;渠道绑定被改写/剥除是冒充,
+    // 拒绝覆盖已绑渠道的执行器(须先显式 unregister)。
+    final existing = _executors[_key(executor.id, executor.kind)];
+    if (existing != null &&
+        existing.channel != null &&
+        executor.channel != existing.channel) {
+      throw StateError('EXECUTOR_CHANNEL_IMPERSONATION:${executor.id}');
+    }
     _executors[_key(executor.id, executor.kind)] = executor;
   }
 
@@ -90,6 +103,13 @@ abstract final class MemberExecutorRegistry {
     if (reservation != null && reservation.accountId != id) {
       throw StateError('RESERVATION_ACCOUNT_MISMATCH');
     }
+    if (executor.channel != null && channel != executor.channel) {
+      throw StateError('EXECUTOR_CHANNEL_MISMATCH:$id');
+    }
+    // 空/超长 prompt 不出站,不以空回复冒充一轮成功。
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw StateError('EXECUTOR_PROMPT_INVALID:$id');
+    }
     // 要求 onAccepted 语义但执行器未实现:发送前 fail-closed
     // 拒绝,不降级为无受理保证的普通发送冒充幂等派发。
     if (onAccepted != null && !executor.supportsOnAccepted) {
@@ -97,7 +117,9 @@ abstract final class MemberExecutorRegistry {
     }
     // dispatch 重复防护:同成员一轮在飞时二次派发直接拒,
     // 防编排重试/双击造成重复提交撞风控。
-    final key = _key(id, kind);
+    // 在飞互斥按成员 id(不按 kind):同 id 跨 kind 并发派发
+    // 是同一成员双发,同样拒绝。
+    final key = id;
     if (!_inFlight.add(key)) throw StateError('DISPATCH_DUPLICATE_IN_FLIGHT:$id');
     // 同渠道兄账号一轮在飞时二次派发直接拒(绕编排串行链直调也拦)。
     if (channel != null && !_inFlightChannels.add(channel)) {
@@ -108,16 +130,47 @@ abstract final class MemberExecutorRegistry {
       _inFlight.remove(key);
       if (channel != null) _inFlightChannels.remove(channel);
     }
+    // onAccepted 恰一次守卫:重复/迟到(返回后)触发抛错;
+    // 成功返回却从未触发=受理未落盘的假成功,抛错按未知
+    // 结局停(编排转 noReply 不重发),不补记冒充恰一次。
+    var acceptedCalls = 0;
+    var closed = false;
+    Future<void> guardedAccepted() async {
+      acceptedCalls++;
+      if (closed || acceptedCalls > 1) {
+        throw StateError('EXECUTOR_ON_ACCEPTED_DUPLICATE:$id');
+      }
+      await onAccepted!();
+    }
+
     try {
       final sent = onAccepted != null
           ? executor.sendWithAccepted!(
               prompt,
               reservation: reservation,
-              onAccepted: onAccepted,
+              onAccepted: guardedAccepted,
             )
           : executor.send(prompt, reservation: reservation);
-      return sent.whenComplete(clear);
+      return sent.then((text) {
+        closed = true;
+        if (onAccepted != null && acceptedCalls != 1) {
+          throw StateError('EXECUTOR_ON_ACCEPTED_NOT_FIRED:$id');
+        }
+        // 空/纯不可见字符回复是假成功,不当一轮完成返回。
+        if (text
+            .replaceAll(
+                RegExp(r'[\s\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]'),
+                '')
+            .isEmpty) {
+          throw StateError('EXECUTOR_EMPTY_REPLY:$id');
+        }
+        return text;
+      }).whenComplete(() {
+        closed = true;
+        clear();
+      });
     } catch (_) {
+      closed = true;
       clear(); // 同步抛清锁,不永久堵该成员/渠道
       rethrow;
     }

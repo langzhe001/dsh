@@ -60,23 +60,15 @@ class ProxyPoolException implements Exception {
   String toString() => 'ProxyPoolException($code, account=$accountId)';
 }
 
+// 与 proxy_binding 同口径:引用只许不透明 id 字符集,斜杠/
+// 冒号/等号形明文与拼键歧义一律拒绝(phase06b)。
 bool _validRef(String? r) =>
     r != null &&
     r.isNotEmpty &&
     r.length <= 256 &&
-    !r.contains(RegExp(r'[\s\x00-\x1f\x7f]')) &&
-    !r.contains('://') && // 引用不是 URL,防凭据真值混入模型
-    !r.contains('@');
+    RegExp(r'^[A-Za-z0-9][A-Za-z0-9._~-]*$').hasMatch(r);
 
-bool _validIp(String ip) {
-  final v4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$')
-      .firstMatch(ip);
-  if (v4 != null)
-    return [1, 2, 3, 4].every((i) => int.parse(v4.group(i)!) <= 255);
-  return ip.contains(':') &&
-      ip.length <= 45 &&
-      RegExp(r'^[0-9a-fA-F:.]+$').hasMatch(ip);
-}
+bool _validIp(String ip) => normalizeEgressIp(ip) != null;
 
 /// FNV-1a 32 位稳定哈希:跨进程/跨版本确定,不用 String.hashCode
 /// (其稳定性无保证),钉定结果重启后不变。
@@ -180,7 +172,7 @@ class ProxyPoolAssignment {
     if (template != null) ...{
       'templateId': template!.templateId,
       'templateEndpointRef': template!.endpointRef,
-      'stickyUsername': stickyUsername,
+      // 渲染用户名不进 JSON/审计:半个凭据,只留模板引用(phase06b)。
       'provider': provider,
     },
     if (observedEgressIp != null) 'observedEgressIp': observedEgressIp,
@@ -453,6 +445,7 @@ class ProxyPool {
     ProxyPoolAssignment current, {
     required bool confirmedIpChange,
     required int changedAtMs,
+    List<ProxyPoolAssignment> others = const [],
   }) {
     if (current.poolId != poolId || current.sourceKind != source.kind) {
       throw ProxyPoolException(ProxyPoolError.invalidConfig, current.accountId);
@@ -476,13 +469,28 @@ class ProxyPool {
     if (idx < 0) {
       throw ProxyPoolException(ProxyPoolError.invalidConfig, current.accountId);
     }
+    // 转移目标不得与他人现出口撞节点/撞观测 IP(同 IP 多账号
+    // 正是抗封要避的形态);全撞则 noHealthyNode 不硬转(phase06b)。
+    final otherKeys = {for (final o in others) if (o.accountId != current.accountId) o.egressKey};
+    final otherIps = {
+      for (final o in others)
+        if (o.accountId != current.accountId && o.observedEgressIp != null)
+          normalizeEgressIp(o.observedEgressIp!),
+    };
     ProxyPoolNode? target;
     for (var step = 1; step < src.nodes.length; step++) {
       final cand = src.nodes[(idx + step) % src.nodes.length];
-      if (cand.healthy) {
-        target = cand;
-        break;
+      if (!cand.healthy) continue;
+      final candKey = src._assignment(current.accountId, cand).egressKey;
+      final candIp = cand.observedEgressIp == null
+          ? null
+          : normalizeEgressIp(cand.observedEgressIp!);
+      if (otherKeys.contains(candKey) ||
+          (candIp != null && otherIps.contains(candIp))) {
+        continue;
       }
+      target = cand;
+      break;
     }
     if (target == null) {
       throw ProxyPoolException(ProxyPoolError.noHealthyNode, current.accountId);

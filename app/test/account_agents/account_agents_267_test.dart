@@ -217,18 +217,19 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final q = ApprovalQueue(prefs: prefs, auditOptIn: true);
+    final realNow = DateTime.now().millisecondsSinceEpoch;
     final r = ApprovalRequest(
       id: '1',
       accountId: 'a',
       toolId: 'read',
       args: const {'x': 1},
       summary: 's',
-      expiryMs: now + 9999,
+      expiryMs: realNow + 999999,
     );
     await q.enqueue(r);
     final results = await Future.wait([
-      q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
-      q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
+      q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: realNow, approved: true),
+      q.decide('1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: realNow, approved: true),
     ]);
     expect(results.where((o) => o == ApprovalOutcome.approved).length, 1);
     final q2 = ApprovalQueue(prefs: prefs, auditOptIn: true);

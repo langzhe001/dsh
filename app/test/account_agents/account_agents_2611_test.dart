@@ -136,24 +136,25 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     await ApprovalQueue.setAuditConsent(true);
     final q = ApprovalQueue(prefs: prefs, auditOptIn: true);
+    final realNow = DateTime.now().millisecondsSinceEpoch;
     final r = ApprovalRequest(
       id: 'red1',
       accountId: 'a',
       toolId: 'read',
       args: const {'x': 1},
       summary: 's',
-      expiryMs: now + 100000,
+      expiryMs: realNow + 999999,
     );
     expect(await q.enqueue(r), isTrue);
     // 模拟重启恢复:pending 落盘后新队列 load,参数脱敏不可批准。
     final q2 = ApprovalQueue(prefs: prefs, auditOptIn: false);
     await q2.loadAudit();
     expect(
-      await q2.decide('red1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: true),
+      await q2.decide('red1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: realNow, approved: true),
       ApprovalOutcome.invalid,
     );
     expect(
-      await q2.decide('red1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: now, approved: false),
+      await q2.decide('red1', accountId: 'a', toolId: 'read', argsHash: r.argsHash, nowMs: realNow, approved: false),
       ApprovalOutcome.rejected,
     );
   });

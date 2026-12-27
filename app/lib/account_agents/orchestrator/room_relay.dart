@@ -23,6 +23,8 @@ enum RelayBlockReason {
   unknownMember,
   invalidCost,
   notPaused,
+  invalidMember, // 空/超长/控制符 id,或成员冒充 human
+  textTooLong,
 }
 
 /// 一次操作的结果类别。
@@ -39,7 +41,7 @@ class RoomRelayConfig {
        maxRevisitsPerMember = maxRevisitsPerMember.clamp(1, 10),
        roomBudgetCap = roomBudgetCap == null
            ? null
-           : (roomBudgetCap < 0 ? 0 : roomBudgetCap);
+           : roomBudgetCap.clamp(0, RoomRelay.maxBudgetUnits);
 
   /// 每窗口最大接力跳数,1–15,默认 6。
   final int maxHops;
@@ -93,6 +95,13 @@ class RoomRelay {
 
   static const String finalMarker = '[FINAL]';
 
+  /// 单跳 cost 上限与预算总量上限:防 int64 溢出绕预算
+  /// (cost 近 2^63 时 spent+cost 回绕为负曾可穿帽)。
+  static const int maxCostPerHop = 1 << 40;
+  static const int maxBudgetUnits = 1 << 50;
+  static const int maxTextLength = 65536;
+  static const int maxMentionsPerMessage = 64;
+
   final RoomRelayConfig config;
   final Set<String>? members;
 
@@ -119,23 +128,44 @@ class RoomRelay {
 
   /// 生效预算上限 = 配置上限 + 人工 Continue 累计追加;null = 不限。
   int? get effectiveBudgetCap =>
-      config.roomBudgetCap == null ? null : config.roomBudgetCap! + _budgetGranted;
+      config.roomBudgetCap == null
+          ? null
+          : (config.roomBudgetCap! > maxBudgetUnits - _budgetGranted
+                ? maxBudgetUnits
+                : config.roomBudgetCap! + _budgetGranted);
 
   int? get budgetRemaining {
     final cap = effectiveBudgetCap;
     return cap == null ? null : cap - _budgetSpent;
   }
 
-  static bool hasFinalMarker(String text) => text.contains(finalMarker);
+  // [FINAL] 须独立成词:引文/代码里 x[FINAL]y 不收尾房间。
+  static final _finalRe = RegExp(r'(^|\s)\[FINAL\](\s|$)', multiLine: true);
+  static bool hasFinalMarker(String text) => _finalRe.hasMatch(text);
+
+  static bool _validMemberId(String id) =>
+      id.isNotEmpty &&
+      id.length <= 128 &&
+      id != humanId &&
+      !id.contains(RegExp(r'[\s\x00-\x1f\x7f]'));
 
   /// 从文本提取 @mention,保序去重;给了名单则只保留名单内成员。
   static List<String> parseMentions(String text, {Set<String>? members}) {
     final seen = <String>{};
     final out = <String>[];
-    for (final match in RegExp(r'@([A-Za-z0-9_.\-]+)').allMatches(text)) {
+    // @ 前不得紧贴词字符(email 的 foo@bar 不是 mention);
+    // 名字尾部标点(句号/连字符)不吞进 id;单条至多 64 个。
+    final scan = text.length > maxTextLength
+        ? text.substring(0, maxTextLength)
+        : text;
+    for (final match in RegExp(
+      r'(?<![A-Za-z0-9_.\-])@([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)',
+    ).allMatches(scan)) {
       final name = match.group(1)!;
       if (members != null && !members.contains(name)) continue;
-      if (seen.add(name)) out.add(name);
+      if (seen.add(name) && out.length < maxMentionsPerMessage) {
+        out.add(name);
+      }
     }
     return out;
   }
@@ -144,7 +174,8 @@ class RoomRelay {
 
   bool _budgetAllows(int cost) {
     final cap = effectiveBudgetCap;
-    return cap == null || _budgetSpent + cost <= cap;
+    // 溢出安全比较:不做 spent+cost 加法。
+    return cap == null || cost <= cap - _budgetSpent;
   }
 
   RelayOutcome _pause(RelayBlockReason reason, PendingMention mention) {
@@ -164,7 +195,9 @@ class RoomRelay {
     _visits[to] = visitsOf(to) + 1;
     _lastFrom = from;
     _lastTo = to;
-    _budgetSpent += cost;
+    _budgetSpent = _budgetSpent > maxBudgetUnits - cost
+        ? maxBudgetUnits
+        : _budgetSpent + cost;
     return RelayOutcome(RelayOutcomeKind.relayed, from: from, to: to);
   }
 
@@ -198,6 +231,22 @@ class RoomRelay {
         to: to,
       );
     }
+    if (!_validMemberId(from) || !_validMemberId(to)) {
+      return RelayOutcome(
+        RelayOutcomeKind.rejected,
+        reason: RelayBlockReason.invalidMember,
+        from: from,
+        to: to,
+      );
+    }
+    if (text.length > maxTextLength) {
+      return RelayOutcome(
+        RelayOutcomeKind.rejected,
+        reason: RelayBlockReason.textTooLong,
+        from: from,
+        to: to,
+      );
+    }
     if (!_isKnown(from) || !_isKnown(to)) {
       return RelayOutcome(
         RelayOutcomeKind.rejected,
@@ -206,7 +255,7 @@ class RoomRelay {
         to: to,
       );
     }
-    if (cost < 0) {
+    if (cost < 0 || cost > maxCostPerHop) {
       return RelayOutcome(
         RelayOutcomeKind.rejected,
         reason: RelayBlockReason.invalidCost,
@@ -257,7 +306,18 @@ class RoomRelay {
         reason: RelayBlockReason.notPaused,
       );
     }
-    if (additionalBudget > 0) _budgetGranted += additionalBudget;
+    if (additionalBudget < 0) {
+      return RelayOutcome(
+        RelayOutcomeKind.rejected,
+        reason: RelayBlockReason.invalidCost,
+        from: _pending?.from,
+        to: _pending?.to,
+      );
+    }
+    if (additionalBudget > 0) {
+      final room = maxBudgetUnits - _budgetGranted;
+      _budgetGranted += additionalBudget > room ? room : additionalBudget;
+    }
     final pending = _pending;
     if (pending != null && !_budgetAllows(pending.cost)) {
       _pauseReason = RelayBlockReason.budgetCap;
@@ -302,7 +362,16 @@ class RoomRelay {
     String text = '',
     int cost = 1,
   }) {
-    if (!_isKnown(to)) {
+    if (isFinished) {
+      // FINAL 后须先简报开新轮,派发不静默复活已收尾房间。
+      return RelayOutcome(
+        RelayOutcomeKind.rejected,
+        reason: RelayBlockReason.alreadyFinished,
+        from: humanId,
+        to: to,
+      );
+    }
+    if (!_validMemberId(to) || !_isKnown(to)) {
       return RelayOutcome(
         RelayOutcomeKind.rejected,
         reason: RelayBlockReason.unknownMember,
@@ -310,7 +379,15 @@ class RoomRelay {
         to: to,
       );
     }
-    if (cost < 0) {
+    if (text.length > maxTextLength) {
+      return RelayOutcome(
+        RelayOutcomeKind.rejected,
+        reason: RelayBlockReason.textTooLong,
+        from: humanId,
+        to: to,
+      );
+    }
+    if (cost < 0 || cost > maxCostPerHop) {
       return RelayOutcome(
         RelayOutcomeKind.rejected,
         reason: RelayBlockReason.invalidCost,
