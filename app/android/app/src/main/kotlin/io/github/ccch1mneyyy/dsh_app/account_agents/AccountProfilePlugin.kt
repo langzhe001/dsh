@@ -758,7 +758,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 }
                 // TOCTOU:显式 connect 后、write/response 前复查门,
                 // 关门零请求字节出网(cookie 头亦未发)。
-                conn.connect()
+                connectHttps(conn)
                 requireGate()
                 if (method == "POST") {
                     submitted.set(true)
@@ -804,7 +804,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("Accept", accept)
         conn.setRequestProperty("User-Agent", XIAODOU_UA)
         conn.setRequestProperty("agw-js-conv", "str")
-        conn.connect()
+        connectHttps(conn)
         requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
@@ -1076,7 +1076,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 conn.setRequestProperty("Accept", "text/event-stream")
                 conn.setRequestProperty("User-Agent", XIAODOU_UA)
                 conn.setRequestProperty("agw-js-conv", "str")
-                conn.connect()
+                connectHttps(conn)
                 requireGate() // TOCTOU:connect 后 write 前复查,未提交阶段
                 submitted.set(true)
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -1200,7 +1200,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("x-client-type", "web")
         conn.setRequestProperty("x-client-locale", "zh-CN")
         conn.setRequestProperty("x-client-id", java.util.UUID.randomUUID().toString())
-        conn.connect()
+        connectHttps(conn)
         requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
@@ -3303,7 +3303,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("sec-ch-ua", "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"")
         conn.setRequestProperty("sec-ch-ua-mobile", "?0")
         conn.setRequestProperty("sec-ch-ua-platform", "\"macOS\"")
-        conn.connect()
+        connectHttps(conn)
         requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         val status = conn.responseCode
@@ -5549,44 +5549,142 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return byName.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
+    /** TLS 握手失败包装:保留 cause 类名+消息(清洗控制字符/截断),
+     *  Dart/UI 看到真实原因(证书过期/协议不兼容/连接重置)而非
+     *  不透明的通用 NETWORK/FAILED。PRE_ 前缀=未提交,可安全重试。
+     *  消息不含凭据:握手在发任何请求字节前失败。 */
+    private fun tlsHandshakeError(e: Exception): IllegalStateException {
+        // cause 链里找证书异常:endpoint identification 失败常以
+        // CertificateException 为 SSLHandshakeException 的 cause,
+        // 只报外层会丢掉"证书对不上主机"这一关键信息。
+        var cur: Throwable? = e
+        var cert: Throwable? = null
+        while (cur != null) {
+            if (cur is java.security.cert.CertificateException) cert = cur
+            cur = cur.cause
+        }
+        val shown = cert ?: e
+        val detail = (shown.message ?: "")
+            .map { if (it.code < 0x20 || it.code == 0x7F) ' ' else it }
+            .joinToString("").trim().take(240)
+        return IllegalStateException(
+            "PRE_TLS_HANDSHAKE:${shown.javaClass.simpleName}" +
+                if (detail.isEmpty()) "" else ":$detail",
+            e,
+        )
+    }
+
+    /** HttpsURLConnection 显式 connect:平台实现已做多地址回退/
+     *  SNI/主机名核验/TLS 版本协商(API29+ 默认含 TLSv1.3),
+     *  自定义 sslSocketFactory 反而可能绕开平台 SNI/ALPN/session
+     *  处理,故不换工厂;只把握手失败包装成带真实原因的
+     *  PRE_TLS_HANDSHAKE(connect 不发请求字节,恒为未提交)。 */
+    private fun connectHttps(conn: HttpsURLConnection) {
+        try {
+            conn.connect()
+        } catch (e: javax.net.ssl.SSLHandshakeException) {
+            throw tlsHandshakeError(e)
+        } catch (e: java.security.cert.CertificateException) {
+            throw tlsHandshakeError(e)
+        }
+    }
+
     /** SSLSocket 主机名核验:手写 WS 无 HttpsURLConnection 自动核验,
      *  必须显式 SNI+HTTPS endpoint identification,否则任意有效
-     *  证书(MITM)可冒充网关收 cookie/token。握手前设置。 */
+     *  证书(MITM)可冒充网关收 cookie/token。握手前设置。
+     *  真机握手失败修复:旧实现 InetSocketAddress(host) 只取解析
+     *  首地址(常为不可达/被中间盒重置的 IPv6 或坏 CDN 节点),
+     *  单次失败即整链失败,且协议靠平台默认(API26-28 默认不含
+     *  TLSv1.3)。现逐地址回退(IPv4 优先,组内保解析序)、显式
+     *  TLSv1.3/TLSv1.2∩supported、ALPN=http/1.1(2.6.58 已照原
+     *  项目 rustls 补齐,此处只加 API29 守卫防 minSdk26 旧机
+     *  NoSuchMethodError,不重复添加)。每地址都须过完整证书+
+     *  主机名核验才返回,回退不弱化核验,无 trust-all。port 为
+     *  网关 URL 保留端口(2.6.58),回退时每地址同端口。 */
     private fun verifiedTlsSocket(host: String, gateCheck: () -> Unit = {}, port: Int = 443): javax.net.ssl.SSLSocket {
         gateCheck() // 连前查门:关门不解析/不连
         val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
-        val plain = java.net.Socket()
-        try {
-            plain.connect(java.net.InetSocketAddress(host, port), 15000)
-            gateCheck() // TCP 连后、TLS 握手前复查
-            // 分层套接字显式绑 peerHost,SNI+HTTPS endpoint identification,
-            // 握手后显式 HostnameVerifier 核验,发送凭据前 fail-closed。
-            val socket = factory.createSocket(plain, host, port, true) as javax.net.ssl.SSLSocket
+        val resolved = try {
+            java.net.InetAddress.getAllByName(host).toList()
+        } catch (e: java.net.UnknownHostException) {
+            throw tlsHandshakeError(e)
+        }
+        if (resolved.isEmpty()) {
+            throw IllegalStateException("PRE_TLS_HANDSHAKE:UnknownHostException:no addresses for $host")
+        }
+        // IPv4 优先(真机坏 IPv6 路由常见),组内保持解析顺序。
+        val addresses = resolved.filterIsInstance<java.net.Inet4Address>() +
+            resolved.filter { it !is java.net.Inet4Address }
+        // 总时限有界:多地址逐个 15s 会拖到分钟级;单次 TCP/握手
+        // 各封顶 8s 且不超总截止,首地址正常时行为与旧版一致。
+        val deadline = System.currentTimeMillis() + 20000
+        var lastError: Exception? = null
+        for (address in addresses) {
+            gateCheck() // 每地址连前复查:关门立即停,不再试下一地址
+            val remaining = (deadline - System.currentTimeMillis()).toInt()
+            if (remaining <= 0) break
+            val plain = java.net.Socket()
             try {
-                val params = socket.sslParameters
-                params.endpointIdentificationAlgorithm = "HTTPS"
-                params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
-                // 原项目 rustls(tokio-tungstenite)恒带 ALPN http/1.1;
-                // Android 默认无 ALPN,网关对无 ALPN ClientHello 回
-                // handshake_failure,照原项目补齐。
-                params.applicationProtocols = arrayOf("http/1.1")
-                socket.sslParameters = params
-                socket.soTimeout = 15000 // 握手有界,不无限挂
-                socket.startHandshake()
-                gateCheck() // 握手后、发凭据前复查
-                if (!socket.session.isValid ||
-                    !javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, socket.session)
-                ) {
-                    throw IllegalStateException("PRE_TLS_HOSTNAME")
+                plain.connect(
+                    java.net.InetSocketAddress(address, port),
+                    minOf(8000, remaining),
+                )
+                gateCheck() // TCP 连后、TLS 握手前复查
+                // 分层套接字显式绑 peerHost(非 IP),SNI+HTTPS
+                // endpoint identification,握手后显式
+                // HostnameVerifier 核验,发送凭据前 fail-closed。
+                val socket = factory.createSocket(plain, host, port, true) as javax.net.ssl.SSLSocket
+                try {
+                    val protocols = arrayOf("TLSv1.3", "TLSv1.2")
+                        .filter { it in socket.supportedProtocols }
+                        .toTypedArray()
+                    if (protocols.isNotEmpty()) socket.enabledProtocols = protocols
+                    val params = socket.sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
+                    if (protocols.isNotEmpty()) params.protocols = protocols
+                    // 原项目 rustls 恒带 ALPN http/1.1,网关对无 ALPN
+                    // ClientHello 回 handshake_failure;applicationProtocols
+                    // 为 API29+,低版本跳过防 NoSuchMethodError。
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        params.applicationProtocols = arrayOf("http/1.1")
+                    }
+                    socket.sslParameters = params
+                    val hsRemaining = (deadline - System.currentTimeMillis()).toInt()
+                    if (hsRemaining <= 0) throw java.net.SocketTimeoutException("tls deadline")
+                    socket.soTimeout = minOf(8000, hsRemaining) // 握手有界
+                    socket.startHandshake()
+                    gateCheck() // 握手后、发凭据前复查
+                    if (!socket.session.isValid ||
+                        !javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, socket.session)
+                    ) {
+                        throw IllegalStateException("PRE_TLS_HOSTNAME")
+                    }
+                    return socket
+                } catch (e: Exception) {
+                    try { socket.close() } catch (_: Exception) { }
+                    throw e
                 }
-                return socket
+            } catch (e: IllegalStateException) {
+                try { plain.close() } catch (_: Exception) { }
+                // 门关立即停(不试下一地址);主机名不符可换节点再试,
+                // 但每地址都须过同一核验,全失败仍以 PRE_TLS_HOSTNAME 报。
+                if (e.message?.contains("GATE_CLOSED") == true) throw e
+                lastError = e
             } catch (e: Exception) {
-                try { socket.close() } catch (_: Exception) { }
-                throw e
+                try { plain.close() } catch (_: Exception) { }
+                lastError = e // 换下一解析地址重试
             }
-        } catch (e: Exception) {
-            try { plain.close() } catch (_: Exception) { }
-            throw e
+        }
+        val err = lastError
+            ?: java.net.SocketTimeoutException("tls deadline")
+        throw when (err) {
+            is javax.net.ssl.SSLHandshakeException -> tlsHandshakeError(err)
+            is java.security.cert.CertificateException -> tlsHandshakeError(err)
+            // PRE_TLS_HOSTNAME 等已有阶段码原样透传;其余(连接
+            // 拒绝/超时/重置)同样带真实原因,不再不透明。
+            is IllegalStateException -> err
+            else -> tlsHandshakeError(err)
         }
     }
 

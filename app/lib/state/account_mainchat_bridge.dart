@@ -70,10 +70,15 @@ class AccountMainChatBridge {
     ).join();
   }
 
+  /// Full catalog including unavailable roles with their granular
+  /// unavailableReason, so callers/UI can show why each role is
+  /// blocked instead of an unexplained empty picker.
+  Future<List<MainChatAccountRole>> catalogRoles() => _adapter.catalog();
+
   /// Selectable roles only: unwired/stub channels and gate-closed or
   /// otherwise unselectable accounts never appear in the picker.
   Future<List<MainChatAccountRole>> selectableRoles() async {
-    final roles = await _adapter.catalog();
+    final roles = await catalogRoles();
     return [for (final r in roles) if (r.selectable) r];
   }
 
@@ -89,9 +94,24 @@ class AccountMainChatBridge {
     if (!AccountChannelGate.masterAllows) {
       throw const MainChatAccountRoleException('gate_closed');
     }
-    final roles = await selectableRoles();
+    final all = await catalogRoles();
+    final roles = [for (final r in all) if (r.selectable) r];
     if (roles.isEmpty) {
-      throw const MainChatAccountRoleException('no_selectable_roles');
+      // Fail-closed, but say exactly why: detail lists every role
+      // as id:reason (e.g. account:muse:m1:account_disabled,
+      // account:hark:h1:quota_unknown) so the deadlock step is
+      // visible instead of a bare no_selectable_roles.
+      throw MainChatAccountRoleException(
+        'no_selectable_roles',
+        detail: all.isEmpty
+            ? 'no_roles'
+            : all
+                  .map(
+                    (r) =>
+                        '${r.id}:${r.unavailableReason ?? 'account_not_selectable'}',
+                  )
+                  .join(','),
+      );
     }
     final token = _tokenFactory();
     final server = AccountLoopbackServer(

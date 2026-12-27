@@ -599,8 +599,8 @@ final class AccountStore {
               record.riskAcknowledgedMs > 0)) {
         throw StateError('ACCOUNT_TRANSITION_GUARD');
       }
-      // enabled 翻转只能走 setEnabled 生产者(门/custom origin 全查),
-      // 通用 upsert 不得绕门启用或静默停用。
+      // enabled 翻转只能走 setEnabled 生产者(认证/风险全查),
+      // 通用 upsert 不得绕过启用守卫或静默停用。
       if (old != null && record.enabled != old.enabled) {
         throw StateError('ACCOUNT_TRANSITION_GUARD');
       }
@@ -757,13 +757,17 @@ final class AccountStore {
     );
   }
 
-  /// 手动额度守卫:仅无抓取源渠道、门开、已认证、非 needsAuth/
-  /// 冷却/忙/隔离;抓取额度禁止手动覆盖;值域 0..100。
+  /// 手动额度生产者:本地人工确认落盘,零网络/零发送。门关/
+  /// 停用/未认证/代理/冷却/忙/隔离/预留/兄号状态一律不拦——
+  /// muse 可选须先有手动额度,若填额度又须先启用+开门+全资格,
+  /// 账号开关关着就永远填不了、永远 no_selectable_roles 死锁。
+  /// 本地确认一个数字不放行任何请求:安全全查仍在 selectable/
+  /// send/markUsed(门/启用/认证/代理/冷却/隔离/额度全查)。
+  /// 保留:值域 0..100、抓取源渠道(cue/xiaodou/gemini/dot)
+  /// 禁手动、未过期抓取额度禁手动覆盖、CAS 防旧值覆盖新值。
   Future<AccountRecord> recordManualQuota(AccountRecord record, int usedPercent, {int? expectedQuotaUpdatedMs}) => _serialized(() async {
     if (usedPercent < 0 || usedPercent > 100) throw StateError('QUOTA_VALUE_INVALID');
     final stored = await _bound(record);
-    AccountChannelGate.require(stored.channel);
-    if (stored.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
     if (stored.channel == AccountChannel.cue ||
         stored.channel == AccountChannel.xiaodou ||
         stored.channel == AccountChannel.gemini ||
@@ -771,19 +775,6 @@ final class AccountStore {
       throw StateError('QUOTA_MANUAL_NOT_ALLOWED');
     }
     final now = DateTime.now().millisecondsSinceEpoch;
-    final all = await _list();
-    if (!stored.enabled || stored.riskAcknowledgedMs <= 0 ||
-        !stored.authenticated || stored.authSource != AuthSource.verified || !stored.authCookieExact ||
-        stored.needsAuth || stored.hasProxy ||
-        stored.cooldownUntilMs > now || stored.busyUntilMs > now ||
-        AntiBanPolicy.isQuarantined(stored.channel) || AntiBanPolicy.isQuotaBusy(stored.id) ||
-        AntiBanPolicy.isQuotaBusyChannel(stored.channel) ||
-        AntiBanPolicy.hasReservationForChannel(stored.channel) ||
-        AntiBanPolicy.hasUnresolvedSendPhase(stored.channel) ||
-        AntiBanPolicy.isReserved(stored.id, now) ||
-        all.any((a) => a.channel == stored.channel && a.id != stored.id && (a.needsAuth || a.cooldownUntilMs > now))) {
-      throw StateError('QUOTA_MANUAL_GUARD');
-    }
     if (stored.quotaSource == 'fetched' && !stored.quotaStale(now)) {
       throw StateError('QUOTA_FETCHED_NOT_MANUAL');
     }
@@ -830,7 +821,7 @@ final class AccountStore {
         expectedQuotaUpdatedMs: expectedQuotaUpdatedMs, stampMs: fetchStartedMs);
   });
 
-  /// 兼容旧入口:等同手动额度守卫,不再是无守卫万能写。
+  /// 兼容旧入口:等同手动额度生产者(保留守卫见上),非万能写。
   Future<AccountRecord> recordQuota(AccountRecord record, int? usedPercent) async {
     if (usedPercent == null) {
       return _serialized(() => _recordQuota(record, null, source: null));
@@ -1045,18 +1036,15 @@ final class AccountStore {
     return confirmed;
   });
 
-  /// 启用生产者:启用须已认证+风险确认+门开;停用随时可。
+  /// 启用生产者:本地开关落盘,零网络/零发送。门/custom origin
+  /// 不拦——门关时无法预先启用,开门后仍 no_selectable 死锁;
+  /// 发送/selectable 仍全查门与 origin,本地 flag 不放行请求。
+  /// 启用仍须已认证+非 needsAuth+风险确认;停用随时可。
   Future<AccountRecord> setEnabled(AccountRecord record, bool enabled) => _serialized(() async {
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
-    if (enabled) {
-      AccountChannelGate.require(stored.channel);
-      if (stored.channel == AccountChannel.custom) {
-        AccountChannelGate.requireCustomOrigin(stored.customSiteOrigin);
-      }
-      if (!stored.authenticated || stored.needsAuth || stored.riskAcknowledgedMs <= 0) {
-        throw StateError('ACCOUNT_ENABLE_GUARD');
-      }
+    if (enabled && (!stored.authenticated || stored.needsAuth || stored.riskAcknowledgedMs <= 0)) {
+      throw StateError('ACCOUNT_ENABLE_GUARD');
     }
     return _upsert(
       stored.copyWith(enabled: enabled, proxyUrl: null, hasProxy: stored.hasProxy),

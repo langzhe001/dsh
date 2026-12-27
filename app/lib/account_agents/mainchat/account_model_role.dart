@@ -38,6 +38,7 @@ import '../gate/account_channel_gate.dart';
 import '../orchestrator/orchestrator.dart';
 import '../registry/account_registry.dart';
 import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
 
 /// 已接线、可进主聊天选角的账号渠道全集。名单外渠道
 /// (dot/gemini/instinct/grok)即使执行器已注册也永不 selectable:
@@ -190,8 +191,14 @@ abstract final class MainChatAccountRoleCatalog {
     return (channelName: channelName, accountId: accountId);
   }
 
-  /// 不可选原因码(与 send 拒绝码同源):先渠道接线,再门,
-  /// 再执行器,再 custom origin,最后账号资格/抗封综合。
+  /// 不可选原因码(细粒度,UI/桥接 detail 据此明示卡在哪一步,
+  /// 不再一律 account_not_selectable 让用户猜):先渠道接线,
+  /// 再门,再执行器,再 custom origin,再账号资格。资格序按
+  /// "根因/用户可行动优先":needsAuth(必带停用+未认证)先于
+  /// account_disabled,认证/风险先于启用开关(开关关着但未
+  /// 认证时先登录才有意义),额度未知/耗尽/超警告先于忙碌
+  /// (忙是瞬态,额度须人工确认)。与 RegistryMember.selectable
+  /// 合取条件一一对应,不新造放行口径。
   static String unavailableReason(RegistryMember member, int nowMs) {
     final channel = member.channel;
     if (channel == null || !mainChatWiredChannels.contains(channel)) {
@@ -204,6 +211,42 @@ abstract final class MainChatAccountRoleCatalog {
           member.account?.customSiteOrigin,
         )) {
       return 'custom_origin_not_opted_in';
+    }
+    final a = member.account;
+    if (a == null || a.id != member.id || a.channel != channel) {
+      return 'account_not_selectable';
+    }
+    if (a.needsAuth) return 'needs_auth';
+    if (!a.authenticated) return 'not_authenticated';
+    if (a.authSource != AuthSource.verified || !a.authCookieExact) {
+      return 'auth_not_verified';
+    }
+    if (a.riskAcknowledgedMs <= 0) return 'risk_not_acknowledged';
+    if (!a.enabled) return 'account_disabled';
+    if (a.hasProxy) return 'proxy_not_wired';
+    if (AntiBanPolicy.isQuarantined(channel)) return 'channel_quarantined';
+    if (a.cooldownUntilMs > nowMs) return 'cooldown';
+    if (a.quotaUsedPercent == null ||
+        a.quotaStale(nowMs) ||
+        !AntiBanPolicy.validQuotaSource(a)) {
+      return 'quota_unknown';
+    }
+    if (a.quotaUsedPercent! >= AntiBanPolicy.quotaStopPercent) {
+      return 'quota_exhausted';
+    }
+    // muse 无抓取源,>=85 警告线即不可选(registry 同口径);
+    // 其余渠道 85-99 仍可选,不在此误报。
+    if (channel == AccountChannel.muse &&
+        a.quotaUsedPercent! >= AntiBanPolicy.quotaWarnPercent) {
+      return 'quota_at_or_over_warn';
+    }
+    if (a.busyUntilMs > nowMs ||
+        AntiBanPolicy.isQuotaBusy(a.id) ||
+        AntiBanPolicy.isQuotaBusyChannel(channel) ||
+        AntiBanPolicy.isReserved(a.id, nowMs) ||
+        AntiBanPolicy.hasReservationForChannel(channel) ||
+        AntiBanPolicy.hasUnresolvedSendPhase(channel)) {
+      return 'busy';
     }
     return 'account_not_selectable';
   }
@@ -576,9 +619,12 @@ class MainChatAccountRoleAdapter {
     }
     final now = _nowMs();
     if (!member.selectable(now)) {
+      // send 拒绝码保持 account_not_selectable 稳定面,细粒度
+      // 原因进 detail(UI 呈现同 catalog 口径,不让用户猜)。
       throw MainChatAccountRoleException(
-        MainChatAccountRoleCatalog.unavailableReason(member, now),
+        'account_not_selectable',
         mayRetry: true,
+        detail: MainChatAccountRoleCatalog.unavailableReason(member, now),
       );
     }
     final targets = Orchestrator.resolveTargets(

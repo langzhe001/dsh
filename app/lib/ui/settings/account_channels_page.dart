@@ -22,6 +22,7 @@ import '../../account_agents/channels/hark_sender.dart';
 import '../../account_agents/channels/muse_sender.dart';
 import '../../account_agents/channels/xiaodou_sender.dart';
 import '../../account_agents/gate/account_channel_gate.dart';
+import '../../account_agents/mainchat/account_model_role.dart';
 import '../../account_agents/orchestrator/orchestrator.dart';
 import '../../account_agents/registry/account_registry.dart';
 import '../../account_agents/store/account_store.dart';
@@ -49,6 +50,88 @@ const _channelLabels = <AccountChannel, String>{
 String _newId(String prefix) {
   final r = Random.secure();
   return '$prefix-${List.generate(8, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+}
+
+/// 主聊天角色不可选/开启失败的原因码 -> 人话。bridge start() 失败抛
+/// MainChatAccountRoleException(code, detail: 'role:reason,...'),
+/// UI 不得把机器码原样甩给用户。
+const _roleReasonLabels = <String, String>{
+  'account_disabled': '账号未启用',
+  'quota_unknown': '额度未知,先人工确认额度',
+  'auth_not_verified': '登录态未核实',
+  'proxy_not_wired': '代理未接线',
+  'executor_not_ready': '执行器未就绪',
+  'channel_not_wired': '渠道未接线',
+  'gate_closed': '渠道门未打开(先开总开关与对应渠道开关)',
+  'needs_auth': '需重新登录',
+  'not_authenticated': '未登录确认',
+  'risk_not_acknowledged': '未确认封号风险',
+  'quota_exhausted': '额度已达停号线',
+  'cooldown': '冷却停号中',
+  'busy': '忙碌/发送间隔未到',
+  'channel_quarantined': '渠道隔离中',
+  'custom_origin_not_opted_in': '自定义站点未逐 origin 开启',
+  'account_not_selectable': '账号当前不可选',
+  'no_selectable_roles': '没有可选账号角色',
+};
+
+String _humanizeRoleReason(String raw) =>
+    _roleReasonLabels[raw.trim()] ?? raw.trim();
+
+/// detail 形如 'account:muse:acct-1:quota_unknown,account:hark:acct-2:gate_closed':
+/// role id 本身含冒号,故只切最后一个冒号(或 '='),尾段为原因码才翻译,
+/// 认不出的条目原样保留,不吞信息。
+String _translateRoleDetail(String? detail) {
+  if (detail == null || detail.trim().isEmpty) return '';
+  final parts = <String>[];
+  for (final entry in detail.split(RegExp(r'[,;\n]'))) {
+    final e = entry.trim();
+    if (e.isEmpty) continue;
+    final eq = e.lastIndexOf('=');
+    final colon = e.lastIndexOf(':');
+    final cut = eq > 0 ? eq : colon;
+    if (cut > 0) {
+      final reason = e.substring(cut + 1).trim();
+      if (RegExp(r'^[a-z][a-z0-9_]*$').hasMatch(reason)) {
+        parts.add('${e.substring(0, cut).trim()}:${_humanizeRoleReason(reason)}');
+        continue;
+      }
+    }
+    parts.add(e);
+  }
+  return parts.join(';');
+}
+
+/// _guard 统一错误呈现:类型化异常按 code/detail 翻译,已知 store
+/// 守卫码给可操作提示,其余原样(不吞未知错误)。
+String _humanizeError(Object e) {
+  if (e is MainChatAccountRoleException) {
+    final detail = _translateRoleDetail(e.detail);
+    final suffix = detail.isEmpty ? '' : '($detail)';
+    return switch (e.code) {
+      'gate_closed' => '无法开启主聊天/蜂巢模型角色:渠道门未打开,先开总开关与对应渠道开关$suffix',
+      'no_selectable_roles' => detail.isEmpty
+          ? '无法开启主聊天/蜂巢模型角色:没有可选账号角色,请检查账号已启用、登录态已核实、额度已确认且渠道开关已打开'
+          : '无法开启主聊天/蜂巢模型角色:没有可选账号角色$suffix',
+      _ => '无法开启主聊天/蜂巢模型角色:${_humanizeRoleReason(e.code)}$suffix',
+    };
+  }
+  if (e is AccountGateClosedException) {
+    return '渠道门未打开:先开总开关与对应渠道开关'
+        '${e.channel == null ? '' : '(${_channelLabels[e.channel] ?? e.channel!.name})'}';
+  }
+  final raw = '$e';
+  if (raw.contains('ACCOUNT_ENABLE_GUARD')) {
+    return '未启用:须先确认封号风险并完成登录确认(需重新登录的账号先重新登录)';
+  }
+  if (raw.contains('QUOTA_MANUAL_NOT_ALLOWED')) {
+    return '该渠道额度不走人工确认(Cue/小豆自动抓取,Dot/Gemini 无额度)';
+  }
+  if (raw.contains('QUOTA_MANUAL_GUARD')) {
+    return '人工确认额度被拒:账号状态已变化,请刷新后重试';
+  }
+  if (raw.contains('QUOTA_VALUE_INVALID')) return '额度须为 0-100 整数';
+  return raw;
 }
 
 class AccountChannelsPage extends ConsumerStatefulWidget {
@@ -121,9 +204,12 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
   Future<void> _guard(Future<void> Function() op) async {
     try {
       await op();
-      await _reload();
     } catch (e) {
-      _snack('$e');
+      _snack(_humanizeError(e));
+    } finally {
+      // 成功/失败/中途 return 都重读落盘态:开关翻转后 UI 不留旧值
+      // (如风险已确认但启用被拒,列表须如实刷新)。
+      await _reload();
     }
   }
 
@@ -149,15 +235,68 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
 
   Future<void> _toggleEnabled(AccountRecord account, bool enabled) => _guard(() async {
     if (enabled && account.riskAcknowledgedMs <= 0) {
-      if (!await _confirmRisk(account)) return;
+      if (!await _confirmRisk(account)) {
+        _snack('未启用:未确认封号风险');
+        return;
+      }
       account = await _store.acknowledgeRisk(account, DateTime.now().millisecondsSinceEpoch);
     }
-    if (enabled && !account.authenticated) {
-      _snack('先点「登录」登好,再点右上角「确认」');
+    if (enabled && account.needsAuth) {
+      _snack('未启用:登录态已失效,先点「登录」重新登录,再点右上角「确认」');
       return;
     }
+    if (enabled && !account.authenticated) {
+      _snack('未启用:尚未登录确认,先点「登录」登好,再点右上角「确认」');
+      return;
+    }
+    // 启用是本地标记:setEnabled 不再被渠道门挡,门关也可先启用,
+    // 但如实提示发送/主聊天角色仍须开门,不假装已可发送。
     await _store.setEnabled(account, enabled);
+    if (!enabled) {
+      _snack('已停用「${account.label}」');
+      return;
+    }
+    final switches = ref.read(accountChannelGateProvider);
+    final hints = <String>[
+      if (!switches.master)
+        '发送前还须打开总开关与「${_channelLabels[account.channel]}」渠道开关'
+      else if (!switches.channels.contains(account.channel))
+        '发送前还须打开「${_channelLabels[account.channel]}」渠道开关',
+      if (account.channel == AccountChannel.custom &&
+          !switches.customOrigins.contains(account.customSiteOrigin))
+        '自定义站点还须逐 origin 开启',
+      if (account.authSource != AuthSource.verified) '登录态未核实(自证),主聊天角色可能不可选',
+      if (account.channel == AccountChannel.muse &&
+          (account.quotaUsedPercent == null ||
+              account.quotaStale(DateTime.now().millisecondsSinceEpoch)))
+        '额度未知,先人工确认额度',
+    ];
+    _snack(hints.isEmpty ? '已启用「${account.label}」' : '已启用「${account.label}」(本地标记):${hints.join(';')}');
   });
+
+  /// 账号行副标题:启用态明示;Muse 额度未知/过期直接给下一步
+  /// (人工确认),不只显「未知/不可用」让用户猜。
+  String _accountSubtitle(AccountRecord account, QuotaWindow? quota) {
+    final auth = account.needsAuth
+        ? '需重新登录'
+        : account.authenticated
+        ? switch (account.authSource) {
+            AuthSource.verified => '已登录(cookie 核实,未服务器核实)',
+            AuthSource.userAttested => '已登录(用户自证,未验证)',
+            AuthSource.none => '已登录(来源未知,未验证)',
+          }
+        : '未登录';
+    final museQuotaUnknown =
+        account.channel == AccountChannel.muse &&
+        (account.quotaUsedPercent == null ||
+            account.quotaStale(DateTime.now().millisecondsSinceEpoch));
+    final quotaText = museQuotaUnknown
+        ? '额度未知,先人工确认额度'
+        : '额度已用 ${quota == null ? '未知/不可用' : '${quota.usedPercent}%(缓存)'}';
+    return '${_channelLabels[account.channel]} · ${account.enabled ? '已启用' : '未启用'} · '
+        '$auth · $quotaText'
+        '${account.hasProxy ? ' · 代理已配(未接线,拒绝发送防直连)' : ' · 直连出口'}';
+  }
 
   Future<void> _addAccount() async {
     var channel = AccountChannel.muse;
@@ -177,7 +316,8 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   initialValue: channel,
                   decoration: const InputDecoration(labelText: '渠道'),
                   items: [
-for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
+                    for (final c in AccountChannel.values)
+                      DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
                   ],
                   onChanged: (v) => setLocal(() => channel = v ?? channel),
                 ),
@@ -445,14 +585,17 @@ for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_c
   Widget build(BuildContext context) {
     final switches = ref.watch(accountChannelGateProvider);
     final gate = ref.read(accountChannelGateProvider.notifier);
+    // bridge 是普通 Provider(内部 running 翻转不通知),靠 _guard 的
+    // reload setState 重建时重读;此处 watch 只为拿到同一实例。
+    final bridgeRunning = ref.watch(accountMainChatBridgeProvider).running;
     final quota = QuotaBoard.board(_accounts);
     return AppPage.list(
       title: '账号渠道',
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('仅本页「测试发送」可用(实验,未真机联调),主聊天/群编排未通电。Dot/Gemini 仅手动浏览;配代理的账号暂拒发,不会直连泄漏。'),
-          children: [ListTile(title: Text('实验阶段:仅测试发送'))],
+          footer: Text('主聊天/蜂巢模型角色在本页网络门内开启(实验,纯文本,未真机联调,仅 cookie 会话核实账号);本页「测试发送」走同一实验派发路径。Muse 无额度抓取源:须在额度板人工确认已用百分比后才可发送,未知/>=85% 拒发保号。Instinct/Grok 为通用 DOM 选择器未联调。Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
+          children: [ListTile(title: Text('主聊天/蜂巢角色:开总开关+渠道开关,账号启用且额度已知后在下方开启'))],
         ),
         if (AntiBanPolicy.sharedEgressRisk(_accounts))
           const SettingsSection(
@@ -523,12 +666,24 @@ for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_c
             SettingsSwitchTile(
               icon: AppIcons.privacy,
               title: '主聊天/蜂巢模型角色',
-              subtitle: '把已选账号渠道注册为与 DeepSeek/OpenAI 同级的模型 route(实验,纯文本;custom 非幂等,重试可能双发)',
-              value: ref.watch(accountMainChatBridgeProvider).running,
-              onChanged: switches.loaded && switches.master
+              subtitle: bridgeRunning
+                  ? '已开启:已选账号渠道已注册为与 DeepSeek/OpenAI 同级的模型 route(实验,纯文本;custom 非幂等,重试可能双发)'
+                  : !switches.master
+                  ? '先开总开关,再开启把已选账号渠道注册为模型 route'
+                  : '把已选账号渠道注册为与 DeepSeek/OpenAI 同级的模型 route(实验,纯文本;custom 非幂等,重试可能双发)',
+              value: bridgeRunning,
+              // 总开关关也允许点:让 start() 的 gate_closed/no_selectable_roles
+              // 经 _guard 翻译成可操作提示,而不是灰开关无声拒绝。
+              onChanged: switches.loaded
                   ? (v) => unawaited(_guard(() async {
                         final bridge = ref.read(accountMainChatBridgeProvider);
-                        if (v) { await bridge.start(); } else { await bridge.stop(); }
+                        if (v) {
+                          await bridge.start();
+                          _snack('主聊天/蜂巢模型角色已开启');
+                        } else {
+                          await bridge.stop();
+                          _snack('主聊天/蜂巢模型角色已关闭');
+                        }
                       }))
                   : null,
             ),
@@ -583,18 +738,7 @@ for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_c
                       ],
                     ),
                     Text(
-                      '${_channelLabels[_accounts[i].channel]} · '
-                      '${_accounts[i].needsAuth
-                          ? '需重新登录'
-                          : _accounts[i].authenticated
-                          ? switch (_accounts[i].authSource) {
-                              AuthSource.verified => '已登录(cookie 核实,未服务器核实)',
-                              AuthSource.userAttested => '已登录(用户自证)',
-                              AuthSource.none => '已登录(来源未知)',
-                            }
-                          : '未登录'}'
-                      '${quota[i] == null ? '' : ' · 已用 ${quota[i]!.usedPercent}%'}'
-                      '${_accounts[i].hasProxy ? ' · 代理已配(暂拒发)' : ''}',
+                      _accountSubtitle(_accounts[i], quota[i]),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                     const SizedBox(height: 6),
@@ -659,9 +803,12 @@ for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_c
                   children: [
                     Text(quota[i] == null ? '未知/不可用' : '${quota[i]!.usedPercent}%(${quota[i]!.quotaSource == 'fetched' ? '抓取' : '人工'})'),
                     if (!QuotaFetch.supports(_accounts[i].channel) && _accounts[i].channel != AccountChannel.gemini && _accounts[i].channel != AccountChannel.dot)
+                      // 人工确认是本地自证落盘,不发请求:总开关/渠道门/
+                      // 登录态/冷却都不挡录入(与 store recordManualQuota
+                      // 口径一致);显示条件已排除抓取渠道与 Dot/Gemini。
                       TextButton(
-                        onPressed: !switches.master || !switches.channels.contains(_accounts[i].channel) || !_accounts[i].authenticated || _accounts[i].needsAuth || _accounts[i].cooldownUntilMs > DateTime.now().millisecondsSinceEpoch || _accounts[i].busyUntilMs > DateTime.now().millisecondsSinceEpoch || AntiBanPolicy.isQuarantined(_accounts[i].channel) ? null : () => unawaited(_manualQuota(_accounts[i])),
-                        child: const Text('确认额度'),
+                        onPressed: () => unawaited(_manualQuota(_accounts[i])),
+                        child: const Text('人工确认额度'),
                       ),
                     if (QuotaFetch.supports(_accounts[i].channel))
                       TextButton(
@@ -812,7 +959,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
         await _store.confirmFirstAuth(fresh, loginConfirmed: true, source: source);
       }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录已确认。回列表:打开账号开关启用,再到额度板点「确认额度」(填已用%,没用过填0),然后测试发送')));
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录已确认。回列表:打开账号开关启用,再到额度板点「人工确认额度」(填已用%,没用过填0),然后测试发送')));
         Navigator.of(context).pop();
       }
     } catch (e) {
