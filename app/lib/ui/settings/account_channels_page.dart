@@ -7,7 +7,10 @@ import 'dart:math';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -868,10 +871,29 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                   actions: [SizedBox.shrink()],
                 ),
                 Expanded(
-                  child: AndroidView(
+                  // 混合合成(Hybrid Composition):普通 AndroidView 走
+                  // 虚拟显示,WebView 在虚拟显示上不渲染(白屏+
+                  // FrameEvents updateAcquireFence 找不到帧,2.6.49
+                  // 云手机实测)。initExpensiveAndroidView 让原生
+                  // View 直接进视图层级合成,WebView 正常出帧。
+                  child: PlatformViewLink(
                     viewType: AccountProfileStoreBridge.loginViewType,
-                    creationParams: _params,
-                    creationParamsCodec: const StandardMessageCodec(),
+                    surfaceFactory: (context, controller) => AndroidViewSurface(
+                      controller: controller as AndroidViewController,
+                      gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+                      hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+                    ),
+                    onCreatePlatformView: (params) {
+                      return PlatformViewsService.initExpensiveAndroidView(
+                        id: params.id,
+                        viewType: AccountProfileStoreBridge.loginViewType,
+                        layoutDirection: TextDirection.ltr,
+                        creationParams: _params,
+                        creationParamsCodec: const StandardMessageCodec(),
+                      )
+                        ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+                        ..create();
+                    },
                   ),
                 ),
               ],

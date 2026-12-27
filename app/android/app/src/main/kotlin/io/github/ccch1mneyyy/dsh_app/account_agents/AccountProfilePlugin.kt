@@ -20,6 +20,9 @@ import android.widget.TextView
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
+import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -8090,8 +8093,7 @@ private class AccountLoginView(
     private fun allowedUrl(
         url: String?, allowedHosts: List<String>, isMainFrame: Boolean = false,
     ): Boolean {
-        // data/blob/about:主帧只放 about:blank,子资源 data/blob
-        // 放行(iframe data/blob 由 JS 守卫+CSP frame-src 拦)。
+        // data/blob/about:主帧只放 about:blank,子资源 data/blob 放行。
         val scheme = try { URI(url ?: "").scheme?.lowercase() } catch (e: Exception) { null }
         if (scheme == "about") return url == "about:blank"
         if (scheme == "data" || scheme == "blob") return !isMainFrame
@@ -8158,8 +8160,13 @@ private class AccountLoginView(
         @Suppress("UNCHECKED_CAST")
         val allowedHosts = (args?.get("allowedHosts") as? List<String>)
             ?.map { it.lowercase().trim() }?.filter { it.isNotEmpty() }?.distinct() ?: emptyList()
-        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        // 登录面是普通 WebView(2.6.50):不再注入 trafficGuardJs/
+        // CSP、不装 SW 守卫——守卫锁 fetch/XHR/WS/Worker+severProto
+        // 会掐死 muse.ai 等 SPA(白屏根因之二)。隔离靠每账号
+        // 独占 profile+原生 shouldIntercept 公网 https+门控,不靠
+        // JS 守卫;故不再要求 DOCUMENT_START_SCRIPT。DOM 发送面
+        // 守卫不变。
+        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
         val boundRaw = if (profileId == null) null else
             context.getSharedPreferences("account_profile_bindings", Context.MODE_PRIVATE)
                 .getString(profileId, null)
@@ -8221,10 +8228,8 @@ private class AccountLoginView(
                 setPadding(48, 48, 48, 48)
             })
         } else {
-            // 登录序与 DOM 同表:先登记 scope 再装 SW 守卫再
-            // 建面加载。任一步失败都有登记句柄可 destroyMatching
-            // 重试 + watchdog 交接,不出现装守卫后注册被拒的
-            // 孤守卫自锁(重开守卫在场 clear 永久拒绝)。
+            // 先登记 scope 再建面加载:失败都有登记句柄可
+            // destroyMatching 重试 + watchdog 交接。
             var registered = false
             try {
                 scopeKey = WebViewScopeRegistry.register(
@@ -8257,44 +8262,23 @@ private class AccountLoginView(
                 })
             }
             if (registered) {
-                var swOk = true
+                // 登录面不装 SW 守卫(2.6.50,见 supported 处注释):
+                // 登记后直接建普通 WebView 加载。
                 try {
-                    uninstallSw = ServiceWorkerGuard.install { url, isMainFrame ->
-                        gateOpenNow() && (allowedUrl(url, allowedHosts, isMainFrame) ||
-                            isPublicHttps(url) ||
-                            url.startsWith("data:") || url.startsWith("blob:") ||
-                            url == "about:blank")
-                    }
+                    val wv = makeWebView(profileId!!, allowedHosts)
+                    webView = wv
+                    active = this
+                    container.addView(wv, FrameLayout.LayoutParams(-1, -1))
+                    wv.loadUrl(loginUrl!!)
+                    handler.postDelayed(gateWatchdog, 250)
                 } catch (e: Exception) {
-                    swOk = false
-                    swInstallFailed = true
-                }
-                if (!swOk) {
-                    // SW 安装失败:登记在场,teardown 清理确认才
-                    // 墓碑结算;未确认 teardownLogin 退避续排 +
-                    // destroyMatching 可重试,不假结算。
+                    // 建面失败:teardown 确认后墓碑结算;
+                    // 未确认登记保留 + teardownLogin 退避续排。
                     teardownLogin(false)
                     container.addView(TextView(context).apply {
-                        text = "隔离登录不可用:流量守卫安装失败。已拒绝加载,不会使用共享 profile。"
+                        text = "隔离登录不可用:创建失败。已拒绝加载,不会使用共享 profile。"
                         setPadding(48, 48, 48, 48)
                     })
-                } else {
-                    try {
-                        val wv = makeWebView(profileId!!, allowedHosts)
-                        webView = wv
-                        active = this
-                        container.addView(wv, FrameLayout.LayoutParams(-1, -1))
-                        wv.loadUrl(loginUrl!!)
-                        handler.postDelayed(gateWatchdog, 250)
-                    } catch (e: Exception) {
-                        // 建面失败:teardown 确认后墓碑结算;
-                        // 未确认登记保留 + teardownLogin 退避续排。
-                        teardownLogin(false)
-                        container.addView(TextView(context).apply {
-                            text = "隔离登录不可用:创建失败。已拒绝加载,不会使用共享 profile。"
-                            setPadding(48, 48, 48, 48)
-                        })
-                    }
                 }
             }
         }
@@ -8303,19 +8287,11 @@ private class AccountLoginView(
     @SuppressLint("SetJavaScriptEnabled")
     private fun makeWebView(profileId: String, allowedHosts: List<String>): WebView {
         val wv = WebView(context)
-        // WS/fetch/XHR/SW 逃拦截守卫全 frame 注入(子窗同守卫);
-        // guardJs 须在 try 外声明,onPageStarted 兜底注入同脚本。
-        val guardJs = trafficGuardJs(
-            if (gateChannel == "custom") emptyList() else allowedHosts,
-            if (gateChannel == "custom") gateOrigin else null,
-            includeIdp = gateChannel != "custom",
-            includeCaptcha = gateChannel != "custom",
-            loginMode = true,
-        )
+        // 登录面普通 WebView(2.6.50):不注入 trafficGuardJs/CSP,
+        // 子窗同理;流量约束只走原生 shouldIntercept+门控。
         try {
             // 必须在任何加载前绑定 profile,否则落默认 profile 串号。
             WebViewCompat.setProfile(wv, profileId)
-            WebViewCompat.addDocumentStartJavaScript(wv, guardJs, setOf("*"))
         } catch (e: Exception) {
             // 建面半成品销毁后才抛;销毁失败保留孤儿句柄待
             // teardown 重试,不留无登记活面冒充已销毁。
@@ -8386,7 +8362,23 @@ private class AccountLoginView(
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 if (!gateOpenNow() || !(allowed(url, true) || isPublicHttps(url))) { view.stopLoading(); return }
                 showStatus("正在加载登录页…")
-                view.evaluateJavascript(guardJs, null)
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                // 渲染进程退出后该 WebView 不可复用:摘面+可见提示,
+                // 返回重进新建;teardown 仍负责销毁句柄结算。
+                Log.w("AccountLogin", "render process gone crashed=${detail.didCrash()}")
+                container.removeView(view)
+                val wasMain = view === webView
+                if (wasMain) webView = null else children.remove(view)
+                try { view.destroy() } catch (_: Exception) { orphanedWebViews.add(view) }
+                // 子窗退出只摘子窗回主面,不拿状态条盖住主面;
+                // 主面退出才可见提示重进(子窗还在则先露子窗)。
+                if (wasMain && children.isEmpty()) {
+                    showStatus("登录页渲染进程已退出。返回上一页,重新点「登录」再试。")
+                } else if (!wasMain) {
+                    webView?.let { it.visibility = View.VISIBLE; it.requestFocus() }
+                }
+                return true
             }
             override fun onPageFinished(view: WebView, url: String) { hideStatus() }
             override fun onReceivedError(
@@ -8411,6 +8403,21 @@ private class AccountLoginView(
             }
         }
         wv.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                // 登录页白屏诊断:页面 console 错误进 logcat(只记
+                // 级别/来源行号/消息,不记 cookie/凭据)。
+                // 来源只留 path 前段(查询串可能带令牌),消息截断。
+                val msg = "${consoleMessage.messageLevel()} " +
+                    "${consoleMessage.sourceId().substringBefore('?')}" +
+                    ":${consoleMessage.lineNumber()} " +
+                    consoleMessage.message().take(500)
+                if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    Log.e("AccountLogin", msg)
+                } else {
+                    Log.i("AccountLogin", msg)
+                }
+                return true
+            }
             override fun onCreateWindow(
                 view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message,
             ): Boolean {
