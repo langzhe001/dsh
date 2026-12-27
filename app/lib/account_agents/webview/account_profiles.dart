@@ -53,7 +53,7 @@ const domAssistantSelectors = [
 /// 销毁旧代际 scope 并通知原生 destroyWebViews;页面 dispose
 /// 亦走同一入口。无 scope 不冒充已销毁,原生失败如实回 false。
 class AccountWebViewScope {
-  const AccountWebViewScope({required this.kind, required this.channel, required this.accountId, required this.profileId, required this.gateEpoch, this.origin});
+  const AccountWebViewScope({required this.kind, required this.channel, required this.accountId, required this.profileId, required this.gateEpoch, this.origin, this.nonce});
   final String kind; // login | dom
   final AccountChannel channel;
   final String accountId;
@@ -66,9 +66,14 @@ class AccountWebViewScope {
   /// 也不以空 origin 冒充已销毁。
   final String? origin;
 
+  /// 登录面创建代次标识:每次重新打开登录页生成新 nonce,
+  /// 原生待结算销毁只拦同 nonce 的晚到旧面,不拦同 epoch
+  /// 合法重开(A2 墓碑认账记 pending 曾永久误拦重开)。
+  final String? nonce;
+
   AccountWebViewScope withEpoch(int epoch) => AccountWebViewScope(
       kind: kind, channel: channel, accountId: accountId,
-      profileId: profileId, gateEpoch: epoch, origin: origin);
+      profileId: profileId, gateEpoch: epoch, origin: origin, nonce: nonce);
 
   bool sameAs(AccountWebViewScope other) =>
       kind == other.kind &&
@@ -76,7 +81,8 @@ class AccountWebViewScope {
       accountId == other.accountId &&
       profileId == other.profileId &&
       gateEpoch == other.gateEpoch &&
-      origin == other.origin;
+      origin == other.origin &&
+      nonce == other.nonce;
 
   // 值相等:pending/failed 销毁登记按值去重,同 scope 两对象
   // 不双登记双销毁竞态(一成一败残留 failed 假未销毁)。
@@ -86,7 +92,7 @@ class AccountWebViewScope {
 
   @override
   int get hashCode =>
-      Object.hash(kind, channel, accountId, profileId, gateEpoch, origin);
+      Object.hash(kind, channel, accountId, profileId, gateEpoch, origin, nonce);
 }
 
 abstract final class AccountProfileStoreBridge {
@@ -99,6 +105,7 @@ abstract final class AccountProfileStoreBridge {
   static final _pendingDestroys = <AccountWebViewScope, Future<bool>>{};
   static final _failedDestroys = <AccountWebViewScope>{};
   static bool _flipListenerInstalled = false;
+  static int _loginNonceSeq = 0;
 
   static String _scopeKey(String kind, String accountId) => '$kind:$accountId';
   static List<AccountWebViewScope> get activeScopes => List.unmodifiable(_scopes.values);
@@ -241,13 +248,22 @@ abstract final class AccountProfileStoreBridge {
     } else if (kind == 'dom' && account.channel == AccountChannel.custom) {
       origin = account.customSiteOrigin;
     }
+    final existing = _scopes[_scopeKey(kind, account.id)];
+    if (existing != null &&
+        existing.channel == account.channel &&
+        existing.profileId == account.profileId &&
+        existing.gateEpoch == _gateEpoch &&
+        existing.origin == origin) {
+      return existing;
+    }
     final scope = AccountWebViewScope(
       kind: kind, channel: account.channel, accountId: account.id,
       profileId: account.profileId, gateEpoch: _gateEpoch,
-      origin: origin);
-    final existing = _scopes[_scopeKey(kind, account.id)];
+      origin: origin,
+      nonce: kind == 'login'
+          ? 'login-${DateTime.now().microsecondsSinceEpoch}-${++_loginNonceSeq}'
+          : null);
     if (existing != null) {
-      if (existing.sameAs(scope)) return existing;
       // 异 epoch/origin/profile 的旧面仍登记:不静默覆盖丢失
       // 旧登记,先跟踪销毁旧面并 fail-closed 拒新登记,销毁
       // 确认后重试才开新面。
@@ -268,6 +284,7 @@ abstract final class AccountProfileStoreBridge {
             'profileId': scope.profileId,
             'gateEpoch': scope.gateEpoch,
             'origin': scope.origin,
+            'nonce': scope.nonce,
           }) ??
           false;
     } catch (_) {
@@ -392,8 +409,9 @@ abstract final class AccountProfileStoreBridge {
     if (descriptor == null || descriptor.authHosts.isEmpty || descriptor.loginUrl.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
-    _registerScope('login', account);
+    final scope = _registerScope('login', account);
     return {
+      'nonce': scope.nonce,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,

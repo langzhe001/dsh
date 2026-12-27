@@ -290,8 +290,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val profileId = call.argument<String>("profileId") ?: ""
                 val epoch = (call.argument<Number>("gateEpoch"))?.toLong() ?: -1L
                 val origin = call.argument<String>("origin")
+                val nonce = call.argument<String>("nonce")
                 result.success(
-                    WebViewScopeRegistry.destroyMatching(kind, channel, accountId, profileId, epoch, origin),
+                    WebViewScopeRegistry.destroyMatching(kind, channel, accountId, profileId, epoch, origin, nonce),
                 )
             }
             "createProfile", "deleteProfile", "listProfiles", "existsProfile", "captureCookies" -> {
@@ -5519,6 +5520,7 @@ private object WebViewScopeRegistry {
     data class Entry(
         val kind: String, val channel: String, val accountId: String,
         val profileId: String, val epoch: Long, val origin: String? = null,
+        val nonce: String? = null,
         val destroy: () -> Boolean,
     )
 
@@ -5540,7 +5542,9 @@ private object WebViewScopeRegistry {
     private val entries = mutableMapOf<String, Holder>()
     private val destroyedKeys = linkedSetOf<String>()
     private val destroyFailures = mutableMapOf<String, Long>()
-    private val pendingDestroys = linkedMapOf<String, Long>()
+    private data class PendingDestroy(val at: Long, val nonce: String?)
+    private val pendingDestroys = linkedMapOf<String, PendingDestroy>()
+    private val destroyedNonces = linkedSetOf<String>()
     private var seq = 0L
 
     // 墓碑帽足够大:逐出墓碑会让已确认销毁重变待结算永久 false。
@@ -5661,6 +5665,25 @@ private object WebViewScopeRegistry {
     private fun tombstone(e: Entry) =
         addTombstoneKey(tombKey(baseKey(e), e.channel, e.origin))
 
+    private fun noteDestroyedNonce(nonce: String?) {
+        if (nonce.isNullOrEmpty()) return
+        synchronized(entries) {
+            destroyedNonces.add(nonce)
+            while (destroyedNonces.size > TOMBSTONE_CAP) {
+                destroyedNonces.remove(destroyedNonces.first())
+            }
+        }
+    }
+
+    private fun addPendingDestroy(key: String, nonce: String?) {
+        synchronized(entries) {
+            val prev = pendingDestroys[key]
+            pendingDestroys[key] = PendingDestroy(
+                prev?.at ?: System.currentTimeMillis(), nonce ?: prev?.nonce,
+            )
+        }
+    }
+
     // 销毁一次:成功摘登记+墓碑;失败记首次失败时刻并保留登记
     // 可重试,永不因过期摘登记/记墓碑/回 true。
     private fun destroyHolder(holder: Holder): Boolean {
@@ -5671,6 +5694,7 @@ private object WebViewScopeRegistry {
                 destroyFailures.remove(holder.id)
             }
             tombstone(holder.entry)
+            noteDestroyedNonce(holder.entry.nonce)
             return true
         }
         synchronized(entries) {
@@ -5702,9 +5726,13 @@ private object WebViewScopeRegistry {
             // 先于旧 epoch 创建到达):新面不得加载后靠后续重试才
             // 毁;拒绝登记,条件墓碑结算后重试。旧 epoch 待结算不
             // 堵新代际登记(旧创建会被门 epoch 复查拒绝并记墓碑)。
+            if (entry.nonce != null && destroyedNonces.contains(entry.nonce)) {
+                throw IllegalStateException("WEBVIEW_DESTROY_PENDING")
+            }
             val entryGroup = tombGroup(tombKey(baseKey(entry), entry.channel, entry.origin))
-            if (pendingDestroys.keys.any {
-                    tombGroup(it) == entryGroup && tombEpoch(it) >= entry.epoch
+            if (pendingDestroys.entries.any { (k, v) ->
+                    tombGroup(k) == entryGroup && tombEpoch(k) >= entry.epoch &&
+                        (v.nonce == null || entry.nonce == null || v.nonce == entry.nonce)
                 }
             ) {
                 throw IllegalStateException("WEBVIEW_DESTROY_PENDING")
@@ -5757,6 +5785,7 @@ private object WebViewScopeRegistry {
         if (holder != null) {
             synchronized(entries) { destroyFailures.remove(id) }
             tombstone(holder.entry)
+            noteDestroyedNonce(holder.entry.nonce)
         } else {
             val base = id.substringBefore("#")
             val channel = base.split(":").getOrNull(1) ?: ""
@@ -5781,6 +5810,7 @@ private object WebViewScopeRegistry {
     fun markDestroyedBase(
         kind: String, channel: String, accountId: String,
         profileId: String, epoch: Long, origin: String? = null,
+        nonce: String? = null,
     ) {
         if (!validScopeArgs(kind, channel, accountId, profileId, epoch, origin)) return
         val base = baseKey(kind, channel, accountId, profileId, epoch)
@@ -5794,17 +5824,21 @@ private object WebViewScopeRegistry {
             ) return
         }
         addTombstoneKey(tombKey(base, channel, origin))
+        noteDestroyedNonce(nonce)
     }
 
     fun destroyMatching(
         kind: String, channel: String, accountId: String,
         profileId: String, epoch: Long, origin: String? = null,
+        nonce: String? = null,
     ): Boolean {
         if (!validScopeArgs(kind, channel, accountId, profileId, epoch, origin)) {
             return false
         }
         val wantBase = baseKey(kind, channel, accountId, profileId, epoch)
         val wantKey = tombKey(wantBase, channel, origin)
+        fun nonceMatches(e: Entry): Boolean =
+            nonce == null || e.nonce == null || e.nonce == nonce
         var toDestroy: List<Holder> = emptyList()
         synchronized(entries) {
             // 销毁 origin 精确:只毁同 kind/渠道/账号/profile/
@@ -5813,7 +5847,7 @@ private object WebViewScopeRegistry {
             toDestroy = entries.values.filter {
                 it.entry.kind == kind && it.entry.channel == channel &&
                     it.entry.accountId == accountId && it.entry.profileId == profileId &&
-                    it.entry.epoch == epoch &&
+                    it.entry.epoch == epoch && nonceMatches(it.entry) &&
                     originMatches(channel, it.entry.origin, origin)
             }
             if (toDestroy.isEmpty()) {
@@ -5825,7 +5859,7 @@ private object WebViewScopeRegistry {
                     it.entry.kind == kind && it.entry.channel == channel &&
                         it.entry.accountId == accountId &&
                         it.entry.profileId == profileId &&
-                        it.entry.epoch < epoch &&
+                        it.entry.epoch < epoch && nonceMatches(it.entry) &&
                         originMatches(channel, it.entry.origin, origin)
                 }
                 if (olderLive.isNotEmpty()) {
@@ -5848,13 +5882,11 @@ private object WebViewScopeRegistry {
                         it.entry.kind == kind && it.entry.channel == channel &&
                             it.entry.accountId == accountId &&
                             it.entry.profileId == profileId &&
-                            it.entry.epoch == epoch &&
+                            it.entry.epoch == epoch && nonceMatches(it.entry) &&
                             originMatches(channel, it.entry.origin, origin)
                     }
                     if (!sameEpochLive) {
-                        pendingDestroys.getOrPut(wantKey) {
-                            System.currentTimeMillis()
-                        }
+                        addPendingDestroy(wantKey, nonce)
                     }
                     return !sameEpochLive
                 }
@@ -5876,9 +5908,7 @@ private object WebViewScopeRegistry {
                         // 旧墓碑认账曾放行 dispose 后晚到建面
                         // 复活);不连带清他 epoch 待结算。新
                         // epoch 重开 pending epoch 更小不堵。
-                        pendingDestroys.getOrPut(wantKey) {
-                            System.currentTimeMillis()
-                        }
+                        addPendingDestroy(wantKey, nonce)
                         return true
                     }
                     // 更新代际/异 origin 活面不得冒充已销毁;
@@ -5890,16 +5920,14 @@ private object WebViewScopeRegistry {
                                 it.entry.profileId == profileId
                         }
                     ) {
-                        pendingDestroys.getOrPut(wantKey) {
-                            System.currentTimeMillis()
-                        }
+                        addPendingDestroy(wantKey, nonce)
                         return false
                     }
                     // 无活面无墓碑:记待结算回 false(fail-closed
                     // 防登记竞态),永不靠过期回 true;条件墓碑
                     // (markDestroyedBase/teardown 确认)才结算。
                     // 待结算永不因上限逐出(逐出即放行竞态新面)。
-                    pendingDestroys.getOrPut(wantKey) { System.currentTimeMillis() }
+                    addPendingDestroy(wantKey, nonce)
                     return false
                 }
             }
@@ -5909,6 +5937,7 @@ private object WebViewScopeRegistry {
             // 真毁结算清本请求待结算(墓碑键为活面 origin,
             // 与请求 origin 异键时待结算不残留待永久)。
             synchronized(entries) { pendingDestroys.remove(wantKey) }
+            noteDestroyedNonce(nonce)
         }
         return ok
     }
@@ -8051,6 +8080,7 @@ private class AccountLoginView(
         val accountId = args?.get("accountId") as? String
         val channel = args?.get("channel") as? String
         val loginUrl = args?.get("loginUrl") as? String
+        val loginNonce = args?.get("nonce") as? String
         @Suppress("UNCHECKED_CAST")
         val allowedHosts = (args?.get("allowedHosts") as? List<String>)
             ?.map { it.lowercase().trim() }?.filter { it.isNotEmpty() }?.distinct() ?: emptyList()
@@ -8107,7 +8137,7 @@ private class AccountLoginView(
         fun markLoginDestroyedBase() {
             WebViewScopeRegistry.markDestroyedBase(
                 "login", channel ?: "", accountId ?: "",
-                profileId ?: "", gateEpochAtStart, gateOrigin,
+                profileId ?: "", gateEpochAtStart, gateOrigin, loginNonce,
             )
         }
         if (!supported || profileId == null || !bindingOk || !authHostsOk || !urlOk || allowedHosts.isEmpty() || !gateOk) {
@@ -8127,6 +8157,7 @@ private class AccountLoginView(
                     WebViewScopeRegistry.Entry(
                         "login", channel ?: "", accountId ?: "",
                         profileId!!, gateEpochAtStart, origin = gateOrigin,
+                        nonce = loginNonce,
                     ) { destroyForGate() },
                 )
                 registered = true
@@ -8140,7 +8171,7 @@ private class AccountLoginView(
                         WebViewScopeRegistry.Entry(
                             "login", channel ?: "", accountId ?: "",
                             profileId!!, gateEpochAtStart,
-                            origin = gateOrigin,
+                            origin = gateOrigin, nonce = loginNonce,
                         ) { destroyForGate() },
                     )
                     pendingBaseTombstone = null

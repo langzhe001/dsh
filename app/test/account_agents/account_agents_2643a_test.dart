@@ -62,7 +62,7 @@ void main() {
     expect(kt, contains('teardownCapExhausted'));
     expect(kt, isNot(contains('if (teardownPending) handler.postDelayed(gateWatchdog, 500)')));
     // 异 origin 活面挡结算时记待结算,晚到本 origin 创建被拒。
-    expect(kt, contains('pendingDestroys.getOrPut(wantKey)'));
+    expect(kt, contains('addPendingDestroy(wantKey, nonce)'));
   });
 
   test('A2 cue notify信封旧ts/嵌套item旧ts整批历史不冒充', () {
