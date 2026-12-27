@@ -106,7 +106,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
         });
       }
     } catch (e) {
-      if (mounted) setState(() => _error = '$e');
+      if (mounted) setState(() => _error = '$e'.replaceFirst('Bad state: ', ''));
     }
   }
 
@@ -149,7 +149,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       account = await _store.acknowledgeRisk(account, DateTime.now().millisecondsSinceEpoch);
     }
     if (enabled && !account.authenticated) {
-      _snack('尚未登录确认:先点「登录」在隔离 profile 内登录,再确认登录态');
+      _snack('先点「登录」登好,再点右上角「确认」');
       return;
     }
     await _store.setEnabled(account, enabled);
@@ -327,7 +327,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('人工确认额度'),
+        title: const Text('确认额度'),
         content: TextField(
           controller: controller,
           keyboardType: TextInputType.number,
@@ -447,8 +447,8 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
       children: [
         const SettingsSection(
           title: '当前范围',
-          footer: Text('发送尚未通电到主聊天/群编排:仅本页「测试发送」走实验派发路径(未真机联调,仅 cookie 会话核实账号)。Muse 无额度抓取源:须在额度板人工确认已用百分比后才可发送,未知/>=85% 拒发保号。Instinct/Grok 为通用 DOM 选择器未联调。Dot/Gemini 仅手动浏览。代理尚未接线:配了代理的账号发送会被拒绝,不会直连泄漏出口;未配代理走本机直连出口。'),
-          children: [ListTile(title: Text('主聊天发送未通电;仅本页实验测试发送'))],
+          footer: Text('仅本页「测试发送」可用(实验,未真机联调),主聊天/群编排未通电。Dot/Gemini 仅手动浏览;配代理的账号暂拒发,不会直连泄漏。'),
+          children: [ListTile(title: Text('实验阶段:仅测试发送'))],
         ),
         if (AntiBanPolicy.sharedEgressRisk(_accounts))
           const SettingsSection(
@@ -503,7 +503,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
           ),
         SettingsSection(
           title: '网络门(默认全关)',
-          footer: const Text('总开关与对应渠道开关同时打开才会连接。关=零请求、不读缓存。只用小号,主号不要进此工具。'),
+          footer: const Text('总开关+渠道开关都开才连接;关=零请求。只用小号。'),
           children: [
             SettingsSwitchTile(
               icon: AppIcons.privacy,
@@ -550,40 +550,56 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
           ),
         SettingsSection(
           title: '账号',
-          footer: const Text('每账号独占隔离 profile,不共享。启用须先确认封号风险并完成登录确认。'),
+          footer: const Text('每账号独立隔离,互不共享。登录确认后打开开关启用。'),
           children: [
             for (var i = 0; i < _accounts.length; i++)
-              ListTile(
-                title: Text(_accounts[i].label),
-                subtitle: Text(
-                  '${_channelLabels[_accounts[i].channel]} · '
-                  '${_accounts[i].needsAuth
-                      ? '需重新登录'
-                      : _accounts[i].authenticated
-                      ? switch (_accounts[i].authSource) {
-                          AuthSource.verified => '已登录(cookie 核实,未服务器核实)',
-                          AuthSource.userAttested => '已登录(用户自证,未验证)',
-                          AuthSource.none => '已登录(来源未知,未验证)',
-                        }
-                      : '未登录'} · '
-                  '额度已用 ${quota[i] == null ? '未知/不可用' : '${quota[i]!.usedPercent}%(缓存)'}'
-                  '${_accounts[i].hasProxy ? ' · 代理已配(未接线,拒绝发送防直连)' : ' · 直连出口'}',
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Row(
+                      children: [
+                        Expanded(child: Text(_accounts[i].label, style: Theme.of(context).textTheme.titleMedium)),
+                        if (_accounts[i].channel != AccountChannel.gemini)
+                          Switch(value: _accounts[i].enabled, onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v))),
+                        IconButton(icon: const Icon(AppIcons.delete), onPressed: () => unawaited(_delete(_accounts[i]))),
+                      ],
+                    ),
+                    Text(
+                      '${_channelLabels[_accounts[i].channel]} · '
+                      '${_accounts[i].needsAuth
+                          ? '需重新登录'
+                          : _accounts[i].authenticated
+                          ? switch (_accounts[i].authSource) {
+                              AuthSource.verified => '已登录(cookie 核实,未服务器核实)',
+                              AuthSource.userAttested => '已登录(用户自证)',
+                              AuthSource.none => '已登录(来源未知)',
+                            }
+                          : '未登录'}'
+                      '${quota[i] == null ? '' : ' · 已用 ${quota[i]!.usedPercent}%'}'
+                      '${_accounts[i].hasProxy ? ' · 代理已配(暂拒发)' : ''}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 6),
                     if (_accounts[i].channel == AccountChannel.gemini)
                       const Text('仅手动浏览')
-                    else ...[
-                      TextButton(onPressed: () => unawaited(_login(_accounts[i])), child: const Text('登录')),
-                      if (_accounts[i].channel != AccountChannel.dot)
-                        TextButton(
-                          onPressed: () => unawaited(_testSend(_accounts[i])),
-                          child: const Text('测试发送'),
-                        ),
-                      Switch(value: _accounts[i].enabled, onChanged: (v) => unawaited(_toggleEnabled(_accounts[i], v))),
-                    ],
-                    IconButton(icon: const Icon(AppIcons.delete), onPressed: () => unawaited(_delete(_accounts[i]))),
+                    else
+                      Row(
+                        children: [
+                          FilledButton.tonal(
+                            onPressed: () => unawaited(_login(_accounts[i])),
+                            child: Text(_accounts[i].authenticated && !_accounts[i].needsAuth ? '打开登录页' : '登录'),
+                          ),
+                          if (_accounts[i].channel != AccountChannel.dot) ...[
+                            const SizedBox(width: 8),
+                            TextButton(
+                              onPressed: () => unawaited(_testSend(_accounts[i])),
+                              child: const Text('测试发送'),
+                            ),
+                          ],
+                        ],
+                      ),
                   ],
                 ),
               ),
@@ -617,7 +633,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
           ),
         SettingsSection(
           title: '额度板',
-          footer: const Text('Cue/小豆抓取刷新(未联调,60 秒限频,排除/失败清额度停发);Muse/Hark/Instinct/Grok/Custom 人工确认录入(来源=人工);Dot/Gemini 无额度。过期/source 不符板面不供数。门关不供数。Muse>=85% 拒发,其余 85% 警告、100% 停号,额度未知/过期一律拒发不估算。cookie 核实不等于服务器核实。'),
+          footer: const Text('Cue/小豆可刷新抓取,其余人工确认。额度未知/过期一律拒发不估算;Muse 已用 ≥85% 拒发保号。'),
           children: [
             for (var i = 0; i < _accounts.length; i++)
               ListTile(
@@ -629,7 +645,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                     if (!QuotaFetch.supports(_accounts[i].channel) && _accounts[i].channel != AccountChannel.gemini && _accounts[i].channel != AccountChannel.dot)
                       TextButton(
                         onPressed: !switches.master || !switches.channels.contains(_accounts[i].channel) || !_accounts[i].authenticated || _accounts[i].needsAuth || _accounts[i].cooldownUntilMs > DateTime.now().millisecondsSinceEpoch || _accounts[i].busyUntilMs > DateTime.now().millisecondsSinceEpoch || AntiBanPolicy.isQuarantined(_accounts[i].channel) ? null : () => unawaited(_manualQuota(_accounts[i])),
-                        child: const Text('人工确认额度'),
+                        child: const Text('确认额度'),
                       ),
                     if (QuotaFetch.supports(_accounts[i].channel))
                       TextButton(
@@ -719,20 +735,20 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
     final epoch0 = AccountChannelGate.epoch;
     try {
       if (!await AccountProfileStoreBridge.isSupported()) {
-        throw StateError('本机 WebView 不支持多 profile,隔离登录不可用(不共享 profile 兜底)');
+        throw StateError('这台手机的 WebView 不支持账号隔离,无法安全登录(不会用共享空间凑合)');
       }
       await AccountProfileStoreBridge.create(widget.account);
       if (!mounted || AccountChannelGate.epoch != epoch0 ||
           !AccountChannelGate.allows(widget.account.channel)) {
         await AccountProfileStoreBridge.destroyLoginView(widget.account);
-        if (mounted) setState(() => _error = '渠道门已关闭/翻转,登录面已销毁');
+        if (mounted) setState(() => _error = '开关已关闭,登录页已关。回列表打开开关再进。');
         return;
       }
       final params = AccountProfileStoreBridge.loginViewParams(widget.account);
       _epochAtPrepare = epoch0;
       if (mounted) setState(() => _params = params);
     } catch (e) {
-      if (mounted) setState(() => _error = '$e');
+      if (mounted) setState(() => _error = '$e'.replaceFirst('Bad state: ', ''));
     }
   }
 
@@ -756,7 +772,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
           vault: AccountVault(),
           store: _store,
         );
-        if (mask.isEmpty) throw StateError('未捕获到登录 cookie,请完成登录后再确认');
+        if (mask.isEmpty) throw StateError('还没登上:请在页面里完成登录,看到主页后再点「确认」');
       }
       // 捕获渠道非空掩码=verified;无捕获步渠道=用户自证未验证。
       final source =
@@ -780,11 +796,11 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
         await _store.confirmFirstAuth(fresh, loginConfirmed: true, source: source);
       }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录态已确认(仍停用,回列表手动启用)')));
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录已确认,回列表打开开关即可启用')));
         Navigator.of(context).pop();
       }
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e'.replaceFirst('Bad state: ', ''))));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -806,24 +822,40 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
         actions: [
           TextButton(
             onPressed: _busy || _params == null ? null : () => unawaited(_confirmLogin()),
-            child: const Text('确认登录态'),
+            child: const Text('确认'),
           ),
         ],
       ),
       body: !gateOk
           ? const Center(
-              child: Padding(padding: EdgeInsets.all(24), child: Text('渠道门已关闭/翻转,登录面已销毁;请回列表重新打开开关后再登录')),
+              child: Padding(padding: EdgeInsets.all(24), child: Text('开关已关闭。回列表打开总开关和渠道开关,再点「登录」。')),
             )
           : _error != null
           ? Center(
-              child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!)),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_error!, textAlign: TextAlign.center),
+                    const SizedBox(height: 16),
+                    FilledButton.tonal(
+                      onPressed: () {
+                        setState(() => _error = null);
+                        unawaited(_prepare());
+                      },
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
             )
           : _params == null
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: [
                 const MaterialBanner(
-                  content: Text('协议/DOM 发送实验性未联调;主号永不进此工具,只用小号。Dot/Gemini 仅手动浏览。'),
+                  content: Text('只用小号登录。登好后点右上角「确认」。'),
                   actions: [SizedBox.shrink()],
                 ),
                 Expanded(
