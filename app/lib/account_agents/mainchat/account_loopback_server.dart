@@ -325,6 +325,8 @@ class AccountLoopbackServer {
   StreamSubscription<HttpRequest>? _subscription;
   Future<Uri>? _starting;
   int _idCounter = 0;
+  int _inFlight = 0;
+  static const int maxConcurrent = 8;
 
   bool get isRunning => _server != null;
   int? get port => _server?.port;
@@ -830,8 +832,38 @@ class AccountLoopbackServer {
   }
 
   Future<void> _serve(HttpRequest httpRequest) async {
+    // Pre-auth before buffering any body: loopback peer, bearer, gate,
+    // and a concurrency cap, so unauthenticated local processes cannot
+    // slow-drip bodies into memory (local DoS) while the gate is closed.
+    if (_inFlight >= maxConcurrent) {
+      await _writeQuietly(httpRequest.response,
+          _error(429, message: 'Too many concurrent requests.', type: 'server_error', code: 'too_many_requests'));
+      return;
+    }
+    _inFlight++;
     try {
-      final body = await _readBodyCapped(httpRequest);
+      final headers0 = <String, String>{};
+      httpRequest.headers.forEach((name, values) { headers0[name] = values.join(', '); });
+      final probe = AccountLoopbackRequest(
+        method: httpRequest.method, uri: httpRequest.uri, headers: headers0,
+        bodyBytes: const [],
+        remoteIsLoopback: httpRequest.connectionInfo?.remoteAddress.isLoopback ?? false,
+      );
+      AccountLoopbackResponse? denied;
+      if (!probe.remoteIsLoopback) {
+        denied = _error(403, message: 'This endpoint only accepts loopback connections.', type: 'permission_error', code: 'loopback_only');
+      } else if (!_isAuthorized(probe)) {
+        denied = _error(401, message: 'Missing or invalid bearer token.', type: 'authentication_error', code: 'invalid_api_key', headers: const <String, String>{'www-authenticate': 'Bearer'});
+      } else {
+        bool allowed;
+        try { allowed = await _gate(); } catch (_) { allowed = false; }
+        if (!allowed) {
+          denied = _error(403, message: 'The account-channel gate is closed.', type: 'permission_error', code: 'gate_denied');
+        }
+      }
+      if (denied != null) { await _writeQuietly(httpRequest.response, denied); return; }
+      final body = await _readBodyCapped(httpRequest)
+          .timeout(const Duration(seconds: 60), onTimeout: () => null);
       if (body == null) {
         await _writeQuietly(
           httpRequest.response,
@@ -869,6 +901,8 @@ class AccountLoopbackServer {
           code: 'internal_error',
         ),
       );
+    } finally {
+      _inFlight--;
     }
   }
 
