@@ -20,6 +20,12 @@ import '../vault/account_vault.dart';
 
 enum ProfileExistence { bound, absent, unboundOrMismatch }
 
+/// MULTI_PROFILE 判定三态(计划期0):unknown=尚未实测,
+/// 不得当支持;建号/create 须先实测,supported 才放行。
+/// unsupported/探针失败一律 fail-closed 整功能关闭,
+/// 不共享默认 profile 兜底(原生侧另有硬查,双保险)。
+enum MultiProfileVerdict { unknown, supported, unsupported }
+
 /// DOM 选择器单源:dom_sender generic 适配器与原生下发共用同一集,
 /// 原生在同源 iframe 文档内同样套用(跨源 iframe 不可达,如实失败)。
 const domComposerSelectors = [
@@ -377,6 +383,24 @@ abstract final class AccountProfileStoreBridge {
   /// 未实测(null)不预判,原生侧仍硬查。
   static bool? _supportedCache;
 
+  static MultiProfileVerdict get multiProfileVerdict => switch (_supportedCache) {
+        true => MultiProfileVerdict.supported,
+        false => MultiProfileVerdict.unsupported,
+        null => MultiProfileVerdict.unknown,
+      };
+
+  /// 登录面定位(计划 §3):只做登录/验证,无 app IPC/JS bridge,
+  /// 导航 https 认证域白名单;参数下发原生供审计同表核对。
+  static const loginSurfacePurpose = 'login-only';
+  static const loginSurfaceJsBridge = false;
+
+  /// 删号三处清理清单(计划 §6.3):vault 记录 + WebView
+  /// profile + store 元数据,全清才报成功;协调方为
+  /// AccountDeletionService,本类提供 profile 一处钩子
+  /// (deleteProfileVerified),vault 一处为
+  /// AccountVault.deleteAccount/verifyAccountCleared。
+  static const deletionCleanupPlaces = ['vault', 'webviewProfile', 'store'];
+
   /// 登录面导航白名单:描述符认证域(authHosts,与 cookie 域分开);
   /// 门关/custom origin 未 opt-in/gemini/无描述符为空(拒绝加载),
   /// 不在门外泄漏含 IdP 的白名单供他用。
@@ -396,6 +420,34 @@ abstract final class AccountProfileStoreBridge {
     }
   }
 
+  static bool _hostAllowed(String host, List<String> allowedHosts) =>
+      allowedHosts.any((h) => host == h || host.endsWith('.$h'));
+
+  /// 登录导航判定(与原生 urlOk 同表):https、无 userInfo、
+  /// 无反斜杠/控制字符;custom 须与 opt-in origin 精确一致,
+  /// 其余渠道 443/无端口且主机在认证域白名单(含子域)。
+  /// 门关/gemini/custom 未 opt-in 一律 false。
+  static bool isLoginNavigationAllowed(AccountRecord account, String url) {
+    final allowedHosts = allowedHostsFor(account);
+    if (allowedHosts.isEmpty) return false;
+    if (url.contains('\\') || url.runes.any((r) => r <= 0x20 || r == 0x7F)) {
+      return false;
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https' || uri.userInfo.isNotEmpty) {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty) return false;
+    if (account.channel == AccountChannel.custom) {
+      final origin =
+          'https://$host${uri.hasPort && uri.port != 443 ? ':${uri.port}' : ''}';
+      return origin == account.customSiteOrigin;
+    }
+    if (uri.hasPort && uri.port != 443) return false;
+    return _hostAllowed(host, allowedHosts);
+  }
+
   /// 登录面创建参数;门关/gemini/无描述符直接抛,不产出可加载参数。
   static Map<String, Object?> loginViewParams(AccountRecord account) {
     _requireValidIds(account);
@@ -409,9 +461,14 @@ abstract final class AccountProfileStoreBridge {
     if (descriptor == null || descriptor.authHosts.isEmpty || descriptor.loginUrl.isEmpty) {
       throw StateError('CHANNEL_NO_LOGIN_DESCRIPTOR');
     }
+    if (!isLoginNavigationAllowed(account, descriptor.loginUrl)) {
+      throw StateError('LOGIN_URL_NOT_ALLOWLISTED');
+    }
     final scope = _registerScope('login', account);
     return {
       'nonce': scope.nonce,
+      'purpose': loginSurfacePurpose,
+      'jsBridge': loginSurfaceJsBridge,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': account.channel.name,
@@ -431,17 +488,30 @@ abstract final class AccountProfileStoreBridge {
   }
 
   static Future<bool> isSupported() async {
-    final ok = await _channel.invokeMethod<bool>('isSupported') ?? false;
-    _supportedCache = ok;
-    return ok;
+    try {
+      final ok = await _channel.invokeMethod<bool>('isSupported') ?? false;
+      _supportedCache = ok;
+      return ok;
+    } catch (_) {
+      // 探针失败(原生未接线/异常)=不支持,fail-closed;
+      // 再次调用可重探恢复,不永久锁死也不默认放行。
+      _supportedCache = false;
+      return false;
+    }
+  }
+
+  /// 建号前判定门(计划期0出口):未实测先实测,不支持明确
+  /// 拒绝建号,不等原生 createProfile 才失败。
+  static Future<void> requireMultiProfileSupported() async {
+    if (_supportedCache == true) return;
+    if (!await isSupported()) {
+      throw StateError('MULTI_PROFILE_UNSUPPORTED');
+    }
   }
 
   /// 建 profile 并绑定账号:门开+非 gemini+描述符域下发原生。
   static Future<void> create(AccountRecord account) async {
     _requireValidIds(account);
-    if (_supportedCache == false) {
-      throw StateError('MULTI_PROFILE_UNSUPPORTED');
-    }
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
@@ -450,6 +520,14 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('CHANNEL_NO_COOKIE_DESCRIPTOR');
     }
     final epoch0 = AccountChannelGate.epoch;
+    await requireMultiProfileSupported();
+    // 探针在途门翻转:不以旧代际继续建 profile。
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw StateError('PROFILE_CREATE_GATE_FLIPPED');
+    }
     final ok = await _channel.invokeMethod<bool>('createProfile', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -511,6 +589,20 @@ abstract final class AccountProfileStoreBridge {
       'absent' => ProfileExistence.absent,
       _ => ProfileExistence.unboundOrMismatch,
     };
+  }
+
+  /// 删号三处清理的 profile 一处钩子:先销毁 login/DOM 活面,
+  /// 再删 profile,最后 exists 复读 absent 才回 true。
+  /// 关门状态下也必须能清理,故不查门;任一步未确认回 false,
+  /// 协调方不得据此删 store 元数据报完整删除。
+  static Future<bool> deleteProfileVerified(AccountRecord account) async {
+    _requireValidIds(account);
+    var ok = await destroyWebViewScope('login', account.id);
+    ok = await destroyWebViewScope('dom', account.id) && ok;
+    if (await exists(account) != ProfileExistence.absent) {
+      await delete(account.profileId, account.id);
+    }
+    return ok && await exists(account) == ProfileExistence.absent;
   }
 
   /// 门开+账号渠道匹配+URL 域在描述符白名单内时,原生捕获 cookie

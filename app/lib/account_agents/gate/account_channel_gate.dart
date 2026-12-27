@@ -12,11 +12,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// 账号通道种类。gemini 仅手动浏览(D-4 默认),不自动化。
 enum AccountChannel { muse, hark, cue, xiaodou, dot, custom, gemini, instinct, grok }
 
-class AccountGateClosedException implements Exception {
-  const AccountGateClosedException(this.channel);
+class AccountGateClosedException extends StateError {
+  AccountGateClosedException(this.channel)
+      : super('账号通道未开启${channel == null ? '' : '(${channel!.name})'},请到设置打开对应开关');
   final AccountChannel? channel;
-  @override
-  String toString() => '账号通道未开启${channel == null ? '' : '(${channel!.name})'},请到设置打开对应开关';
 }
 
 class AccountChannelSwitches {
@@ -487,7 +486,7 @@ abstract final class AccountChannelGate {
   static bool allowsCustomOrigin(String? origin) =>
       origin != null && allows(AccountChannel.custom) && (_memory?.customOrigins.contains(origin) ?? false);
   static void requireCustomOrigin(String? origin) {
-    if (!allowsCustomOrigin(origin)) throw const AccountGateClosedException(AccountChannel.custom);
+    if (!allowsCustomOrigin(origin)) throw AccountGateClosedException(AccountChannel.custom);
   }
 
   /// 发起任何账号通道请求/读缓存前调用;关时抛类型化异常(不靠文案判门)。
@@ -500,5 +499,157 @@ abstract final class AccountChannelGate {
   /// 发送捕获 epoch 后逐阶段复查:关门/翻转即停,不续下一阶段。
   static void requireEpoch(AccountChannel channel, int capturedEpoch) {
     if (!allows(channel) || epoch != capturedEpoch) throw AccountGateClosedException(channel);
+  }
+
+  // ---- 期0/1 四处拦截定版(计划 §3/§7):请求/重定向/WebView 导航/
+  // 后台轮询共用同一 fail-closed 判定,任一处不得自开后门。默认全关:
+  // 未加载/master 关/渠道未 opt-in 时四处全拦。重定向与导航额外复验
+  // 目标 origin(custom 逐 origin opt-in;非 custom 传 origin 亦须 https
+  // 精确 origin 形态,防重定向跳私网/明文)。capturedEpoch 非空时
+  // 代际已翻转(关后重开也算)同样拦截,旧代际在途不得续跑。
+  static bool allowsAt(
+    GateInterceptionPoint point,
+    AccountChannel channel, {
+    int? capturedEpoch,
+    String? targetOrigin,
+  }) {
+    if (!allows(channel)) return false;
+    if (capturedEpoch != null && capturedEpoch != epoch) return false;
+    if (channel == AccountChannel.custom) {
+      return allowsCustomOrigin(targetOrigin);
+    }
+    if ((point == GateInterceptionPoint.redirect ||
+            point == GateInterceptionPoint.webviewNavigation) &&
+        targetOrigin != null &&
+        !isValidCustomOrigin(targetOrigin)) {
+      return false;
+    }
+    return true;
+  }
+
+  static void requireAt(
+    GateInterceptionPoint point,
+    AccountChannel channel, {
+    int? capturedEpoch,
+    String? targetOrigin,
+  }) {
+    if (!allowsAt(point, channel, capturedEpoch: capturedEpoch, targetOrigin: targetOrigin)) {
+      throw AccountGateClosedException(channel);
+    }
+  }
+
+  /// 在途取消令牌:门关/代际翻转即取消(关开关取消在途)。
+  /// 门本就关时返回已取消令牌,调用方不得先跑后查。
+  static GateCancellationToken trackInFlight(AccountChannel channel) =>
+      GateCancellationToken._(channel);
+}
+
+/// 四处拦截点(计划 §3 gate 行):新出站面必须归入其一并经 requireAt。
+enum GateInterceptionPoint { request, redirect, webviewNavigation, backgroundPoll }
+
+/// 在途工作取消令牌:创建时捕获 epoch;该渠道任一翻转通知
+/// (转关或代际变化,含关后重开)即取消。dispose 后不再监听,
+/// 已取消状态不回退。长任务逐阶段 throwIfCancelled 复查。
+class GateCancellationToken {
+  GateCancellationToken._(this.channel) : capturedEpoch = AccountChannelGate.epoch {
+    if (!AccountChannelGate.allows(channel)) {
+      _cancelled = true;
+      _completer.complete();
+      return;
+    }
+    AccountChannelGate.addFlipListener(_onFlip);
+  }
+  final AccountChannel channel;
+  final int capturedEpoch;
+  bool _cancelled = false;
+  bool _disposed = false;
+  final _completer = Completer<void>();
+
+  bool get isCancelled => _cancelled;
+  Future<void> get onCancel => _completer.future;
+
+  void _onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool stillAllowed) {
+    if (c != channel) return;
+    // 代际变或转关:旧代际在途一律取消,不因重开续跑。
+    if (newEpoch != capturedEpoch || !stillAllowed) cancel();
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    if (!_completer.isCompleted) _completer.complete();
+    dispose();
+  }
+
+  void throwIfCancelled() {
+    if (_cancelled || !AccountChannelGate.allowsAt(
+      GateInterceptionPoint.request,
+      channel,
+      capturedEpoch: capturedEpoch,
+    )) {
+      cancel();
+      throw AccountGateClosedException(channel);
+    }
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    AccountChannelGate.removeFlipListener(_onFlip);
+  }
+}
+
+/// 后台轮询器(拦截点 backgroundPoll):门关 start 返回 false 且
+/// 不建 timer(零轮询);运行中门翻转/转关立即停 timer,不等下一拍;
+/// 每拍执行前 requireAt 复查,上一拍未完跳过本拍防叠加。
+class AccountGatePoller {
+  AccountGatePoller(this.channel);
+  final AccountChannel channel;
+  Timer? _timer;
+  bool _tickRunning = false;
+  int _ticks = 0;
+
+  bool get isRunning => _timer?.isActive ?? false;
+  int get ticks => _ticks;
+
+  bool start(Duration interval, FutureOr<void> Function() tick) {
+    stop();
+    if (interval <= Duration.zero) throw ArgumentError('POLL_INTERVAL_INVALID');
+    if (!AccountChannelGate.allowsAt(GateInterceptionPoint.backgroundPoll, channel)) {
+      return false;
+    }
+    final capturedEpoch = AccountChannelGate.epoch;
+    AccountChannelGate.addFlipListener(_onFlip);
+    _timer = Timer.periodic(interval, (_) async {
+      if (_tickRunning) return;
+      if (!AccountChannelGate.allowsAt(
+        GateInterceptionPoint.backgroundPoll,
+        channel,
+        capturedEpoch: capturedEpoch,
+      )) {
+        stop();
+        return;
+      }
+      _tickRunning = true;
+      _ticks++;
+      try {
+        await tick();
+      } catch (_) {
+        // 单拍失败不杀轮询;门态问题由下一拍复查/翻转监听收口。
+      } finally {
+        _tickRunning = false;
+      }
+    });
+    return true;
+  }
+
+  void _onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool stillAllowed) {
+    if (c == channel) stop();
+  }
+
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+    AccountChannelGate.removeFlipListener(_onFlip);
   }
 }

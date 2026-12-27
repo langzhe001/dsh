@@ -257,6 +257,41 @@ final class AccountStore {
     return _list();
   });
 
+  // ---- 期1 账号 CRUD 语义面(计划 §3 store 行):create/update/get
+  // 在 upsert 守卫之上加存在性语义,防 create 静默覆盖、update
+  // 静默新建。删除不在此面:完整删除(vault+profile+store 三处)
+  // 只走 AccountDeletionService,裸删元数据一律拒绝(见
+  // _removeWithPermit),CRUD 的 D 由删除服务承接。
+  // 本地元数据 CRUD 不查门:门管出站/轮询/缓存供数,建号本身
+  // 零出站;启用/认证等转移仍由 upsert 守卫+生产者方法把关。
+
+  /// 按 id 读单账号;不存在回 null,id 形态非法抛错不供数。
+  Future<AccountRecord?> getById(String id) async {
+    if (!isValidAccountId(id)) throw ArgumentError('ACCOUNT_ID_INVALID');
+    return (await list()).where((a) => a.id == id).firstOrNull;
+  }
+
+  Future<bool> exists(String id) async => await getById(id) != null;
+
+  Future<List<AccountRecord>> listByChannel(AccountChannel channel) async =>
+      [for (final a in await list()) if (a.channel == channel) a];
+
+  /// 新建账号:id 已存在拒绝(不覆盖既有账号/凭据绑定)。
+  Future<AccountRecord> create(AccountRecord record) => _serialized(() async {
+    if ((await _list()).any((a) => a.id == record.id)) {
+      throw StateError('ACCOUNT_ALREADY_EXISTS:${record.id}');
+    }
+    return _upsert(record);
+  });
+
+  /// 更新既有账号:id 不存在拒绝(不静默新建);字段/转移守卫同 upsert。
+  Future<AccountRecord> update(AccountRecord record) => _serialized(() async {
+    if (!(await _list()).any((a) => a.id == record.id)) {
+      throw StateError('ACCOUNT_NOT_FOUND:${record.id}');
+    }
+    return _upsert(record);
+  });
+
 
   static const _schemaKeys = {
     'id', 'channel', 'label', 'profileId', 'hasProxy', 'timezone',

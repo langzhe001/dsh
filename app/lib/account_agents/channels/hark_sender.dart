@@ -13,6 +13,29 @@
 // 绝不直连泄漏出口。TurnOutcome 三态:明确拒绝码=notSubmitted
 // (才许 DOM 回退),POST 网络失败=unknown(不重发),成功=submitted。
 // 诚实标注:未真机联调,实验性;附件/审批/媒体未接。
+//
+// 期2/4a 首渠道契约与出站清单(计划 §5 每渠道交付物):
+// - 形态:REST + sync/poll **轮询**,不是 SSE、不是 WebSocket,
+//   无 subscribe/流式增量面;回复靠基线后新 assistant 消息
+//   稳定轮数收尾(见 sendOnce),不得对外宣称 SSE 流式。
+// - 目的地:仅 app.hark.com 原生白名单路径
+//   GET /api/conversations/main、GET /api/sync/poll、
+//   POST /api/messages/send(cid 查询参);Dart 不直连任意主机,
+//   cookie 只在原生侧解密注入,Dart 永不接触真值。
+// - 触发:仅用户/编排显式发送一轮时;无后台轮询、无预取,
+//   轮询只在该轮发送内、截止时限内进行。
+// - 数据:prompt、conversationId、timezone、幂等键、
+//   responseMessageId;不发其它账号/渠道数据。
+// - 默认:总开关+每渠道开关默认全关;门关/代际翻转零出站
+//   (sendWithAntiBan 与生产原生桥双查,逐阶段复查 epoch)。
+// - 关闭法:关 master 或 hark 渠道开关即停新发送并使在途
+//   轮询在下一阶段复查时中止;已提交轮次按三态停号不重发。
+// - 失效:401/403/NeedsAuth 明示 kind=auth 并落盘停号,
+//   只能人工重新登录恢复,路由不换号掩盖(见 sendWithAntiBan)。
+// - 额度:Hark 无已接额度接口,能力=manual;额度未知/过期/
+//   来源不符 fail-closed 拒发,不臆造百分比(见 quota_fetch)。
+// - 审批/代理:审批面 none(未接);代理 bindableNotWired,
+//   配代理账号拒绝直连,不静默绕过绑定出口。
 import 'dart:async';
 import 'dart:convert';
 
@@ -21,7 +44,13 @@ import 'dart:math';
 
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
-import '../registry/account_registry.dart' show MemberKind;
+import '../registry/account_registry.dart'
+    show
+        ApprovalCapability,
+        MemberKind,
+        ProviderCapabilityDescriptor,
+        ProxyCapability,
+        QuotaCapability;
 import '../store/account_store.dart';
 import '../store/anti_ban_policy.dart';
 import '../webview/account_profiles.dart';
@@ -110,6 +139,27 @@ String mergeHarkPlaceholder(String base, String pending) {
 abstract final class HarkSender {
   static const _api = '/api';
 
+  /// 契约形态(诚实标注):REST+轮询,无 SSE/WS 流式面。
+  static const usesServerSentEvents = false;
+  static const usesPolling = true;
+
+  /// 出站清单(目的地/方法):与文件头清单同源,新增出站须先改此处。
+  static const outboundEndpoints = <String>[
+    'GET app.hark.com/api/conversations/main',
+    'GET app.hark.com/api/sync/poll',
+    'POST app.hark.com/api/messages/send',
+  ];
+
+  /// 能力描述符:与 registry 默认描述符一致,不得提前声明
+  /// 审批 inbox/额度 fetched/代理 bindable。
+  static const capability = ProviderCapabilityDescriptor(
+    channel: AccountChannel.hark,
+    approval: ApprovalCapability.none,
+    quota: QuotaCapability.manual,
+    proxy: ProxyCapability.bindableNotWired,
+    experimental: true,
+  );
+
   /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
   static Future<String> sendOnce(
     AccountRecord account,
@@ -118,11 +168,42 @@ abstract final class HarkSender {
     Duration pollDeadline = const Duration(seconds: 120),
     Duration pollInterval = const Duration(milliseconds: 450),
   }) async {
-    ChannelFlow.requireVerifiedSend(account);
+    // 直调 sendOnce 同样守首渠道硬线,不因绕过 sendWithAntiBan
+    // 选号而放行:渠道错配/NeedsAuth 明示/未核实/配代理直连/
+    // 额度未知·过期·来源伪造·耗尽一律未提交拒发、零出站。
+    // NeedsAuth 单列 kind=auth,不并入泛化不可用掩盖失效。
+    HarkSendException refuse(String m, ChannelErrorKind kind) =>
+        HarkSendException(m, outcome: TurnOutcome.notSubmitted, kind: kind);
+    if (account.channel != AccountChannel.hark) {
+      throw refuse('Hark 渠道账号不匹配,拒绝发送', ChannelErrorKind.protocolChanged);
+    }
+    if (account.needsAuth || !account.authenticated) {
+      throw refuse('Hark NeedsAuth:登录已失效,须人工重新登录', ChannelErrorKind.auth);
+    }
+    if (account.authSource != AuthSource.verified || !account.authCookieExact) {
+      throw refuse('Hark 登录未经 cookie 核实,拒绝协议发送', ChannelErrorKind.auth);
+    }
+    if (account.proxyConfigured) {
+      throw refuse('代理尚未接线:拒绝直连发送防出口泄漏', ChannelErrorKind.unknown);
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (account.quotaUsedPercent == null ||
+        account.quotaStale(nowMs) ||
+        !AntiBanPolicy.validQuotaSource(account)) {
+      throw refuse('Hark 额度未知/过期/来源不符,拒发(先人工确认额度)',
+          ChannelErrorKind.unknown);
+    }
+    if (account.quotaUsedPercent! >= AntiBanPolicy.quotaStopPercent) {
+      throw refuse('Hark 额度已耗尽,拒发', ChannelErrorKind.quotaExhausted);
+    }
     final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+    // 门查出站:生产默认 transport(原生桥)与 sendWithAntiBan
+    // 注入的 Zone epoch 两路都逐阶段复查;注入 transport 是
+    // 测试缝,调用方自担出站,不得在生产路径注入绕门。
+    final gateChecked = transport == null || Zone.current[#accountGateEpoch] != null;
     var submittedPhase = false;
     void gateStep() {
-      if (Zone.current[#accountGateEpoch] == null) return;
+      if (!gateChecked) return;
       try {
         AccountChannelGate.requireEpoch(AccountChannel.hark, epoch0);
       } on AccountGateClosedException {
@@ -1210,6 +1291,19 @@ abstract final class HarkSender {
     AccountChannelGate.require(AccountChannel.hark);
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
+    // NeedsAuth/额度未知明示不掩盖:选号失败的泛化文案不得吞掉
+    // 失效原因,更不得换号续打;指定账号失效即如实抛、零出站。
+    final target = accounts.where((a) => a.id == accountId).firstOrNull;
+    if (target != null && target.channel == AccountChannel.hark) {
+      if (target.needsAuth || !target.authenticated) {
+        throw HarkSendException('Hark NeedsAuth:登录已失效,须人工重新登录',
+            outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
+      }
+      if (AntiBanPolicy.health(target, now) == AccountHealth.quotaUnknown) {
+        throw HarkSendException('Hark 额度未知/过期/来源不符,拒发(先人工确认额度)',
+            outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.unknown);
+      }
+    }
     final picked = existingReservation != null
         ? AntiBanPolicy.adoptReservation(accounts, existingReservation, now,
             channel: AccountChannel.hark, accountId: accountId)

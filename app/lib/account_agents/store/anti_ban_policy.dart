@@ -12,6 +12,7 @@ import 'dart:math';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../gate/account_channel_gate.dart';
+import '../proxy/proxy_binding.dart';
 import 'account_store.dart';
 
 enum AccountHealth { ok, warnQuota, exhausted, cooling, busy, unauthenticated, needsAuth, unacknowledged, disabled, quotaUnknown, quarantined }
@@ -47,6 +48,11 @@ abstract final class AntiBanPolicy {
   static int activeQuarantineTokenCount(AccountChannel c) =>
       (_quarantinedChannels[c] ?? const <String>{}).where(_activeQuarantineTokens.contains).length;
   static bool _quarantineLoaded = false;
+  static void clearQuarantineForTest() {
+    _quarantinedChannels.clear();
+    _activeQuarantineTokens.clear();
+    _transientQuarantine = false;
+  }
   static bool _transientQuarantine = false;
 
   static String _newToken() {
@@ -732,4 +738,21 @@ abstract final class AntiBanPolicy {
   /// 只看 hasProxy 布尔,不读代理真值。
   static bool sharedEgressRisk(List<AccountRecord> accounts) =>
       accounts.where((a) => a.enabled && !a.proxyConfigured).length > 1;
+
+  /// 同出口 IP 查重告警(统一计划 §4 第三件):已绑账号之间同观测
+  /// IP/同出口键/池超额(账号数>节点数必然撞节点)一律告警,
+  /// 建号/绑定期与周期探测后调用,要求错开后再启用。判定单源在
+  /// proxy_binding.detectDuplicateEgress,本层只做策略入口;
+  /// 未绑账号的风险仍由 sharedEgressRisk 明示,两者互补不替代。
+  static List<ProxyEgressWarning> sameEgressWarnings(
+    List<ProxyBinding> bindings, {
+    Map<String, int> poolNodeCounts = const {},
+  }) =>
+      detectDuplicateEgress(bindings, poolNodeCounts: poolNodeCounts);
+
+  static bool hasSameEgressWarning(
+    List<ProxyBinding> bindings, {
+    Map<String, int> poolNodeCounts = const {},
+  }) =>
+      sameEgressWarnings(bindings, poolNodeCounts: poolNodeCounts).isNotEmpty;
 }

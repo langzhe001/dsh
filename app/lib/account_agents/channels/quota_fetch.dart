@@ -8,6 +8,14 @@
 // 抓取间隔下限防高频撞风控,失败不改缓存、不轮换账号。
 // 其余渠道无官方额度接口联调,额度板保持缓存壳诚实标注。
 // 诚实标注:未真机联调,实验性。
+//
+// 出站清单条目(额度面):目的地仅 cue/xiaodou 原生白名单额度
+// 接口(cookie 原生注入);触发仅用户显式同步或 dispatch 前
+// 额度未知自动同步(同账号 60s 间隔下限);数据仅账号标识;
+// 默认门关零出站,关 master/渠道开关即停。Hark 无额度接口:
+// supports=false,额度能力 manual,未知按未知处理——
+// parse/sync/ensure 一律不臆造百分比、不出站、不清人工额度,
+// 发送侧额度未知 fail-closed 拒发(见 hark_sender)。
 import 'dart:convert';
 
 import 'package:flutter/services.dart' show PlatformException;
@@ -25,8 +33,14 @@ abstract final class QuotaFetch {
   static const minFetchIntervalMs = 60 * 1000;
   static final _lastFetchMs = <String, int>{};
 
+  /// 已接额度抓取的渠道全集;不在此集(含 Hark)=额度未知/manual。
+  static const supportedChannels = <AccountChannel>{
+    AccountChannel.cue,
+    AccountChannel.xiaodou,
+  };
+
   static bool supports(AccountChannel channel) =>
-      channel == AccountChannel.cue || channel == AccountChannel.xiaodou;
+      supportedChannels.contains(channel);
 
   /// 数值字段:缺失/null 跳别名;存在但畸形(bool/列表/非有限/
   /// 百分号/全角/乱逗号字符串数字)回 NaN 哨兵,调用方一律按
@@ -143,6 +157,9 @@ abstract final class QuotaFetch {
   }
 
   static int? parseUsedPercent(AccountChannel channel, String json) {
+    // 不支持渠道(含 Hark):任何载荷(含伪造 used%/畸形/巨型)
+    // 一律未知 null,不解析不臆造,也不抛错掩盖未知语义。
+    if (!supports(channel)) return null;
     if (json.length > 1024 * 1024) return null; // 巨型响应不解析
     final v = jsonDecode(json);
     if (v is! Map) return null;
@@ -165,6 +182,9 @@ abstract final class QuotaFetch {
     QuotaTransport? transport,
     int? nowMs,
   }) {
+    // 不支持渠道(含 Hark):未知即返回 null,零出站、不占抓取锁、
+    // 不清人工额度缓存——未知不得被同步动作改写成已知/清零。
+    if (!supports(account.channel)) return Future.value(null);
     // 占位快照含全部排除字段:快照不符不 join 第一路结果绕排除。
     final snap = '${account.channel.name}|${account.profileId}|${account.customSiteOrigin}'
         '|${account.authSource.name}|${account.hasProxy}'

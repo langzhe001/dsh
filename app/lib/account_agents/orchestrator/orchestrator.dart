@@ -1066,6 +1066,9 @@ final class ApprovalQueue {
   /// neverAutoApprove 工具注册直接拒绝。
   static void registerAutoApproveTool(String toolId) {
     final id = ApprovalRequest.canonicalToolId(toolId);
+    // 未知/空工具 fail-closed:规范化为空者不得注册自动批,
+    // 未注册工具 tryAutoApprove 恒 invalid(见 _tryAutoLocked)。
+    if (id.isEmpty) throw StateError('AUTO_APPROVE_TOOL_UNKNOWN');
     if (const {'payment', 'send_to_recipient', 'file_delete', 'command_exec', 'credential_fill'}.contains(id)) {
       throw StateError('NEVER_AUTO_APPROVE_TOOL');
     }
@@ -1080,6 +1083,366 @@ final class ApprovalQueue {
   ApprovalOutcome? outcomeOf(String id) =>
       _conflictedIds.contains(id) ? null : _decided[id];
   List<ApprovalRequest> get pending => List.unmodifiable(_pending.values);
+}
+
+// ── Outbox 幂等三态(期2,不变量3)────────────────────────────
+// pending:已登记未确认受理,唯一可发送态;accepted:平台已
+// 受理,不可逆——此后失败只报 no-reply,绝不盲重试/换号重发;
+// noReply:已受理(或结局未知)但无回复,终态墓碑防重发。
+// 登记先于发送持久落盘,只存 prompt 哈希不存明文;同幂等键
+// 同载荷重复登记返回既有条目,异载荷冲突 fail-closed 抛错。
+// dispatchStarted 为 pending 内部标记:已开始派发但未确认
+// 受理时崩溃,结局未知,恢复一律转 noReply 不重发;未开始的
+// pending 恢复后仍可发送。损坏持久数据整表阻断不擦除原文。
+enum OutboxState { pending, accepted, noReply }
+
+class OutboxEntry {
+  const OutboxEntry({
+    required this.key,
+    required this.targetId,
+    required this.promptHash,
+    required this.state,
+    required this.dispatchStarted,
+    required this.createdMs,
+    required this.updatedMs,
+  });
+  final String key;
+  final String targetId;
+  final String promptHash;
+  final OutboxState state;
+  final bool dispatchStarted;
+  final int createdMs;
+  final int updatedMs;
+
+  OutboxEntry copyWith({OutboxState? state, bool? dispatchStarted, int? updatedMs}) =>
+      OutboxEntry(
+        key: key,
+        targetId: targetId,
+        promptHash: promptHash,
+        state: state ?? this.state,
+        dispatchStarted: dispatchStarted ?? this.dispatchStarted,
+        createdMs: createdMs,
+        updatedMs: updatedMs ?? this.updatedMs,
+      );
+
+  Map<String, Object?> toJson() => {
+        'key': key,
+        'targetId': targetId,
+        'promptHash': promptHash,
+        'state': state.name,
+        'dispatchStarted': dispatchStarted,
+        'createdMs': createdMs,
+        'updatedMs': updatedMs,
+      };
+
+  static OutboxEntry? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final key = raw['key'];
+    final targetId = raw['targetId'];
+    final promptHash = raw['promptHash'];
+    final state = OutboxState.values.where((s) => s.name == raw['state']).firstOrNull;
+    final started = raw['dispatchStarted'];
+    final createdMs = raw['createdMs'];
+    final updatedMs = raw['updatedMs'];
+    if (key is! String || key.isEmpty || key.length > 256 ||
+        targetId is! String || targetId.isEmpty || targetId.length > 512 ||
+        promptHash is! String || promptHash.length != 64 ||
+        state == null ||
+        started is! bool ||
+        createdMs is! int || createdMs <= 0 ||
+        updatedMs is! int || updatedMs <= 0) {
+      return null;
+    }
+    return OutboxEntry(
+      key: key,
+      targetId: targetId,
+      promptHash: promptHash,
+      state: state,
+      dispatchStarted: started,
+      createdMs: createdMs,
+      updatedMs: updatedMs,
+    );
+  }
+}
+
+/// 同幂等键已受理/已终态/派发中:拒绝重发时抛,携带三态供
+/// 调用方如实呈现(accepted/no-reply),不是可重试错误。
+class OutboxNotResentException implements Exception {
+  const OutboxNotResentException(this.key, this.state);
+  final String key;
+  final OutboxState state;
+  String get outcome => state == OutboxState.noReply ? 'no-reply' : state.name;
+  @override
+  String toString() => 'OUTBOX_NOT_RESENT:$key:${state.name}';
+}
+
+final class Outbox {
+  Outbox({SharedPreferences? prefs}) : _prefsOverride = prefs {
+    if (!kDebugMode && prefs != null) throw StateError('DI_SEALED');
+  }
+  final SharedPreferences? _prefsOverride;
+  static const _storageKey = 'account_agents.outbox.v1';
+
+  /// 墓碑上限:满则新登记 fail-closed 拒绝,绝不静默淘汰
+  /// accepted/noReply 条目腾位(淘汰即重发窗口)。
+  static const maxEntries = 1000;
+
+  static final _entries = <String, OutboxEntry>{};
+  static var _loaded = false;
+  static var _corruptBlocked = false;
+  static Future<void> _lock = Future<void>.value();
+
+  /// 测试缝:清内存态模拟杀进程重启,持久数据保留待恢复。
+  static void simulateRestartForTest() {
+    if (!kDebugMode) throw StateError('DI_SEALED');
+    _entries.clear();
+    _loaded = false;
+    _corruptBlocked = false;
+    _lock = Future<void>.value();
+  }
+
+  OutboxEntry? entryOf(String key) => _entries[key];
+  List<OutboxEntry> get entries => List.unmodifiable(_entries.values);
+  bool get corruptBlocked => _corruptBlocked;
+
+  /// 唯一可发送判定:pending 且未开始派发且未损坏阻断。
+  bool canSend(String key) {
+    final e = _entries[key];
+    return !_corruptBlocked &&
+        e != null &&
+        e.state == OutboxState.pending &&
+        !e.dispatchStarted;
+  }
+
+  Future<T> _locked<T>(Future<T> Function() body) {
+    final run = _lock.then((_) => body());
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<void> _ensureLoaded() async {
+    if (_loaded) return;
+    final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+    String? raw;
+    try {
+      raw = prefs.getString(_storageKey);
+    } catch (_) {
+      _corruptBlocked = true;
+      throw StateError('OUTBOX_CORRUPT');
+    }
+    if (raw == null || raw.isEmpty) {
+      _loaded = true;
+      return;
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List || decoded.length > maxEntries) {
+        throw const FormatException('OUTBOX_SCHEMA_INVALID');
+      }
+      final parsed = <String, OutboxEntry>{};
+      for (final item in decoded) {
+        final e = OutboxEntry.tryParse(item);
+        // 未知状态/坏条目/同键重复一律整表损坏阻断:
+        // 不猜状态、不擦原文、不放行发送(fail-closed)。
+        if (e == null || parsed.containsKey(e.key)) {
+          throw const FormatException('OUTBOX_SCHEMA_INVALID');
+        }
+        parsed[e.key] = e;
+      }
+      _entries
+        ..clear()
+        ..addAll(parsed);
+      _loaded = true;
+    } catch (_) {
+      _corruptBlocked = true;
+      throw StateError('OUTBOX_CORRUPT');
+    }
+  }
+
+  Future<void> _persist() async {
+    final prefs = _prefsOverride ?? await SharedPreferences.getInstance();
+    final encoded = jsonEncode([for (final e in _entries.values) e.toJson()]);
+    if (!await prefs.setString(_storageKey, encoded) ||
+        prefs.getString(_storageKey) != encoded) {
+      throw StateError('OUTBOX_PERSIST_FAILED');
+    }
+  }
+
+  /// 变更+落盘原子语义:落盘失败回滚内存,不留幽灵状态
+  /// (尤其 accepted 未落盘不得对外宣称已受理)。
+  Future<T> _mutate<T>(T Function() apply) async {
+    final snapshot = Map<String, OutboxEntry>.of(_entries);
+    final result = apply();
+    try {
+      await _persist();
+    } catch (_) {
+      _entries
+        ..clear()
+        ..addAll(snapshot);
+      rethrow;
+    }
+    return result;
+  }
+
+  void _requireUsable() {
+    if (_corruptBlocked) throw StateError('OUTBOX_CORRUPT');
+  }
+
+  OutboxEntry _requireEntry(String key) {
+    final e = _entries[key];
+    if (e == null) throw StateError('OUTBOX_UNKNOWN_KEY:$key');
+    return e;
+  }
+
+  static int _now(int? nowMs) => nowMs ?? DateTime.now().millisecondsSinceEpoch;
+
+  /// 登记(发送前调用):新键落 pending;同键同 target+prompt
+  /// 返回既有条目(幂等,不产生第二份);同键异载荷抛冲突。
+  Future<OutboxEntry> enqueue({
+    required String key,
+    required String targetId,
+    required String prompt,
+    int? nowMs,
+  }) =>
+      _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        if (key.trim().isEmpty || key.length > 256 ||
+            targetId.trim().isEmpty || targetId.length > 512) {
+          throw ArgumentError('OUTBOX_KEY_INVALID');
+        }
+        final promptHash = sha256.convert(utf8.encode(prompt)).toString();
+        final existing = _entries[key];
+        if (existing != null) {
+          if (existing.targetId != targetId || existing.promptHash != promptHash) {
+            throw StateError('OUTBOX_KEY_CONFLICT:$key');
+          }
+          return existing;
+        }
+        if (_entries.length >= maxEntries) throw StateError('OUTBOX_FULL');
+        final now = _now(nowMs);
+        return _mutate(() {
+          final e = OutboxEntry(
+            key: key,
+            targetId: targetId,
+            promptHash: promptHash,
+            state: OutboxState.pending,
+            dispatchStarted: false,
+            createdMs: now,
+            updatedMs: now,
+          );
+          _entries[key] = e;
+          return e;
+        });
+      });
+
+  /// 派发开始标记(调用发送前落盘):仅 pending 未开始者可
+  /// 开始,返回 false 表示已受理/终态/派发中,不得发送。
+  Future<bool> beginDispatch(String key, {int? nowMs}) => _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        final e = _requireEntry(key);
+        if (e.state != OutboxState.pending || e.dispatchStarted) return false;
+        return _mutate(() {
+          _entries[key] =
+              e.copyWith(dispatchStarted: true, updatedMs: _now(nowMs));
+          return true;
+        });
+      });
+
+  /// 平台已受理(onAccepted 落点):pending→accepted 先落盘
+  /// 后返回;accepted 重复调用幂等;noReply 后受理不可逆转。
+  Future<OutboxEntry> markAccepted(String key, {int? nowMs}) =>
+      _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        final e = _requireEntry(key);
+        if (e.state == OutboxState.accepted) return e;
+        if (e.state == OutboxState.noReply) {
+          throw StateError('OUTBOX_ACCEPTED_AFTER_NO_REPLY:$key');
+        }
+        return _mutate(() {
+          final next = e.copyWith(
+            state: OutboxState.accepted,
+            dispatchStarted: true,
+            updatedMs: _now(nowMs),
+          );
+          _entries[key] = next;
+          return next;
+        });
+      });
+
+  /// 受理后无回复/结局未知:accepted 或已派发 pending →
+  /// noReply 终态;未派发 pending 不得伪报 no-reply。
+  Future<OutboxEntry> markNoReply(String key, {int? nowMs}) =>
+      _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        final e = _requireEntry(key);
+        if (e.state == OutboxState.noReply) return e;
+        if (e.state == OutboxState.pending && !e.dispatchStarted) {
+          throw StateError('OUTBOX_NO_REPLY_BEFORE_DISPATCH:$key');
+        }
+        return _mutate(() {
+          final next = e.copyWith(
+            state: OutboxState.noReply,
+            updatedMs: _now(nowMs),
+          );
+          _entries[key] = next;
+          return next;
+        });
+      });
+
+  /// 确知未受理的失败(发送前被拒):pending 回到可重试;
+  /// accepted/noReply 后调用即违不可逆,抛错不回退。
+  Future<OutboxEntry> markFailedBeforeAccepted(String key, {int? nowMs}) =>
+      _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        final e = _requireEntry(key);
+        if (e.state != OutboxState.pending) {
+          throw StateError('OUTBOX_ACCEPTED_IRREVERSIBLE:$key');
+        }
+        if (!e.dispatchStarted) return e;
+        return _mutate(() {
+          final next =
+              e.copyWith(dispatchStarted: false, updatedMs: _now(nowMs));
+          _entries[key] = next;
+          return next;
+        });
+      });
+
+  /// 崩溃恢复:载入持久条目,accepted(受理后未见回复)与
+  /// 已派发 pending(结局未知)一律转 noReply 不重发;未派发
+  /// pending 保留可发送。重复恢复幂等;损坏整表抛错阻断。
+  Future<List<OutboxEntry>> recover({int? nowMs}) => _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        final now = _now(nowMs);
+        final changed = _entries.values.any((e) =>
+            e.state == OutboxState.accepted ||
+            (e.state == OutboxState.pending && e.dispatchStarted));
+        if (changed) {
+          await _mutate(() {
+            for (final e in _entries.values.toList()) {
+              if (e.state == OutboxState.accepted ||
+                  (e.state == OutboxState.pending && e.dispatchStarted)) {
+                _entries[e.key] =
+                    e.copyWith(state: OutboxState.noReply, updatedMs: now);
+              }
+            }
+            return null;
+          });
+        }
+        return entries;
+      });
+
+  /// 仅载入不做恢复转换(呈现/核查用)。
+  Future<List<OutboxEntry>> load() => _locked(() async {
+        await _ensureLoaded();
+        _requireUsable();
+        return entries;
+      });
 }
 
 class ResolvedTarget {
@@ -1208,7 +1571,18 @@ abstract final class Orchestrator {
     List<ResolvedTarget> targets,
     String prompt, {
     GroupMode mode = GroupMode.parallel,
+    Outbox? outbox,
+    String? outboxKeyPrefix,
   }) async {
+    // outbox 幂等派发须 outbox+键前缀成对给出:只给其一
+    // 是调用方错误,不得静默退回无幂等保证的普通派发。
+    if ((outbox == null) != (outboxKeyPrefix == null) ||
+        (outboxKeyPrefix != null && outboxKeyPrefix.trim().isEmpty)) {
+      for (final t in targets) {
+        t.release();
+      }
+      throw ArgumentError('OUTBOX_KEY_PREFIX_REQUIRED');
+    }
     final failedChannels = <AccountChannel>{};
     Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})> one(ResolvedTarget t) async {
       try {
@@ -1243,14 +1617,21 @@ abstract final class Orchestrator {
             throw StateError('DISPATCH_CHANNEL_PLACEHOLDER_BUSY:${ch.name}');
           }
         }
-        final text = await MemberExecutorRegistry.dispatch(
-          t.id,
-          t.member.kind,
-          prompt,
-          reservation: t.reservation,
-          channel: t.member.kind == MemberKind.accountChannel ? ch : null,
-        );
-        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: 'submitted', kind: null, cvmFallback: false);
+        final text = outbox != null
+            ? await _sendViaOutbox(
+                outbox: outbox,
+                key: '$outboxKeyPrefix:${t.id}',
+                target: t,
+                prompt: prompt,
+              )
+            : await MemberExecutorRegistry.dispatch(
+                t.id,
+                t.member.kind,
+                prompt,
+                reservation: t.reservation,
+                channel: t.member.kind == MemberKind.accountChannel ? ch : null,
+              );
+        return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: outbox != null ? 'accepted' : 'submitted', kind: null, cvmFallback: false);
       } catch (e) {
         final failCh = t.member.kind == MemberKind.accountChannel ? t.effectiveChannel : null;
         if (failCh != null) failedChannels.add(failCh);
@@ -1306,6 +1687,120 @@ abstract final class Orchestrator {
       out.add(await one(t));
     }
     return out;
+  }
+
+  /// 确知未发送的派发前拒绝:可回 pending 重试;其余错误
+  /// 结局未知,一律按 no-reply 终态处理不重发(fail-closed)。
+  static bool _knownNotSent(Object e) {
+    if (e is! StateError) return false;
+    final m = e.message;
+    return m.startsWith('EXECUTOR_NOT_REGISTERED') ||
+        m.startsWith('EXECUTOR_ON_ACCEPTED_UNSUPPORTED') ||
+        m.startsWith('DISPATCH_') ||
+        m.startsWith('RESERVATION_') ||
+        m.startsWith('HIVE_SEAT_');
+  }
+
+  static Future<void> _bestEffort(Future<void> Function() f) async {
+    try {
+      await f();
+    } catch (_) {
+      // 终态落盘失败时内存仍为 pending+已派发,canSend=false,
+      // 恢复转 noReply;不掩盖原始发送结果/错误。
+    }
+  }
+
+  /// outbox 幂等单目标发送:登记→派发标记→带 onAccepted
+  /// 发送。已受理/终态/派发中的同键抛 [OutboxNotResentException]
+  /// 绝不重发;受理后失败转 noReply;未知结局转 noReply;
+  /// 确知未发送的拒绝回 pending 可重试。不释放预留(归调用方)。
+  static Future<String> _sendViaOutbox({
+    required Outbox outbox,
+    required String key,
+    required ResolvedTarget target,
+    required String prompt,
+  }) async {
+    // 账号目标门 epoch 先查:门已翻转在登记前拒发,不烧幂等键。
+    final ch = target.effectiveChannel;
+    if (target.member.kind == MemberKind.accountChannel && ch != null) {
+      AccountChannelGate.requireEpoch(ch, target.gateEpoch ?? -1);
+    }
+    final entry = await outbox.enqueue(key: key, targetId: target.id, prompt: prompt);
+    if (entry.state != OutboxState.pending || entry.dispatchStarted) {
+      throw OutboxNotResentException(key, entry.state);
+    }
+    if (!await outbox.beginDispatch(key)) {
+      throw OutboxNotResentException(
+          key, outbox.entryOf(key)?.state ?? OutboxState.noReply);
+    }
+    try {
+      final text = await MemberExecutorRegistry.dispatch(
+        target.id,
+        target.member.kind,
+        prompt,
+        reservation: target.reservation,
+        channel: target.member.kind == MemberKind.accountChannel ? ch : null,
+        onAccepted: () async {
+          await outbox.markAccepted(key);
+        },
+      );
+      // 回复已回但渠道未报受理:回复本身证明受理,补记
+      // accepted 墓碑防同键重发;补记失败不吞回复(见上)。
+      if (outbox.entryOf(key)?.state == OutboxState.pending) {
+        await _bestEffort(() async {
+          await outbox.markAccepted(key);
+        });
+      }
+      return text;
+    } catch (e) {
+      final state = outbox.entryOf(key)?.state;
+      if (state == OutboxState.accepted ||
+          (state == OutboxState.pending && !_knownNotSent(e))) {
+        await _bestEffort(() async {
+          await outbox.markNoReply(key);
+        });
+      } else if (state == OutboxState.pending) {
+        await _bestEffort(() async {
+          await outbox.markFailedBeforeAccepted(key);
+        });
+      }
+      rethrow;
+    }
+  }
+
+  /// 单目标幂等派发(期2 首渠道直聊路径):同 idempotencyKey
+  /// 只发送一次,重复调用回既有三态不重发;结果 state 如实
+  /// 呈现 pending(可重试)/accepted/noReply。预留在此释放。
+  static Future<({String id, String? text, Object? error, OutboxState? state})>
+      dispatchOnce({
+    required Outbox outbox,
+    required String idempotencyKey,
+    required ResolvedTarget target,
+    required String prompt,
+  }) async {
+    try {
+      final text = await _sendViaOutbox(
+        outbox: outbox,
+        key: idempotencyKey,
+        target: target,
+        prompt: prompt,
+      );
+      return (
+        id: target.id,
+        text: text,
+        error: null,
+        state: outbox.entryOf(idempotencyKey)?.state,
+      );
+    } catch (e) {
+      return (
+        id: target.id,
+        text: null,
+        error: e,
+        state: outbox.entryOf(idempotencyKey)?.state,
+      );
+    } finally {
+      target.release();
+    }
   }
 
   /// 分渠道回退步转发:带门+健康全查,无无门判定面。

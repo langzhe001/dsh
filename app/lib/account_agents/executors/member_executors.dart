@@ -12,11 +12,36 @@ import '../store/anti_ban_policy.dart' show AccountReservation;
 /// 二次 pickAndReserve(双重预留必自撞忙碌),释放归派发方。
 typedef MemberSend = Future<String> Function(String prompt, {AccountReservation? reservation});
 
+/// 平台已受理回调(期2 outbox 幂等):渠道确认平台受理的
+/// 第一时间必须 await 它——返回即 accepted 已持久落盘,
+/// 此后失败只报 no-reply、崩溃恢复不重发。回调抛错 =
+/// 受理状态未能持久,渠道必须中止并上抛,不得继续当作
+/// 已受理等待回复(否则崩溃后可能双发)。
+typedef OnAccepted = Future<void> Function();
+
+/// 带 onAccepted 语义的发送:与 [MemberSend] 并存,不改旧
+/// 签名打挂既有渠道注册;未提供此形态的执行器在被要求
+/// onAccepted 派发时 fail-closed 拒绝,不静默无受理保证发送。
+typedef MemberSendWithAccepted = Future<String> Function(
+  String prompt, {
+  AccountReservation? reservation,
+  required OnAccepted onAccepted,
+});
+
 class MemberExecutor {
-  const MemberExecutor({required this.id, required this.kind, required this.send});
+  const MemberExecutor({
+    required this.id,
+    required this.kind,
+    required this.send,
+    this.sendWithAccepted,
+  });
   final String id;
   final MemberKind kind;
   final MemberSend send;
+
+  /// 可选:实现 onAccepted 语义的发送形态,见 [OnAccepted]。
+  final MemberSendWithAccepted? sendWithAccepted;
+  bool get supportsOnAccepted => sendWithAccepted != null;
 }
 
 abstract final class MemberExecutorRegistry {
@@ -50,6 +75,7 @@ abstract final class MemberExecutorRegistry {
     String prompt, {
     AccountReservation? reservation,
     AccountChannel? channel,
+    OnAccepted? onAccepted,
   }) {
     final executor = _executors[_key(id, kind)];
     if (executor == null) throw StateError('EXECUTOR_NOT_REGISTERED:$id');
@@ -63,6 +89,11 @@ abstract final class MemberExecutorRegistry {
     }
     if (reservation != null && reservation.accountId != id) {
       throw StateError('RESERVATION_ACCOUNT_MISMATCH');
+    }
+    // 要求 onAccepted 语义但执行器未实现:发送前 fail-closed
+    // 拒绝,不降级为无受理保证的普通发送冒充幂等派发。
+    if (onAccepted != null && !executor.supportsOnAccepted) {
+      throw StateError('EXECUTOR_ON_ACCEPTED_UNSUPPORTED:$id');
     }
     // dispatch 重复防护:同成员一轮在飞时二次派发直接拒,
     // 防编排重试/双击造成重复提交撞风控。
@@ -78,7 +109,14 @@ abstract final class MemberExecutorRegistry {
       if (channel != null) _inFlightChannels.remove(channel);
     }
     try {
-      return executor.send(prompt, reservation: reservation).whenComplete(clear);
+      final sent = onAccepted != null
+          ? executor.sendWithAccepted!(
+              prompt,
+              reservation: reservation,
+              onAccepted: onAccepted,
+            )
+          : executor.send(prompt, reservation: reservation);
+      return sent.whenComplete(clear);
     } catch (_) {
       clear(); // 同步抛清锁,不永久堵该成员/渠道
       rethrow;

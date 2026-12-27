@@ -1,6 +1,12 @@
-// 账号凭据 vault(规格 §11.5):单主密钥存平台安全存储,逐记录
-// AES-256-GCM, AAD 绑 accountId+kind 防串记录;密文存 SharedPreferences。
-// 凭据永不进 rootfs/日志/导出 schema;对外只回 last-4 掩码。
+// 账号凭据 vault(计划 §3/§6.3):单主密钥经 AppSecureStorage 存
+// 平台安全存储(Android 侧须真机核实为 Keystore 托管/包裹,见
+// device-pending),逐记录 AES-256-GCM(随机 nonce),AAD 绑
+// accountId+kind 防串记录;密文存 SharedPreferences。
+// 安全存储不可用/主密钥缺失/记录损坏一律 fail-closed 抛错,
+// 绝不回退明文、绝不生成新钥冒充空库。备份排除靠 manifest
+// allowBackup=false + backupExcludedKeys 清单供规则/审计引用。
+// 凭据永不进 rootfs/日志/导出 schema;对外只回 last-4 掩码,
+// 错误只回稳定代码(redactForLog/safeErrorCode),不回显原文。
 // 持久化任一步失败抛错且不缓存未落盘状态(fail-closed,无假成功)。
 import 'dart:async';
 import 'dart:convert';
@@ -20,11 +26,30 @@ final class AccountVault {
     if (!kDebugMode && (storage != null || prefs != null)) throw StateError('DI_SEALED');
   }
 
+  // 加密姿势单源(计划 §6.3):审计/测试只认这一份声明,
+  // 与下方实现参数不一致即视为回归。
+  static const cipherAlgorithm = 'AES-256-GCM';
+  static const masterKeyBits = 256;
+  static const nonceBytes = 12;
+  static const macBytes = 16;
+  static const plaintextFallback = false;
+  static const masterKeyStorageKey = 'account_agents.vault.master.v1';
+  static const recordsPrefsKey = 'account_agents.vault.records.v1';
+
+  /// 备份排除清单:主密钥与密文记录均不得进任何备份/迁移包。
+  /// 现靠 AndroidManifest allowBackup=false 全量排除;若将来
+  /// 启用 dataExtractionRules,此清单逐项列入 exclude。
+  static const backupExcludedKeys = [masterKeyStorageKey, recordsPrefsKey];
+
+  /// 删号三处清理中本模块负责的一处(另两处:WebView profile、
+  /// store 元数据,由 AccountDeletionService 协调,全清才报成功)。
+  static const deletionCleanupPlace = 'vault';
+
   final AppSecureStorage _storage;
   final SharedPreferences? _prefsOverride;
   final _aes = DartAesGcm.with256bits();
-  static const _masterKeyName = 'account_agents.vault.master.v1';
-  static const _recordsKey = 'account_agents.vault.records.v1';
+  static const _masterKeyName = masterKeyStorageKey;
+  static const _recordsKey = recordsPrefsKey;
   SecretKey? _key;
   Future<SecretKey>? _keyFuture;
   // 串行锁:put/get/delete 的读-改-写排队,防并发互相覆盖/复活。
@@ -50,8 +75,18 @@ final class AccountVault {
     );
   }
 
+  Future<String?> _storageRead() async {
+    try {
+      return await _storage.read(key: _masterKeyName);
+    } catch (_) {
+      // Keystore/安全存储不可用:通道不可用,拒绝明文回退;
+      // 底层异常文本不透传(可能含路径/键名细节)。
+      throw StateError('VAULT_UNAVAILABLE');
+    }
+  }
+
   Future<SecretKey> _loadMasterKey() async {
-    var encoded = await _storage.read(key: _masterKeyName);
+    var encoded = await _storageRead();
     if (encoded == null) {
       // 有密文无主密钥=密钥丢失,fail-closed 不生成新钥冒充空库。
       final records = (await _prefs).getString(_recordsKey);
@@ -60,9 +95,13 @@ final class AccountVault {
       }
       final key = await _aes.newSecretKey();
       encoded = base64Encode(await key.extractBytes());
-      await _storage.write(key: _masterKeyName, value: encoded);
+      try {
+        await _storage.write(key: _masterKeyName, value: encoded);
+      } catch (_) {
+        throw StateError('VAULT_UNAVAILABLE');
+      }
       // 写后读回核对:落盘失败/被吞时不缓存这把钥匙,避免密文写出后解不开。
-      if (await _storage.read(key: _masterKeyName) != encoded) {
+      if (await _storageRead() != encoded) {
         throw StateError('VAULT_KEY_PERSIST_FAILED');
       }
     }
@@ -80,7 +119,12 @@ final class AccountVault {
     final prefs = await _prefs;
     final raw = prefs.getString(_recordsKey);
     if (raw == null || raw.isEmpty) return {};
-    final decoded = jsonDecode(raw);
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      throw const FormatException('VAULT_RECORDS_CORRUPT');
+    }
     if (decoded is! Map || decoded.values.any((v) => v is! String)) {
       throw const FormatException('VAULT_RECORDS_CORRUPT');
     }
@@ -124,10 +168,33 @@ final class AccountVault {
   Future<void> _saveRecords(Map<String, String> records) async {
     final prefs = await _prefs;
     final encoded = jsonEncode(records);
-    if (!await prefs.setString(_recordsKey, encoded) || prefs.getString(_recordsKey) != encoded) {
+    final bool ok;
+    try {
+      ok = await prefs.setString(_recordsKey, encoded);
+    } catch (_) {
+      throw StateError('VAULT_PERSIST_FAILED');
+    }
+    if (!ok || prefs.getString(_recordsKey) != encoded) {
       throw StateError('VAULT_PERSIST_FAILED');
     }
   }
+
+  /// 建号前可用性探针(计划 §6.3):主密钥可读/可建才回 true;
+  /// 安全存储不可用或有密文无主密钥回 false,调用方须拒绝建号,
+  /// 不得降级明文。空库时探针会生成并落盘主密钥(与首写同路)。
+  Future<bool> isAvailable() => _serialized(() async {
+    try {
+      await _masterKey();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  });
+
+  /// 同 isAvailable,但保留稳定错误代码供 UI 明示拒绝原因。
+  Future<void> requireAvailable() => _serialized(() async {
+    await _masterKey();
+  });
 
   static String _recordId(String accountId, String kind) => jsonEncode([accountId, kind]);
   static void _checkId(String accountId, [String? kind]) {
@@ -166,12 +233,19 @@ final class AccountVault {
     _checkId(accountId, kind);
     final encoded = (await _records())[_recordId(accountId, kind)];
     if (encoded == null) return null;
-    final clear = await _aes.decrypt(
-      SecretBox.fromConcatenation(base64Decode(encoded), nonceLength: 12, macLength: 16),
-      secretKey: await _masterKey(),
-      aad: _aad(accountId, kind),
-    );
-    return utf8.decode(clear);
+    final key = await _masterKey(); // VAULT_* 代码原样上抛
+    try {
+      final clear = await _aes.decrypt(
+        SecretBox.fromConcatenation(base64Decode(encoded), nonceLength: nonceBytes, macLength: macBytes),
+        secretKey: key,
+        aad: _aad(accountId, kind),
+      );
+      return utf8.decode(clear);
+    } catch (_) {
+      // 篡改/串记录(AAD 不符)/畸形密文:只回代码,
+      // 不回显密文或部分明文。
+      throw StateError('VAULT_RECORD_UNREADABLE');
+    }
   }
 
   Future<bool> has(String accountId, String kind) => _serialized(() async {
@@ -209,6 +283,47 @@ final class AccountVault {
       throw StateError('VAULT_DELETE_INCOMPLETE');
     }
     return before - records.length;
+  }
+
+  /// 删号协调核实钩子:该账号 vault 残留为零才回 true;
+  /// 记录损坏/不可读抛错(fail-closed,不当已清)。
+  Future<bool> verifyAccountCleared(String accountId) async =>
+      !await hasAny(accountId);
+
+  /// 日志脱敏钩子:已知凭据原文及其 base64 形态一律掩码,
+  /// 常见凭据键值/Bearer 形态兜底掩码。日志侧只许经此或
+  /// safeErrorCode 输出 vault 相关文本。
+  static String redactForLog(String input, {Iterable<String> secrets = const []}) {
+    var out = input;
+    for (final secret in secrets) {
+      if (secret.isEmpty) continue;
+      out = out.replaceAll(secret, mask(secret));
+      out = out.replaceAll(base64Encode(utf8.encode(secret)), '****');
+    }
+    out = out.replaceAllMapped(
+      RegExp(r'Bearer\s+\S+', caseSensitive: false),
+      (_) => 'Bearer ****',
+    );
+    out = out.replaceAllMapped(
+      RegExp(r'(cookie|token|password|passwd|api[_-]?key|secret)\s*[:=]\s*\S+',
+          caseSensitive: false),
+      (m) => '${m[1]}=****',
+    );
+    return out;
+  }
+
+  /// 错误日志只回稳定代码:形如 VAULT_*/大写代码原样,
+  /// 其余(可能夹带原文的异常文本)一律折叠为脱敏占位。
+  static String safeErrorCode(Object error) {
+    final msg = switch (error) {
+      StateError e => e.message,
+      ArgumentError e => '${e.message}',
+      FormatException e => e.message,
+      _ => '',
+    };
+    return RegExp(r'^[A-Z][A-Z0-9_:-]*$').hasMatch(msg)
+        ? msg
+        : 'VAULT_ERROR_REDACTED';
   }
 
   /// 对外掩码只露 last-4(按 rune 计,不切代理对)。

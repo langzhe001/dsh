@@ -1,6 +1,8 @@
 // 注册表(期1c):六套现有 provider 面只读聚合展示/选号,聚合≠可发送;
 // 账号通道成员来自 AccountStore。发送靠编排器成员执行器(期2),
 // 执行器未就绪的成员 selectable 恒 false,不冒充接通。
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 
 import '../gate/account_channel_gate.dart';
@@ -115,4 +117,284 @@ abstract final class AccountRegistry {
           executorReady: MemberExecutorRegistry.isReady(e.id, e.kind),
         ),
   ];
+}
+
+// ---- 期1 provider 契约(计划 §3 registry 行):listAccounts/connect/
+// send/subscribe/getStatus + 能力描述符(审批/额度/登录/代理)。
+// 契约只定面不冒充接通:描述符默认保守(none/manual/未接线),
+// 渠道逐批接入时才声明更高能力;开关默认全关,connect/send/
+// subscribe 门关一律拒,只有本地元数据 listAccounts/getStatus 可读。
+
+/// 审批能力:none=无审批面(默认);inbox=工具/发送审批进收件箱(期2+)。
+enum ApprovalCapability { none, inbox }
+
+/// 额度能力:unknown=查不到按未知;manual=人工确认;fetched=接口抓取。
+enum QuotaCapability { unknown, manual, fetched }
+
+/// 登录能力:webviewProfile=隔离 profile 登录;customSite=用户声明站点;
+/// manualBrowse=仅手动浏览,永不自动化(gemini)。
+enum LoginCapability { webviewProfile, customSite, manualBrowse }
+
+/// 代理能力:unsupported;bindableNotWired=可绑定存储但发送未接线
+/// (hasProxy 账号 selectable 恒 false,现状);bindable=绑定已接线。
+enum ProxyCapability { unsupported, bindableNotWired, bindable }
+
+class ProviderCapabilityDescriptor {
+  const ProviderCapabilityDescriptor({
+    required this.channel,
+    this.approval = ApprovalCapability.none,
+    this.quota = QuotaCapability.manual,
+    this.login = LoginCapability.webviewProfile,
+    this.proxy = ProxyCapability.bindableNotWired,
+    this.experimental = true,
+  });
+  final AccountChannel channel;
+  final ApprovalCapability approval;
+  final QuotaCapability quota;
+  final LoginCapability login;
+  final ProxyCapability proxy;
+  final bool experimental;
+
+  bool get manualOnly => login == LoginCapability.manualBrowse;
+}
+
+/// 现有渠道默认描述符:额度 fetched 仅 cue/xiaodou(与 store 额度
+/// 来源默认一致);gemini 仅手动浏览;custom 用户站点;审批全 none
+/// 待期2 收件箱接线后逐渠道声明;代理全 bindableNotWired 待期1
+/// 绑定契约接线(另一切片)后升级,不得提前声明 bindable。
+const defaultCapabilityDescriptors = <AccountChannel, ProviderCapabilityDescriptor>{
+  AccountChannel.muse: ProviderCapabilityDescriptor(channel: AccountChannel.muse),
+  AccountChannel.hark: ProviderCapabilityDescriptor(channel: AccountChannel.hark),
+  AccountChannel.cue: ProviderCapabilityDescriptor(
+    channel: AccountChannel.cue,
+    quota: QuotaCapability.fetched,
+  ),
+  AccountChannel.xiaodou: ProviderCapabilityDescriptor(
+    channel: AccountChannel.xiaodou,
+    quota: QuotaCapability.fetched,
+  ),
+  AccountChannel.dot: ProviderCapabilityDescriptor(channel: AccountChannel.dot),
+  AccountChannel.custom: ProviderCapabilityDescriptor(
+    channel: AccountChannel.custom,
+    login: LoginCapability.customSite,
+  ),
+  AccountChannel.gemini: ProviderCapabilityDescriptor(
+    channel: AccountChannel.gemini,
+    quota: QuotaCapability.unknown,
+    login: LoginCapability.manualBrowse,
+    proxy: ProxyCapability.unsupported,
+  ),
+  AccountChannel.instinct: ProviderCapabilityDescriptor(channel: AccountChannel.instinct),
+  AccountChannel.grok: ProviderCapabilityDescriptor(channel: AccountChannel.grok),
+};
+
+enum ProviderConnectionState {
+  /// 门关(默认):零请求零轮询。
+  gateClosed,
+
+  /// 门开但无可选账号(无账号/未认证/执行器未就绪等)。
+  unavailable,
+
+  /// 门开且至少一账号当前可选。
+  ready,
+
+  /// 全部账号 needsAuth,只能人工重新登录恢复,不自动换号掩盖。
+  needsAuth,
+}
+
+class AccountProviderStatus {
+  const AccountProviderStatus({
+    required this.channel,
+    required this.state,
+    required this.accountCount,
+    required this.selectableCount,
+    required this.gateEpoch,
+  });
+  final AccountChannel channel;
+  final ProviderConnectionState state;
+  final int accountCount;
+  final int selectableCount;
+  final int gateEpoch;
+  bool get gateOpen => state != ProviderConnectionState.gateClosed;
+}
+
+enum AccountProviderEventKind { statusChanged, gateClosed }
+
+class AccountProviderEvent {
+  const AccountProviderEvent({
+    required this.channel,
+    required this.kind,
+    required this.gateEpoch,
+  });
+  final AccountChannel channel;
+  final AccountProviderEventKind kind;
+  final int gateEpoch;
+}
+
+/// 渠道 provider 契约。实现方义务:connect/send/subscribe 先查门
+/// (requireAt request),门关抛 AccountGateClosedException 且零出站;
+/// send 未接线抛错不静默降级;subscribe 门翻转即发 gateClosed 并关流。
+abstract interface class AccountChannelProvider {
+  AccountChannel get channel;
+  ProviderCapabilityDescriptor get capability;
+  Future<List<AccountRecord>> listAccounts();
+  Future<AccountProviderStatus> connect();
+  Future<String> send(String accountId, String prompt);
+  Stream<AccountProviderEvent> subscribe();
+  Future<AccountProviderStatus> getStatus();
+}
+
+/// store 后端默认 provider:账号来自 AccountStore,发送经成员执行器
+/// 注册表派发(未注册执行器如实抛 EXECUTOR_NOT_REGISTERED,不冒充)。
+/// connect 不发网络请求:只核门+账号可选性,协议连接由渠道层在
+/// send 时建立(期2 首渠道起逐渠道覆写)。
+class StoreAccountChannelProvider implements AccountChannelProvider {
+  StoreAccountChannelProvider(this.channel, this._store, {ProviderCapabilityDescriptor? capability})
+    : capability = capability ?? defaultCapabilityDescriptors[channel]!;
+  @override
+  final AccountChannel channel;
+  final AccountStore _store;
+  @override
+  final ProviderCapabilityDescriptor capability;
+
+  @override
+  Future<List<AccountRecord>> listAccounts() async =>
+      [for (final a in await _store.list()) if (a.channel == channel) a];
+
+  @override
+  Future<AccountProviderStatus> getStatus() async {
+    final accounts = await listAccounts();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final selectable = AccountRegistry.fromAccounts(accounts)
+        .where((m) => m.selectable(nowMs))
+        .length;
+    final state = !AccountChannelGate.allows(channel)
+        ? ProviderConnectionState.gateClosed
+        : selectable > 0
+        ? ProviderConnectionState.ready
+        : accounts.isNotEmpty && accounts.every((a) => a.needsAuth)
+        ? ProviderConnectionState.needsAuth
+        : ProviderConnectionState.unavailable;
+    return AccountProviderStatus(
+      channel: channel,
+      state: state,
+      accountCount: accounts.length,
+      selectableCount: selectable,
+      gateEpoch: AccountChannelGate.epoch,
+    );
+  }
+
+  @override
+  Future<AccountProviderStatus> connect() async {
+    AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    if (capability.manualOnly) throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    return getStatus();
+  }
+
+  @override
+  Future<String> send(String accountId, String prompt) async {
+    AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    if (capability.manualOnly) throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    if (!isValidAccountId(accountId)) throw ArgumentError('ACCOUNT_ID_INVALID');
+    final account = (await listAccounts()).where((a) => a.id == accountId).firstOrNull;
+    if (account == null) throw StateError('ACCOUNT_NOT_FOUND:$accountId');
+    if (channel == AccountChannel.custom) {
+      AccountChannelGate.requireAt(
+        GateInterceptionPoint.request,
+        channel,
+        targetOrigin: account.customSiteOrigin,
+      );
+    }
+    // 执行器未注册如实抛错;抗封预留归编排器,此处不二次占号。
+    return MemberExecutorRegistry.dispatch(
+      accountId,
+      MemberKind.accountChannel,
+      prompt,
+      channel: channel,
+    );
+  }
+
+  @override
+  Stream<AccountProviderEvent> subscribe() {
+    if (!AccountChannelGate.allows(channel)) {
+      return Stream.error(AccountGateClosedException(channel));
+    }
+    late StreamController<AccountProviderEvent> controller;
+    void onFlip(AccountChannel c, int oldEpoch, int newEpoch, bool stillAllowed) {
+      if (c != channel || controller.isClosed) return;
+      controller.add(AccountProviderEvent(
+        channel: channel,
+        kind: stillAllowed
+            ? AccountProviderEventKind.statusChanged
+            : AccountProviderEventKind.gateClosed,
+        gateEpoch: newEpoch,
+      ));
+      if (!stillAllowed) controller.close();
+    }
+
+    controller = StreamController<AccountProviderEvent>(
+      onListen: () => AccountChannelGate.addFlipListener(onFlip),
+      onCancel: () => AccountChannelGate.removeFlipListener(onFlip),
+    );
+    return controller.stream;
+  }
+}
+
+/// provider 注册表:每渠道至多一个 provider,重复注册拒绝;
+/// 未注册渠道 capability 回默认描述符,connect/send/subscribe
+/// 门关先拒(默认全关优先于未注册),门开未注册如实抛错。
+abstract final class AccountProviderRegistry {
+  static final _providers = <AccountChannel, AccountChannelProvider>{};
+
+  static void register(AccountChannelProvider provider) {
+    if (_providers.containsKey(provider.channel)) {
+      throw StateError('PROVIDER_ALREADY_REGISTERED:${provider.channel.name}');
+    }
+    if (provider.capability.channel != provider.channel) {
+      throw ArgumentError('PROVIDER_CAPABILITY_CHANNEL_MISMATCH');
+    }
+    _providers[provider.channel] = provider;
+  }
+
+  static void unregister(AccountChannel channel) => _providers.remove(channel);
+
+  @visibleForTesting
+  static void clearForTest() {
+    if (!kDebugMode) return;
+    _providers.clear();
+  }
+
+  static AccountChannelProvider? providerFor(AccountChannel channel) => _providers[channel];
+
+  static ProviderCapabilityDescriptor capabilityFor(AccountChannel channel) =>
+      _providers[channel]?.capability ?? defaultCapabilityDescriptors[channel]!;
+
+  static AccountChannelProvider _requireProvider(AccountChannel channel) {
+    final p = _providers[channel];
+    if (p == null) throw StateError('PROVIDER_NOT_REGISTERED:${channel.name}');
+    return p;
+  }
+
+  static Future<List<AccountRecord>> listAccounts(AccountChannel channel) =>
+      _requireProvider(channel).listAccounts();
+
+  static Future<AccountProviderStatus> connect(AccountChannel channel) async {
+    AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    return _requireProvider(channel).connect();
+  }
+
+  static Future<String> send(AccountChannel channel, String accountId, String prompt) async {
+    AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    return _requireProvider(channel).send(accountId, prompt);
+  }
+
+  static Stream<AccountProviderEvent> subscribe(AccountChannel channel) {
+    if (!AccountChannelGate.allows(channel)) {
+      return Stream.error(AccountGateClosedException(channel));
+    }
+    return _requireProvider(channel).subscribe();
+  }
+
+  static Future<AccountProviderStatus> getStatus(AccountChannel channel) =>
+      _requireProvider(channel).getStatus();
 }
