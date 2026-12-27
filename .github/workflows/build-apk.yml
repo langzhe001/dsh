@@ -8,21 +8,21 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: Version name (2.6.51)
-        required: true
-        default: '2.6.51'
+        description: Version name (empty = pubspec)
+        required: false
+        default: ''
         type: string
       release_tag:
-        description: Release tag (v2.6.51-lz)
-        required: true
-        default: 'v2.6.51-lz'
+        description: Release tag (empty = v<version>-lz)
+        required: false
+        default: ''
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk-${{ inputs.release_tag || 'v2.6.51-lz' }}
+  group: build-apk-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -46,6 +46,20 @@ jobs:
       # Parse gate before anything builds: config files (XML/YAML/JSON/TOML),
       # the generated overlay and duplicated-tree drift. A manifest comment
       # and a mis-indented overlay row both shipped past code analysis once.
+      - name: Resolve version
+        id: ver
+        env:
+          IN_VERSION: ${{ inputs.version_name }}
+          IN_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          pub=$(sed -n 's/^version: *\([0-9.]*\).*/\1/p' app/pubspec.yaml | head -1)
+          version="${IN_VERSION:-$pub}"
+          tag="${IN_TAG:-v$version-lz}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=$version tag=$tag (pubspec=$pub)"
+
       - name: Config parse gate
         run: |
           python3 -m pip install --quiet --break-system-packages pyyaml==6.0.2
@@ -153,7 +167,7 @@ jobs:
 
       - name: Build signed arm64 APK
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.6.51' }}
+          VERSION_NAME: ${{ steps.ver.outputs.version }}
         run: |
           set -o pipefail
           if ! tooling/build-apk.sh --no-companion --no-star --build-name "$VERSION_NAME" 2>&1 | tee /tmp/build.log; then
@@ -165,8 +179,8 @@ jobs:
       - name: Rename and checksum
         id: assets
         env:
-          VERSION_NAME: ${{ inputs.version_name || '2.6.51' }}
-          TAG: ${{ inputs.release_tag || 'v2.6.51-lz' }}
+          VERSION_NAME: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
           set -euo pipefail
           out=app/build/app/outputs/flutter-apk
@@ -217,7 +231,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-apk-${{ inputs.version_name || '2.6.51' }}
+          name: dsh-apk-${{ steps.ver.outputs.version }}
           path: |
             ${{ steps.assets.outputs.out }}/${{ steps.assets.outputs.apk }}
             ${{ steps.assets.outputs.out }}/SHA256SUMS
@@ -227,8 +241,8 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag || 'v2.6.51-lz' }}
-          VERSION_NAME: ${{ inputs.version_name || '2.6.51' }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION_NAME: ${{ steps.ver.outputs.version }}
           OUT: ${{ steps.assets.outputs.out }}
           APK: ${{ steps.assets.outputs.apk }}
         run: |
