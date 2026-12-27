@@ -3221,7 +3221,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         conn.setRequestProperty("sec-fetch-site", "same-origin")
         conn.setRequestProperty("sec-fetch-mode", "cors")
         conn.setRequestProperty("sec-fetch-dest", "empty")
-        if (!userAgent.isNullOrEmpty()) conn.setRequestProperty("User-Agent", userAgent)
+        conn.setRequestProperty("User-Agent", if (!userAgent.isNullOrEmpty()) userAgent else "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36")
+        conn.setRequestProperty("sec-ch-ua", "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"")
+        conn.setRequestProperty("sec-ch-ua-mobile", "?0")
+        conn.setRequestProperty("sec-ch-ua-platform", "\"macOS\"")
         conn.connect()
         requireGate() // TOCTOU:connect 后 write 前复查
         conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
@@ -3660,7 +3663,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 structuredStop(authStatus, authBody, "MUSE")?.let {
                     throw IllegalStateException(if (it == "MUSE_NEEDS_AUTH" && museWafLike(authBody)) "PRE_RISK_WAF" else it)
                 }
-                if (authStatus !in 200..299) throw IllegalStateException("PRE_MUSE_HTTP_$authStatus")
+                if (authStatus !in 200..299) throw IllegalStateException("PRE_MUSE_AUTH_HTTP_$authStatus")
                 val authOk = try {
                     val o = org.json.JSONObject(authBody)
                     o.optBoolean("ok", false) || o.optBoolean("authenticated", false) ||
@@ -3673,17 +3676,20 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 var vmName = ""
                 var gatewayUrl = ""
                 var fatalStatus: String? = null
+                var lastLeaseHttp = 0
                 val deadline = System.currentTimeMillis() + 50_000
                 var round = 0
                 while (round < 14 && vmId.isEmpty()) {
                     val rem = deadline - System.currentTimeMillis()
                     if (rem < 2000) break
                     if (round % 3 == 0) {
+                        // 上游 wake 结果完全忽略(400 常见),只作唤醒信号;
+                        // 仅门关闭须透传停轮,其余吞掉续 lease。
                         try {
-                            val (ws, wakeBody) = musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent)
-                            structuredStop(ws, wakeBody, "MUSE")?.let { throw IllegalStateException(it) }
-                            if (ws !in 200..299) throw IllegalStateException(if (ws == 401 || ws == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ws")
-                        } catch (e: Exception) { throw e }
+                            musePost(cookie, "/api/hatch/vm/wake", "{\"retry_count\":$round}", minOf(4000, rem.toInt()), userAgent)
+                        } catch (e: Exception) {
+                            if ((e.message ?: "").contains("GATE_CLOSED")) throw e
+                        }
                     }
                     for (vmType in listOf("standard", "hatch_vm")) {
                         val stepRem = deadline - System.currentTimeMillis()
@@ -3691,8 +3697,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val (st, body) = try {
                             musePost(cookie, "/api/hatch/lease-vm", "{\"vmType\":\"$vmType\"}", minOf(15000, stepRem.toInt()), userAgent)
                         } catch (e: Exception) { throw e }
-                        structuredStop(st, body, "MUSE")?.let { throw IllegalStateException(it) }
-                        if (st !in 200..299) throw IllegalStateException(if (st == 401 || st == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$st")
+                        if (st == 401 || st == 403) {
+                            structuredStop(st, body, "MUSE")?.let { throw IllegalStateException(it) }
+                            throw IllegalStateException("MUSE_NEEDS_AUTH")
+                        }
+                        // 上游 lease 非成功续试另一 vmType/下一轮,不一票否决;
+                        // 记最后状态,全轮失败错误带阶段。
+                        if (st !in 200..299) { lastLeaseHttp = st; continue }
                         val v = try { org.json.JSONObject(body) } catch (e: Exception) { throw IllegalStateException("PRE_MUSE_PROTOCOL") }
                         val status = v.optString("status")
                         val gw = v.optString("gatewayUrl")
@@ -3716,7 +3727,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         when (fatalStatus) {
                             "banned", "denied", "disabled", "suspended" -> "PRE_BANNED_$fatalStatus"
                             "expired", "unauthorized" -> "MUSE_NEEDS_AUTH"
-                            else -> "PRE_LEASE_FAILED"
+                            else -> if (lastLeaseHttp != 0) "PRE_MUSE_LEASE_HTTP_$lastLeaseHttp" else "PRE_LEASE_FAILED"
                         },
                     )
                 }
@@ -3727,7 +3738,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 structuredStop(tokStatus, tokBody, "MUSE")?.let {
                     throw IllegalStateException(if (it == "MUSE_NEEDS_AUTH" && museWafLike(tokBody)) "PRE_RISK_WAF" else it)
                 }
-                if (tokStatus !in 200..299) throw IllegalStateException("PRE_TOKEN_HTTP_$tokStatus")
+                if (tokStatus !in 200..299) throw IllegalStateException("PRE_MUSE_TOKEN_HTTP_$tokStatus")
                 val tokJson = try { org.json.JSONObject(tokBody) } catch (e: Exception) {
                     throw IllegalStateException("PRE_TOKEN_JSON")
                 }
@@ -3738,14 +3749,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     try {
                         val notaryBody = org.json.JSONObject().put("vmName", vmName).toString()
                         val (ns, nb) = musePost(cookie, "/api/hatch/noise-notary-token", notaryBody, 15000, userAgent)
-                        structuredStop(ns, nb, "MUSE")?.let { throw IllegalStateException(it) }
-                        if (ns !in 200..299) throw IllegalStateException(if (ns == 401 || ns == 403) "MUSE_NEEDS_AUTH" else "PRE_MUSE_HTTP_$ns")
                         if (ns in 200..299) {
                             val nv = org.json.JSONObject(nb)
                             notaryToken = nv.optString("notaryToken").ifEmpty { nv.optString("notary_token") }
                                 .ifEmpty { null }
                         }
-                    } catch (e: Exception) { throw e }
+                    } catch (e: Exception) {
+                        if ((e.message ?: "").contains("GATE_CLOSED")) throw e
+                        // 上游 notary 失败忽略,无 token 继续握手
+                    }
                 }
                 if (notaryToken?.startsWith("delegation.") == true) {
                     throw IllegalStateException("PRE_CVM_DELEGATION")

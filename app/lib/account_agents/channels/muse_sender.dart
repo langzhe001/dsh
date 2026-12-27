@@ -1196,7 +1196,12 @@ abstract final class MuseSender {
       if (acc.structuredKind != null) kind = ChannelFlow.mergeKind(kind, acc.structuredKind!);
       if (acc.errorMsg != null) kind = ChannelFlow.mergeKind(kind, ChannelFlow.classifyNativeError(acc.errorMsg!));
       final outcome = phaseOutcome;
-      throw MuseSendException('Muse 发送失败: $s', outcome: outcome, kind: kind,
+      final stage = phaseNorm.contains('PRE_MUSE_AUTH') ? '鉴权(auth/check)'
+          : phaseNorm.contains('PRE_MUSE_LEASE') || phaseNorm.contains('PRE_LEASE') ? '租VM(lease-vm)'
+          : phaseNorm.contains('PRE_MUSE_TOKEN') || phaseNorm.contains('PRE_TOKEN') ? '取token'
+          : phaseNorm.contains('PRE_NOISE') ? 'Noise握手'
+          : hasPre ? '提交前' : hasPost ? '已提交' : '未知阶段';
+      throw MuseSendException('Muse 发送失败[$stage]: $s', outcome: outcome, kind: kind,
           partialText: partial, needsApproval: needsAp, approvalId: acc.approvalId);
     }
     final acc = MuseStreamAccumulator();
