@@ -26,6 +26,9 @@ AccountRecord _hark({AuthSource source = AuthSource.verified, bool hasProxy = fa
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark}, loaded: true, epoch: 9000));
+  });
 
   test('authSource 旧记录降自证,needsAuth 清来源', () {
     final legacy = AccountRecord.fromJson({

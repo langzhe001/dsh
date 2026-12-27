@@ -1692,10 +1692,17 @@ abstract final class Orchestrator {
   /// 确知未发送的派发前拒绝:可回 pending 重试;其余错误
   /// 结局未知,一律按 no-reply 终态处理不重发(fail-closed)。
   static bool _knownNotSent(Object e) {
+    // 渠道三态确知未受理(notSubmitted:明确拒绝码/PRE_/
+    // 门关拒发等)回 pending 可重试;submitted/unknown 结局
+    // 不回退(accepted 不可逆,未知不重发)。
+    try {
+      if ((e as dynamic).outcome == TurnOutcome.notSubmitted) return true;
+    } catch (_) {}
     if (e is! StateError) return false;
     final m = e.message;
     return m.startsWith('EXECUTOR_NOT_REGISTERED') ||
         m.startsWith('EXECUTOR_ON_ACCEPTED_UNSUPPORTED') ||
+        m.startsWith('PROVIDER_ON_ACCEPTED_UNSUPPORTED') ||
         m.startsWith('DISPATCH_') ||
         m.startsWith('RESERVATION_') ||
         m.startsWith('HIVE_SEAT_');
@@ -1733,6 +1740,21 @@ abstract final class Orchestrator {
       throw OutboxNotResentException(
           key, outbox.entryOf(key)?.state ?? OutboxState.noReply);
     }
+    // 登记/标记 await 期间门翻转:派发(出站)前 epoch 复查,
+    // 确知未发送回 pending 可重试,不烧幂等键、不出站。
+    if (target.member.kind == MemberKind.accountChannel && ch != null) {
+      try {
+        AccountChannelGate.requireEpoch(ch, target.gateEpoch ?? -1);
+      } catch (_) {
+        await _bestEffort(() async {
+          await outbox.markFailedBeforeAccepted(key);
+        });
+        rethrow;
+      }
+    }
+    // onAccepted 恰一次守卫:渠道重复触发不重复落盘;
+    // 首次落盘失败上抛,渠道须中止(见 OnAccepted 契约)。
+    var acceptedFired = false;
     try {
       final text = await MemberExecutorRegistry.dispatch(
         target.id,
@@ -1741,6 +1763,8 @@ abstract final class Orchestrator {
         reservation: target.reservation,
         channel: target.member.kind == MemberKind.accountChannel ? ch : null,
         onAccepted: () async {
+          if (acceptedFired) return;
+          acceptedFired = true;
           await outbox.markAccepted(key);
         },
       );

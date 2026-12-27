@@ -17,6 +17,7 @@ AccountRecord _rec(AccountChannel c, {String id = 'a2629'}) => AccountRecord(
       quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch, createdMs: 1);
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
   test('良性白名单不误停+漏停字段全停', () {
     Map<String, dynamic> j(String s) => jsonDecode(s) as Map<String, dynamic>;

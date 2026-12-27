@@ -158,6 +158,8 @@ abstract final class HarkSender {
     quota: QuotaCapability.manual,
     proxy: ProxyCapability.bindableNotWired,
     experimental: true,
+    // 期4a:POST 受理点可观测,onAccepted 接线已通(见 sendOnce)。
+    supportsOnAccepted: true,
   );
 
   /// 纯协议一轮(不含选号):transport 可注入供测试;生产走原生桥。
@@ -167,6 +169,7 @@ abstract final class HarkSender {
     HarkTransport? transport,
     Duration pollDeadline = const Duration(seconds: 120),
     Duration pollInterval = const Duration(milliseconds: 450),
+    OnAccepted? onAccepted,
   }) async {
     // 直调 sendOnce 同样守首渠道硬线,不因绕过 sendWithAntiBan
     // 选号而放行:渠道错配/NeedsAuth 明示/未核实/配代理直连/
@@ -200,7 +203,7 @@ abstract final class HarkSender {
     // 门查出站:生产默认 transport(原生桥)与 sendWithAntiBan
     // 注入的 Zone epoch 两路都逐阶段复查;注入 transport 是
     // 测试缝,调用方自担出站,不得在生产路径注入绕门。
-    final gateChecked = transport == null || Zone.current[#accountGateEpoch] != null;
+    final gateChecked = true;
     var submittedPhase = false;
     void gateStep() {
       if (!gateChecked) return;
@@ -212,6 +215,21 @@ abstract final class HarkSender {
         throw HarkSendException('Hark 发送期间渠道门翻转',
             outcome: submittedPhase ? TurnOutcome.unknown : TurnOutcome.notSubmitted,
             kind: ChannelErrorKind.unknown);
+      }
+    }
+    // onAccepted 恰一次:只在 POST 2xx 非错误体确认受理后、
+    // 轮询回复前 await;落盘失败即中止不再轮询(受理不可逆,
+    // 结局按 submitted 上抛,绝不重发)。确知未受理/结局未知
+    // (明确拒绝码/PRE/5xx/2xx 错误体)不触发,不冒充已受理。
+    var acceptedFired = false;
+    Future<void> fireAccepted() async {
+      if (onAccepted == null || acceptedFired) return;
+      acceptedFired = true;
+      try {
+        await onAccepted();
+      } catch (e) {
+        throw HarkSendException('Hark 已受理但 accepted 落盘失败,中止等待回复不重发: $e',
+            outcome: TurnOutcome.submitted, kind: ChannelErrorKind.unknown);
       }
     }
     gateStep();
@@ -306,6 +324,9 @@ abstract final class HarkSender {
     if (_jsonOrNull(sendBody) == null && sendBody.trim().isNotEmpty) {
       throw HarkSendException('Hark 发送 2xx 非 JSON', outcome: TurnOutcome.unknown, kind: ChannelErrorKind.protocolChanged);
     }
+    // 受理确认点:先落盘 accepted 再轮询;门在此期间翻转也
+    // 先记受理(本地落盘非出站),轮询首轮 gateStep 即停出站。
+    await fireAccepted();
     // 4) 轮询回复:新 assistant 消息或基线消息内容变化,稳定 3 轮。
     final deadline = DateTime.now().add(pollDeadline);
     var settled = 0;
@@ -1287,8 +1308,10 @@ abstract final class HarkSender {
     HarkTransport? transport,
     int? nowMs,
     AccountReservation? existingReservation,
+    OnAccepted? onAccepted,
   }) async {
     AccountChannelGate.require(AccountChannel.hark);
+    final entryEpoch = AccountChannelGate.epoch;
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
     // NeedsAuth/额度未知明示不掩盖:选号失败的泛化文案不得吞掉
@@ -1318,7 +1341,8 @@ abstract final class HarkSender {
       throw HarkSendException('Hark 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
-    var gateEpoch = AccountChannelGate.epoch;
+    var gateEpoch = entryEpoch;
+    var egressStarted = false;
     String? phaseToken;
     var phaseSubmitting = false;
     try {
@@ -1345,8 +1369,15 @@ abstract final class HarkSender {
       } catch (_) {
         throw HarkSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
       }
-      gateEpoch = AccountChannelGate.epoch;
-      final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
+      // 出站前 epoch 复查:入口后翻转(关/关后重开)一律
+      // 未提交拒发,不以新 epoch 沿用旧选号/额度快照续打。
+      try {
+        AccountChannelGate.requireEpoch(AccountChannel.hark, gateEpoch);
+      } on AccountGateClosedException {
+        throw HarkSendException('发送前渠道门翻转,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
+      egressStarted = true;
+      final result = await runZoned(() => sendOnce(account, prompt, transport: transport, onAccepted: onAccepted), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw HarkSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
@@ -1359,7 +1390,7 @@ abstract final class HarkSender {
       return result;
     } on HarkSendException catch (e) {
       // 门翻转后未提交结论失效按 unknown 停;错误生产者落盘停号。
-      final eff = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
+      final eff = egressStarted && AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
           ? HarkSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
           : e;
       await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
@@ -1390,6 +1421,8 @@ void registerHarkExecutors(AccountStore store, List<AccountRecord> accounts) {
         id: a.id,
         kind: MemberKind.accountChannel,
         send: (prompt, {reservation}) => HarkSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
+        sendWithAccepted: (prompt, {reservation, required onAccepted}) =>
+            HarkSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation, onAccepted: onAccepted),
       ),
     );
   }

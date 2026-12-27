@@ -34,6 +34,9 @@ Map<String, dynamic> _event(Map<String, dynamic> ev, {String sid = 'sess-1'}) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.cue}, loaded: true, epoch: 9000));
+  });
 
   test('Cue 累加器:ack 前帧缓冲重放,delta 去重拼接,settled', () {
     final acc = CueStreamAccumulator(expectedUserMsgId: 'm1', sendStartedMs: 10000);

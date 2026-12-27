@@ -27,6 +27,7 @@ AccountRecord _rec(AccountChannel c) => AccountRecord(
     );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   test('5 cue preAck逐出伪装delta的结构验证码不静默成功', () {
     final acc = CueStreamAccumulator(expectedUserMsgId: 'u1', sendStartedMs: 10000);
     Map<String, Object?> ev(Map<String, Object?> e, [Map<String, Object?> extra = const {}]) =>

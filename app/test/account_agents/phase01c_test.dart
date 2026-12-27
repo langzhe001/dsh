@@ -29,7 +29,7 @@ void main() {
   group('fail-closed 解析:绝不直连', () {
     test('三种来源正常解析,粘性渲染用户名', () {
       final cfg = ProxyBindingConfig.of([_single('a1', 'ep1'), _pool('a2', 'p1', 'n1'), _sticky('a3')]);
-      expect(requireEgress(cfg, 'a1').egressKey, 'single:ep1');
+      expect(requireEgress(cfg, 'a1', availableRefs: {'ep1'}).egressKey, 'single:ep1');
       expect(requireEgress(cfg, 'a2', availableRefs: {'p1/n1'}).egressKey, 'pool:p1/n1');
       final s = requireEgress(cfg, 'a3', availableRefs: {'resin-ep'});
       expect(s.stickyUsername, 'u-a3-hark');

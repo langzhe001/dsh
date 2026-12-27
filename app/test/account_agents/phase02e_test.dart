@@ -127,6 +127,7 @@ _Recorder _happy() {
 }
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() { _gate(open: false); AntiBanPolicy.clearQuarantineForTest(); });
   tearDown(() => _gate(open: false));

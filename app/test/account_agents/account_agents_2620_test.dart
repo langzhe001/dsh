@@ -30,6 +30,7 @@ AccountRecord _rec(AccountChannel channel, {String id = 'acct-2620', int? quota,
     );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('verified 迁移:旧 verified 无精确标记降自证,有标记保留', () {

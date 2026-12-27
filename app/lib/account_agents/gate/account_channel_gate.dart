@@ -518,11 +518,11 @@ abstract final class AccountChannelGate {
     if (channel == AccountChannel.custom) {
       return allowsCustomOrigin(targetOrigin);
     }
-    if ((point == GateInterceptionPoint.redirect ||
-            point == GateInterceptionPoint.webviewNavigation) &&
-        targetOrigin != null &&
-        !isValidCustomOrigin(targetOrigin)) {
-      return false;
+    if (point == GateInterceptionPoint.redirect ||
+        point == GateInterceptionPoint.webviewNavigation) {
+      // 重定向/导航必须携带可复验目标:null=无目标可验,拒绝
+      // (防调用方漏传 origin 绕过逐跳复验)。
+      if (targetOrigin == null || !isValidCustomOrigin(targetOrigin)) return false;
     }
     return true;
   }

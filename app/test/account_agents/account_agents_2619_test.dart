@@ -33,6 +33,7 @@ AccountRecord _rec(AccountChannel channel, {String id = 'acct-2619', int? quota}
 );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('原生错误分类:429/风控/封禁/验证码不落 network', () {

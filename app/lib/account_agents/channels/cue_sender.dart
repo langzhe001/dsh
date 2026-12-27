@@ -15,6 +15,12 @@
 // 已提交无回复=submitted。cue 永不 DOM 回退(原版 group_execution
 // 同规,ChannelFlow.fallbackStep 恒 null),失败只抛不降级重发。
 // 诚实标注:未真机联调,实验性;附件/审批/媒体/额度未接。
+// 期4a onAccepted:原生一轮整包返回帧,Dart 无中途 ack 回调;
+// 受理证据(userMsgAcked/POST_ 已提交)一经 Dart 观测即在
+// 返回回复/抛 submitted 前恰一次 await onAccepted 落盘。
+// 原生在途崩溃靠 outbox dispatchStarted 墓碑恢复 noReply
+// 不重发,accepted 迟记不产生重发窗口;真中途 ack 需原生
+// 流式回调,记残余。无 ack 证据不触发,不冒充已受理。
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -1464,8 +1470,37 @@ abstract final class CueSender {
     String prompt, {
     CueTransport? transport,
     int? nowMs,
+    OnAccepted? onAccepted,
   }) async {
     ChannelFlow.requireVerifiedSend(account);
+    // 门 epoch 复查:生产 transport 与 sendWithAntiBan 注入的
+    // Zone epoch 两路都查(同 Hark);注入 transport 直调是
+    // 测试缝。开关默认关:出站前 requireEpoch 零出站拒发。
+    final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
+    final gateChecked = true;
+    bool gateFlipped() =>
+        gateChecked &&
+        (!AccountChannelGate.allows(AccountChannel.cue) ||
+            AccountChannelGate.epoch != epoch0);
+    if (gateFlipped()) {
+      throw CueSendException('Cue 渠道门关闭/代际翻转,未提交拒发',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.unknown);
+    }
+    // onAccepted 恰一次;落盘失败中止上抛 submitted,不返回
+    // 回复冒充成功(受理不可逆,绝不重发)。
+    var acceptedFired = false;
+    Future<void> fireAccepted({String partialText = ''}) async {
+      if (onAccepted == null || acceptedFired) return;
+      acceptedFired = true;
+      try {
+        await onAccepted();
+      } catch (e) {
+        throw CueSendException('Cue 已受理但 accepted 落盘失败,中止不重发: $e',
+            outcome: TurnOutcome.submitted,
+            kind: ChannelErrorKind.unknown,
+            partialText: partialText);
+      }
+    }
     final t = transport ?? AccountProfileStoreBridge.cueSend;
     final msgId = cueId22();
     final sentAtMs = nowMs ?? DateTime.now().millisecondsSinceEpoch;
@@ -1509,6 +1544,10 @@ abstract final class CueSender {
       if (partialEvidence) {
         mergedKind = ChannelFlow.mergeKind(mergedKind, ChannelErrorKind.protocolChanged);
       }
+      // POST_/帧证据确认已提交才记受理;PRE/未知不触发。
+      if (outcome == TurnOutcome.submitted) {
+        await fireAccepted(partialText: partial);
+      }
       if (s.contains('CUE_NEEDS_AUTH')) {
         throw CueSendException('Cue 登录已失效', outcome: outcome,
             kind: ChannelFlow.mergeKind(ChannelErrorKind.auth, mergedKind), partialText: partial);
@@ -1529,6 +1568,10 @@ abstract final class CueSender {
     }
     acc.finish();
     final text = acc.combinedText;
+    // ack 证据确认受理:先落盘 accepted,再判错误帧/终态/
+    // 返回回复;无 ack 不触发(错误帧无 ack 时结局按既有
+    // submitted 上抛,outbox 转 noReply 不重发)。
+    if (acc.userMsgAcked) await fireAccepted(partialText: text);
     // 部分文本+错误帧(429/风控/封禁):不得当成功掩盖停号,
     // 抛错带部分文本,生产者落盘冷却。
     final errKind = acc.structuredKind == null ? ChannelFlow.classifyNativeError(acc.errorMsg ?? '') : ChannelFlow.mergeKind(ChannelFlow.classifyNativeError(acc.errorMsg ?? ''), acc.structuredKind!);
@@ -1547,6 +1590,12 @@ abstract final class CueSender {
         kind: ChannelFlow.classifyNativeError(acc.errorMsg ?? ''),
       );
     }
+    // 在途门翻转:受理已先落盘(不可逆),回复按未知已提交
+    // 上抛停号,不当正常成功返回(同 sendWithAntiBan 既有判)。
+    if (gateFlipped()) {
+      throw CueSendException('Cue 发送期间渠道门翻转,结果按未知已提交停号',
+          outcome: TurnOutcome.unknown, partialText: text);
+    }
     return text;
   }
 
@@ -1559,8 +1608,10 @@ abstract final class CueSender {
     CueTransport? transport,
     int? nowMs,
     AccountReservation? existingReservation,
+    OnAccepted? onAccepted,
   }) async {
     AccountChannelGate.require(AccountChannel.cue);
+    final entryEpoch = AccountChannelGate.epoch;
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
     final picked = existingReservation != null
@@ -1577,7 +1628,8 @@ abstract final class CueSender {
       throw CueSendException('Cue 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
-    var gateEpoch = AccountChannelGate.epoch;
+    var gateEpoch = entryEpoch;
+    var egressStarted = false;
     String? phaseToken;
     var phaseSubmitting = false;
     try {
@@ -1604,8 +1656,15 @@ abstract final class CueSender {
       } catch (_) {
         throw CueSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
       }
-      gateEpoch = AccountChannelGate.epoch;
-      final result = await runZoned(() => sendOnce(account, prompt, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
+      // 出站前 epoch 复查:入口后翻转(关/关后重开)一律
+      // 未提交拒发,不以新 epoch 沿用旧选号/额度快照续打。
+      try {
+        AccountChannelGate.requireEpoch(AccountChannel.cue, gateEpoch);
+      } on AccountGateClosedException {
+        throw CueSendException('发送前渠道门翻转,未提交拒发', outcome: TurnOutcome.notSubmitted);
+      }
+      egressStarted = true;
+      final result = await runZoned(() => sendOnce(account, prompt, transport: transport, onAccepted: onAccepted), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw CueSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
@@ -1617,7 +1676,7 @@ abstract final class CueSender {
       }
       return result;
     } on CueSendException catch (e) {
-      final eff = AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
+      final eff = egressStarted && AccountChannelGate.epoch != gateEpoch && e.outcome == TurnOutcome.notSubmitted
           ? CueSendException(e.message, outcome: TurnOutcome.unknown, kind: e.kind, partialText: e.partialText)
           : e;
       await ChannelFlow.persistStop(store, account, eff.kind, originalError: eff, outcome: eff.outcome);
@@ -1648,6 +1707,8 @@ void registerCueExecutors(AccountStore store, List<AccountRecord> accounts) {
         id: a.id,
         kind: MemberKind.accountChannel,
         send: (prompt, {reservation}) => CueSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation),
+        sendWithAccepted: (prompt, {reservation, required onAccepted}) =>
+            CueSender.sendWithAntiBan(store, a.id, prompt, existingReservation: reservation, onAccepted: onAccepted),
       ),
     );
   }

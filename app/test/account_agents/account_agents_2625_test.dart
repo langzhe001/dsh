@@ -11,7 +11,8 @@ import 'package:dsh_app/account_agents/store/quota_and_export.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 AccountRecord _rec(AccountChannel c,{String id='a2625',int? quota=10,String? source,int? stamp})=>AccountRecord(id:id,channel:c,label:'x',profileId:'p-$id',enabled:true,authenticated:true,authSource:AuthSource.verified,authCookieExact:true,riskAcknowledgedMs:1,quotaUsedPercent:quota,quotaSource:source,quotaUpdatedMs:stamp??DateTime.now().millisecondsSinceEpoch,createdMs:1);
-void main(){
+void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
  TestWidgetsFlutterBinding.ensureInitialized();
  test('中文 payload 分类',(){
   expect(ChannelFlow.classify(403,'人机验证'),ChannelErrorKind.captcha);

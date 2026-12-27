@@ -44,6 +44,7 @@ AccountRecord _rec(String id) => AccountRecord(
 );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('A5 known entry with secret served on first list, secret stripped', () async {

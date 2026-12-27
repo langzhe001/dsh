@@ -29,6 +29,7 @@ AccountRecord _rec(AccountChannel c, {String id = 'a2639b'}) => AccountRecord(
     );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   test('分类裸键/裸值 captcha need_verify waf quota 停,假值/solved/额度键良性', () {
     expect(ChannelFlow.classifyResponse(200, '{"captcha":true}'),
         ChannelErrorKind.captcha);

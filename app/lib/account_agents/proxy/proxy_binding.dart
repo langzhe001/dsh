@@ -67,6 +67,14 @@ class ProxyStickyTemplate {
     if (!placeholders.contains('account') && !placeholders.contains('short_uuid')) {
       throw ArgumentError('PROXY_TEMPLATE_NO_ACCOUNT_PLACEHOLDER');
     }
+    // 模板落盘形态校验:只许占位+安全分隔字符,拒绝 URL/@/空白/
+    // 控制符/超长——防把代理口令等明文凭据塞进模板落盘。
+    if (usernameTemplate.isEmpty || usernameTemplate.length > 256 ||
+        usernameTemplate.contains(RegExp(r'[\s\x00-\x1f\x7f@]')) ||
+        usernameTemplate.contains('://') ||
+        !RegExp(r'^[A-Za-z0-9._~%+\-{}]+$').hasMatch(usernameTemplate)) {
+      throw ArgumentError('PROXY_TEMPLATE_PLAINTEXT_OR_INVALID');
+    }
   }
 
   final String templateId;
@@ -261,6 +269,14 @@ class ProxyBinding {
         (raw.containsKey('observedAtMs') && raw['observedAtMs'] is! int)) {
       throw unreadable(id);
     }
+    // 残留字段拒绝:与来源类型不符的字段残留(如 single 带
+    // poolId/template/provider)整份 unreadable,防误读另一出口。
+    const residual = {
+      ProxySourceType.single: {'poolId','nodeId','templateId','templateEndpointRef','usernameTemplate','provider'},
+      ProxySourceType.poolNode: {'endpointRef','templateId','templateEndpointRef','usernameTemplate','provider'},
+      ProxySourceType.stickyTemplate: {'endpointRef','poolId','nodeId'},
+    };
+    if (raw.keys.any(residual[type]!.contains)) throw unreadable(id);
     try {
       return switch (type) {
         ProxySourceType.single => ProxyBinding.single(
@@ -353,9 +369,9 @@ class ProxyEgress {
   String get egressKey => binding.egressKey;
 }
 
-/// fail-closed 解析:[availableRefs] 为 null 表示本轮未探测
-/// (期1 无池,配置可读即按绑定出站,探测层期3 注入);
-/// 非 null 且出口不在集内 = 已知不可用,抛 unavailable,绝不直连、
+/// fail-closed 解析:[availableRefs] 为 null 表示本轮未探测,
+/// 未探测不得出站(抛 unavailable);出口不在集内同样抛
+/// unavailable,绝不直连、
 /// 绝不自动换节点(换 IP 须走绑定变更审计+用户确认)。
 ProxyEgress requireEgress(
   ProxyBindingConfig config,
@@ -372,7 +388,7 @@ ProxyEgress requireEgress(
   if (binding == null) {
     throw ProxyBindingException(ProxyBindingError.unbound, accountId);
   }
-  if (availableRefs != null && !availableRefs.contains(binding.availabilityKey)) {
+  if (availableRefs == null || !availableRefs.contains(binding.availabilityKey)) {
     throw ProxyBindingException(ProxyBindingError.unavailable, accountId);
   }
   return ProxyEgress._(

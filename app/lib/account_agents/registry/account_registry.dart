@@ -147,6 +147,7 @@ class ProviderCapabilityDescriptor {
     this.login = LoginCapability.webviewProfile,
     this.proxy = ProxyCapability.bindableNotWired,
     this.experimental = true,
+    this.supportsOnAccepted = false,
   });
   final AccountChannel channel;
   final ApprovalCapability approval;
@@ -154,6 +155,12 @@ class ProviderCapabilityDescriptor {
   final LoginCapability login;
   final ProxyCapability proxy;
   final bool experimental;
+
+  /// 期4a:onAccepted 受理回调是否已接线。默认 false
+  /// fail-closed;仅受理点可观测且已接线的渠道(hark/cue)
+  /// 声明 true,未实现渠道带 onAccepted 派发一律拒绝,
+  /// 不降级为无受理保证的普通发送。
+  final bool supportsOnAccepted;
 
   bool get manualOnly => login == LoginCapability.manualBrowse;
 }
@@ -164,10 +171,14 @@ class ProviderCapabilityDescriptor {
 /// 绑定契约接线(另一切片)后升级,不得提前声明 bindable。
 const defaultCapabilityDescriptors = <AccountChannel, ProviderCapabilityDescriptor>{
   AccountChannel.muse: ProviderCapabilityDescriptor(channel: AccountChannel.muse),
-  AccountChannel.hark: ProviderCapabilityDescriptor(channel: AccountChannel.hark),
+  AccountChannel.hark: ProviderCapabilityDescriptor(
+    channel: AccountChannel.hark,
+    supportsOnAccepted: true,
+  ),
   AccountChannel.cue: ProviderCapabilityDescriptor(
     channel: AccountChannel.cue,
     quota: QuotaCapability.fetched,
+    supportsOnAccepted: true,
   ),
   AccountChannel.xiaodou: ProviderCapabilityDescriptor(
     channel: AccountChannel.xiaodou,
@@ -244,11 +255,24 @@ abstract interface class AccountChannelProvider {
   Future<AccountProviderStatus> getStatus();
 }
 
+/// 可选 onAccepted 发送面(期4a):与基础契约并存,不打挂
+/// 既有 provider 实现;未实现此面的 provider 带 onAccepted
+/// 派发由注册表 fail-closed 拒绝。实现方义务:onAccepted
+/// 在平台确认受理时恰一次 await(落盘 accepted),受理后
+/// 失败只报 submitted/no-reply 不重发;确知未受理不触发。
+abstract interface class AcceptedSendProvider {
+  Future<String> sendWithAccepted(
+    String accountId,
+    String prompt, {
+    required OnAccepted onAccepted,
+  });
+}
+
 /// store 后端默认 provider:账号来自 AccountStore,发送经成员执行器
 /// 注册表派发(未注册执行器如实抛 EXECUTOR_NOT_REGISTERED,不冒充)。
 /// connect 不发网络请求:只核门+账号可选性,协议连接由渠道层在
 /// send 时建立(期2 首渠道起逐渠道覆写)。
-class StoreAccountChannelProvider implements AccountChannelProvider {
+class StoreAccountChannelProvider implements AccountChannelProvider, AcceptedSendProvider {
   StoreAccountChannelProvider(this.channel, this._store, {ProviderCapabilityDescriptor? capability})
     : capability = capability ?? defaultCapabilityDescriptors[channel]!;
   @override
@@ -311,6 +335,47 @@ class StoreAccountChannelProvider implements AccountChannelProvider {
       MemberKind.accountChannel,
       prompt,
       channel: channel,
+    );
+  }
+
+  @override
+  Future<String> sendWithAccepted(
+    String accountId,
+    String prompt, {
+    required OnAccepted onAccepted,
+  }) async {
+    // 门关优先(默认全关零出站),且捕获 epoch 供派发前复查。
+    AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    final epoch0 = AccountChannelGate.epoch;
+    if (capability.manualOnly) throw StateError('PROVIDER_MANUAL_ONLY:${channel.name}');
+    // 未接线渠道 fail-closed:发送前拒绝,不降级普通 send。
+    // 硬白名单:伪造描述符声明 supportsOnAccepted 也不放行
+    // 未接线渠道,只有 hark/cue 受理点已接线。
+    if ((channel != AccountChannel.hark && channel != AccountChannel.cue) ||
+        !capability.supportsOnAccepted) {
+      throw StateError('PROVIDER_ON_ACCEPTED_UNSUPPORTED:${channel.name}');
+    }
+    if (!isValidAccountId(accountId)) throw ArgumentError('ACCOUNT_ID_INVALID');
+    final account = (await listAccounts()).where((a) => a.id == accountId).firstOrNull;
+    if (account == null) throw StateError('ACCOUNT_NOT_FOUND:$accountId');
+    if (channel == AccountChannel.custom) {
+      AccountChannelGate.requireAt(
+        GateInterceptionPoint.request,
+        channel,
+        targetOrigin: account.customSiteOrigin,
+      );
+    }
+    // 账号核查 await 期间门翻转:派发(出站)前 epoch 复查拒发。
+    AccountChannelGate.requireEpoch(channel, epoch0);
+    // 执行器未注册/未实现 onAccepted 由执行器注册表如实
+    // 抛错(EXECUTOR_NOT_REGISTERED/EXECUTOR_ON_ACCEPTED_
+    // UNSUPPORTED),此处不二次占号、不降级。
+    return MemberExecutorRegistry.dispatch(
+      accountId,
+      MemberKind.accountChannel,
+      prompt,
+      channel: channel,
+      onAccepted: onAccepted,
     );
   }
 
@@ -386,6 +451,28 @@ abstract final class AccountProviderRegistry {
   static Future<String> send(AccountChannel channel, String accountId, String prompt) async {
     AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
     return _requireProvider(channel).send(accountId, prompt);
+  }
+
+  /// 带 onAccepted 派发:门关先拒(默认全关优先于未注册/
+  /// 未实现);provider 未实现受理面或能力未声明接线一律
+  /// fail-closed,不降级普通 send 冒充幂等派发。
+  static Future<String> sendWithAccepted(
+    AccountChannel channel,
+    String accountId,
+    String prompt, {
+    required OnAccepted onAccepted,
+  }) async {
+    AccountChannelGate.requireAt(GateInterceptionPoint.request, channel);
+    if ((channel != AccountChannel.hark && channel != AccountChannel.cue) ||
+        !capabilityFor(channel).supportsOnAccepted) {
+      throw StateError('PROVIDER_ON_ACCEPTED_UNSUPPORTED:${channel.name}');
+    }
+    final provider = _requireProvider(channel);
+    if (provider is! AcceptedSendProvider) {
+      throw StateError('PROVIDER_ON_ACCEPTED_UNSUPPORTED:${channel.name}');
+    }
+    return (provider as AcceptedSendProvider)
+        .sendWithAccepted(accountId, prompt, onAccepted: onAccepted);
   }
 
   static Stream<AccountProviderEvent> subscribe(AccountChannel channel) {

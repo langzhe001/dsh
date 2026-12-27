@@ -30,6 +30,7 @@ AccountRecord _rec(AccountChannel c) => AccountRecord(
 );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   CueStreamAccumulator acked() {
     final a = CueStreamAccumulator(expectedUserMsgId: 'u1', sendStartedMs: 10000);
     a.pushFrame({

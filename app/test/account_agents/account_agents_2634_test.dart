@@ -88,6 +88,7 @@ Map<String, Object?> _patch(String id, Map<String, Object?> fields) => {
 };
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('hark delta-only占位终态+final吸收', () async {

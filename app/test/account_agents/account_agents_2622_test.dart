@@ -16,7 +16,8 @@ AccountRecord _rec(AccountChannel c,{String id='a2622',int? quota=10,int? stamp,
  authSource:needsAuth?AuthSource.none:AuthSource.verified,authCookieExact:!needsAuth,needsAuth:needsAuth,
  riskAcknowledgedMs:1,quotaUsedPercent:quota,quotaUpdatedMs:stamp??DateTime.now().millisecondsSinceEpoch,createdMs:1);
 
-void main(){
+void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
  TestWidgetsFlutterBinding.ensureInitialized();
  test('分类优先级:封号/429不被NEEDS_AUTH掩盖',(){
   expect(ChannelFlow.classifyNativeError('NEEDS_AUTH BANNED'),ChannelErrorKind.banned);

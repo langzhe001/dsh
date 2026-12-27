@@ -12,7 +12,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 AccountRecord _rec(AccountChannel c,{String id='a2627',String? source='manual',AuthSource auth=AuthSource.verified,bool exact=true})=>AccountRecord(id:id,channel:c,label:'x',profileId:'p-$id',enabled:true,authenticated:true,authSource:auth,authCookieExact:exact,riskAcknowledgedMs:1,quotaUsedPercent:10,quotaSource:source,quotaUpdatedMs:DateTime.now().millisecondsSinceEpoch,createdMs:1);
-void main(){
+void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
  TestWidgetsFlutterBinding.ensureInitialized();
  test('claimed 链:orchestrator reserve 不 claim,sender adopt claim',(){
   AccountChannelGate.rememberForTest(const AccountChannelSwitches(master:true,channels:{AccountChannel.hark},loaded:true,epoch:27));

@@ -34,6 +34,7 @@ AccountRecord _rec(AccountChannel c, {String id = 'a2637', String? origin}) => A
     );
 
 void main() {
+  setUp(() { AccountChannelGate.rememberForTest(AccountChannelSwitches(master: true, channels: const {AccountChannel.hark, AccountChannel.cue}, loaded: true, epoch: 9000)); });
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('dsh/account_profiles');
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
