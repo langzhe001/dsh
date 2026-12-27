@@ -409,8 +409,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             if (bound != null && bound.accountId != accountId) {
                                 return result.error("PROFILE_BINDING_MISMATCH", bound.channel, null)
                             }
-                            val deleted = store.deleteProfile(name)
-                            if (deleted || store.getProfile(name) == null) {
+                            // 先销毁该 profile 全部活面再删;WebView.destroy
+                            // 后 Chromium profile 释放异步,deleteProfile
+                            // 可能仍抛 in-use:退避重试(销毁+GC)至多约
+                            // 4.5s,仍占用才回 PROFILE_IN_USE 人话错误,
+                            // 不再把 PlatformException 原文抛给用户。
+                            WebViewScopeRegistry.destroyAllForProfile(name)
+                            fun finishDelete(deleted: Boolean) {
+                                if (deleted || store.getProfile(name) == null) {
                                 // profile 已不存在时 cookie/binding 残留一并清(上方已核账号绑定)。
                                 val bindingCleared = bindings().edit().remove(name).commit() &&
                                     bindings().getString(name, null) == null
@@ -420,9 +426,34 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     return result.error("DELETE_COMMIT_VERIFY_FAILED", name, null)
                                 }
                                 result.success(true)
-                            } else {
-                                result.success(false)
+                                } else {
+                                    result.success(false)
+                                }
                             }
+                            fun attemptDelete(attempt: Int) {
+                                WebViewScopeRegistry.destroyAllForProfile(name)
+                                try {
+                                    finishDelete(store.deleteProfile(name))
+                                } catch (e: Exception) {
+                                    val inUse = (e.message ?: "").contains("in-use")
+                                    if (!inUse) {
+                                        result.error("PROFILE_ERROR", e.message, null)
+                                        return
+                                    }
+                                    if (attempt >= 5) {
+                                        result.error(
+                                            "PROFILE_IN_USE",
+                                            "登录页还没完全关闭,稍等几秒再删一次",
+                                            null,
+                                        )
+                                        return
+                                    }
+                                    try { System.gc() } catch (_: Exception) { }
+                                    android.os.Handler(android.os.Looper.getMainLooper())
+                                        .postDelayed({ attemptDelete(attempt + 1) }, 300L shl attempt)
+                                }
+                            }
+                            attemptDelete(0)
                         }
                         "listProfiles", "existsProfile" -> {
                             val name = call.argument<String>("profileId") ?: return result.error("BAD_ARG", null, null)
@@ -5988,6 +6019,21 @@ private object WebViewScopeRegistry {
         val all = synchronized(entries) { entries.values.toList() }
         for (holder in all) destroyHolder(holder)
     }
+
+    /** 删 profile 前:销毁该 profile 全部活面(login/DOM/孤儿,
+     *  不限 kind/渠道/代际),否则 ProfileStore.deleteProfile
+     *  抛 Cannot delete in-use profile(真机+云测复现:离页后
+     *  destroyMatching 结算与原生 WebView 释放脱节)。 */
+    fun destroyAllForProfile(profileId: String): Boolean {
+        val holders = synchronized(entries) {
+            entries.values.filter { it.entry.profileId == profileId }
+        }
+        var ok = true
+        for (holder in holders) if (!destroyHolder(holder)) ok = false
+        // 活动登录面句柄兜底:登记已摘但面未毁时直接 teardown。
+        try { AccountLoginView.destroyActiveForProfile(profileId) } catch (_: Exception) { }
+        return ok
+    }
 }
 /**
  * 页面流量守卫(document-start 注入,全 frame):shouldInterceptRequest
@@ -7944,6 +7990,13 @@ private class AccountLoginView(
     private val orphanedWebViews = mutableListOf<WebView>()
     private var gateMessageShown = false
     private var statusView: TextView? = null
+    // 白屏自愈(真机 2.6.53):云测同包渲染正常,真机存量
+    // profile 旧 SW/缓存或网络拦 JS chunk 时 SPA 白屏且无
+    // 任何提示。onPageFinished 后查正文,空白则清 SW/缓存
+    // 自动重载一次,仍空白显示可见重试+网络提示,不再无声白。
+    @Volatile private var loginProfileId: String? = null
+    private var blankAutoReloaded = false
+    private var subresourceErrors = 0
     private fun showStatus(text: String, retry: Boolean = false) {
         handler.post {
             val tv = statusView ?: TextView(context).apply {
@@ -7954,7 +8007,15 @@ private class AccountLoginView(
             }
             tv.text = text
             tv.setOnClickListener(if (retry) {
-                { webView?.reload(); showStatus("正在加载登录页…") }
+                {
+                    blankAutoReloaded = false
+                    webView?.let { wv ->
+                        try { wv.clearCache(true) } catch (_: Exception) { }
+                        wv.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        wv.reload()
+                    }
+                    showStatus("正在加载登录页…")
+                }
             } else null)
             tv.visibility = View.VISIBLE
             container.bringChildToFront(tv)
@@ -8220,6 +8281,7 @@ private class AccountLoginView(
                     hostAllowed(loginHost, allowedHosts, false)
             }
         gateChannel = channel
+        loginProfileId = profileId
         gateOrigin = originOfLogin(loginUrl)
         // Dart 登记 scope 的 epoch 为准:创建途中门翻转不采纳新
         // 代际,缺失 epoch 一律拒绝加载。
@@ -8294,6 +8356,57 @@ private class AccountLoginView(
                 }
             }
         }
+    }
+
+
+    private fun scheduleBlankCheck(view: WebView, url: String) {
+        handler.postDelayed({
+            if (!loginDestroyed && view === webView) view.evaluateJavascript(
+                "(function(){var b=document.body;if(!b)return '0:0';" +
+                    "var t=(b.innerText||'').trim();" +
+                    "return t.length+':'+b.childElementCount})()",
+            ) { raw ->
+                val parts = (raw ?: "").trim('"').split(":")
+                val textLen = parts.getOrNull(0)?.toIntOrNull() ?: -1
+                val childCount = parts.getOrNull(1)?.toIntOrNull() ?: -1
+                Log.i(
+                    "AccountLogin",
+                    "blank-check textLen=$textLen children=$childCount " +
+                        "subErr=$subresourceErrors url=" +
+                        url.substringBefore('?'),
+                )
+                if (textLen in 0..9 && childCount in 0..1) {
+                    if (!blankAutoReloaded) {
+                        blankAutoReloaded = true
+                        showStatus("页面空白,正在清缓存重试…")
+                        view.evaluateJavascript(
+                            "try{if(navigator.serviceWorker){" +
+                                "navigator.serviceWorker.getRegistrations()" +
+                                ".then(function(rs){rs.forEach(function(r){" +
+                                "r.unregister()})})}" +
+                                "if(window.caches){caches.keys().then(" +
+                                "function(ks){ks.forEach(function(k){" +
+                                "caches.delete(k)})})}}catch(e){}",
+                            null,
+                        )
+                        handler.postDelayed({
+                            if (!loginDestroyed && view === webView) {
+                                try { view.clearCache(true) } catch (_: Exception) { }
+                                view.settings.cacheMode =
+                                    WebSettings.LOAD_NO_CACHE
+                                view.reload()
+                            }
+                        }, 600)
+                    } else {
+                        showStatus(
+                            "登录页空白:多半是网络/VPN 没放行本站。" +
+                                "换网络或 VPN 节点后点此重试。",
+                            retry = true,
+                        )
+                    }
+                }
+            }
+        }, 3000)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -8392,13 +8505,24 @@ private class AccountLoginView(
                 }
                 return true
             }
-            override fun onPageFinished(view: WebView, url: String) { hideStatus() }
+            override fun onPageFinished(view: WebView, url: String) {
+                hideStatus()
+                if (view === webView) scheduleBlankCheck(view, url)
+            }
             override fun onReceivedError(
                 view: WebView, request: WebResourceRequest,
                 error: android.webkit.WebResourceError,
             ) {
                 if (request.isForMainFrame) {
                     showStatus("登录页加载失败(网络或站点拒绝)。点此重试。", retry = true)
+                } else {
+                    subresourceErrors++
+                    Log.w(
+                        "AccountLogin",
+                        "subresource error " +
+                            request.url.toString().substringBefore('?') +
+                            " code=${error.errorCode}",
+                    )
                 }
             }
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
@@ -8411,6 +8535,13 @@ private class AccountLoginView(
             ) {
                 if (request.isForMainFrame && errorResponse.statusCode >= 400) {
                     showStatus("登录页返回 ${errorResponse.statusCode}。点此重试,或换网络再试。", retry = true)
+                } else if (errorResponse.statusCode >= 400) {
+                    subresourceErrors++
+                    Log.w(
+                        "AccountLogin",
+                        "subresource http ${errorResponse.statusCode} " +
+                            request.url.toString().substringBefore('?'),
+                    )
                 }
             }
         }
@@ -8473,6 +8604,13 @@ private class AccountLoginView(
 
     companion object {
         @Volatile var active: AccountLoginView? = null
+        fun destroyActiveForProfile(profileId: String) {
+            val v = active ?: return
+            if (v.loginProfileId == profileId) {
+                active = null
+                v.teardownLogin(false)
+            }
+        }
         fun goBackActive(): Boolean {
             val v = active ?: return false
             val child = v.children.lastOrNull()

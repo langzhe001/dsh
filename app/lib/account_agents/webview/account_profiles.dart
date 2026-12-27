@@ -599,8 +599,25 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     var ok = await destroyWebViewScope('login', account.id);
     ok = await destroyWebViewScope('dom', account.id) && ok;
-    if (await exists(account) != ProfileExistence.absent) {
-      await delete(account.profileId, account.id);
+    // 原生删 profile 前已销毁全部活面并退避重试 in-use;
+    // Dart 侧再兜一轮:销毁结算与 Chromium profile 释放
+    // 脱节时等一等重毁重删,不把 in-use 原文抛给用户。
+    for (var attempt = 0; attempt < 4; attempt++) {
+      if (await exists(account) == ProfileExistence.absent) break;
+      try {
+        await delete(account.profileId, account.id);
+        break;
+      } on PlatformException catch (e) {
+        final inUse = e.code == 'PROFILE_IN_USE' ||
+            (e.message ?? '').contains('in-use');
+        if (!inUse) rethrow;
+        if (attempt == 3) {
+          throw StateError('登录页还没完全关闭,稍等几秒再删一次');
+        }
+        await destroyWebViewScope('login', account.id);
+        await destroyWebViewScope('dom', account.id);
+        await Future<void>.delayed(Duration(milliseconds: 500 << attempt));
+      }
     }
     return ok && await exists(account) == ProfileExistence.absent;
   }
