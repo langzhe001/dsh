@@ -3,6 +3,7 @@
 // and the room pages show is worked out here from what [HiveWatch] brings, now or at
 // an earlier moment, so playing the last hour again needs nothing more than a time.
 
+import '../account_agents/mainchat/account_route_registration.dart' show filterHiveDefaults, hiveBypassModeFor;
 import 'dart:async';
 
 import 'package:dsh_client/dsh_client.dart';
@@ -78,7 +79,7 @@ final _hiveDefaultsProvider = Provider.autoDispose.family<void, _HiveHostClient>
     }
   }
   if (!allLoaded) return;
-  unawaited(ref.read(hiveWatchProvider(target.client)).keepDefaults(defaults).then((_) {}, onError: (Object _) {}));
+  unawaited(ref.read(hiveWatchProvider(target.client)).keepDefaults(filterHiveDefaults(defaults)).then((_) {}, onError: (Object _) {}));
 });
 
 /// Keeps this phone's cross-device [HiveNode] bridge alive while connected to a paired
@@ -1427,12 +1428,12 @@ bool hiveSeatSyntheticBypass(HiveRoom room, HiveCell? cell) =>
 /// sits in [room], else on its live session), falling back to answering [ask]
 /// once on older Hosts that predate seat/session mode switching.
 Future<void> allowHiveCellForRoom(HiveRoom? room, HiveSource source, HiveCell cell, HiveAsk ask) async {
-  final bypassMode = agentBypassModeFor(cell.agent);
+  final bypassMode = hiveBypassModeFor(cell.agent, fallbackMode: agentBypassModeFor(cell.agent));
   final allowOnce = ask.options.where((o) => o.kind == 'allow-once').firstOrNull?.id;
   final seatId = room?.cells.entries.where((e) => e.key != roomYou && e.value == cell.id).firstOrNull?.key;
   if (room != null && seatId != null && room.source.watch != null) {
     try {
-      await setHiveSeatMode(room, seatId, bypassMode);
+      if (bypassMode != null) await setHiveSeatMode(room, seatId, bypassMode);
       return;
     } on DshRemoteException catch (error) {
       if (!agentOpUnsupported(error)) rethrow;
@@ -1442,7 +1443,7 @@ Future<void> allowHiveCellForRoom(HiveRoom? room, HiveSource source, HiveCell ce
   if (session != null && source.client != null && source.client!.canReachAgentBackends) {
     final channel = source.client!.openAgentChannel();
     try {
-      await channel.setMode(session, bypassMode);
+      if (bypassMode != null) await channel.setMode(session, bypassMode);
       if (allowOnce != null && source.watch != null) {
         await source.watch!.answerAsk(session, ask.id, option: allowOnce);
       }

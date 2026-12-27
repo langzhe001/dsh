@@ -29,6 +29,7 @@ import '../../account_agents/store/anti_ban_policy.dart';
 import '../../account_agents/store/quota_and_export.dart';
 import '../../account_agents/vault/account_vault.dart';
 import '../../account_agents/webview/account_profiles.dart';
+import '../../state/account_mainchat_bridge.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 import 'settings_widgets.dart';
@@ -176,7 +177,7 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   initialValue: channel,
                   decoration: const InputDecoration(labelText: '渠道'),
                   items: [
-                    for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
+for (final c in AccountChannel.values) DropdownMenuItem(value: c, child: Text(_channelLabels[c]!)),
                   ],
                   onChanged: (v) => setLocal(() => channel = v ?? channel),
                 ),
@@ -518,6 +519,18 @@ class _AccountChannelsPageState extends ConsumerState<AccountChannelsPage> {
                   : '默认关闭',
               value: switches.master,
               onChanged: switches.loaded ? (v) => unawaited(_guard(() => gate.setMaster(v))) : null,
+            ),
+            SettingsSwitchTile(
+              icon: AppIcons.privacy,
+              title: '主聊天/蜂巢模型角色',
+              subtitle: '把已选账号渠道注册为与 DeepSeek/OpenAI 同级的模型 route(实验,纯文本;custom 非幂等,重试可能双发)',
+              value: ref.watch(accountMainChatBridgeProvider).running,
+              onChanged: switches.loaded && switches.master
+                  ? (v) => unawaited(_guard(() async {
+                        final bridge = ref.read(accountMainChatBridgeProvider);
+                        if (v) { await bridge.start(); } else { await bridge.stop(); }
+                      }))
+                  : null,
             ),
             for (final c in AccountChannel.values)
               SettingsSwitchTile(
