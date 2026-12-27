@@ -3537,7 +3537,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     /** 最小二进制 WS 客户端(SSLSocket 手写帧):只连网关白名单主机。 */
-    private class MuseWs(host: String, pathQuery: String, private val gateCheck: () -> Unit) {
+    private class MuseWs(host: String, pathQuery: String, private val gateCheck: () -> Unit, port: Int = 443) {
         private val socket: javax.net.ssl.SSLSocket
         private val input: java.io.BufferedInputStream
         private val output: java.io.OutputStream
@@ -3547,11 +3547,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
         init {
             gateCheck() // 构造第一行查门:关门不连、不发 token
-            socket = AccountProfilePlugin.verifiedTlsSocket(host, gateCheck)
+            socket = AccountProfilePlugin.verifiedTlsSocket(host, gateCheck, port)
             input = java.io.BufferedInputStream(socket.inputStream)
             output = socket.outputStream
             val key = Base64.encodeToString(ByteArray(16).also { random.nextBytes(it) }, Base64.NO_WRAP)
-            val req = "GET $pathQuery HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\n" +
+            val hostHeader = if (port == 443) host else "$host:$port"
+            val req = "GET $pathQuery HTTP/1.1\r\nHost: $hostHeader\r\nUpgrade: websocket\r\n" +
                 "Connection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
             try {
                 gateCheck() // 写升级请求(含 auth_token)前再查
@@ -3849,13 +3850,26 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         gwHost.endsWith(".metaaivm.com") || gwHost.endsWith(".muse.ai") ||
                         gwHost.endsWith(".meta.ai"))
                 ) gwHost else "hatch.metaaivm.com"
+                // 原项目 resolve_noise_ws_url 保留网关端口
+                // (如 gw2.metaaivm.com:8443),写死 443 会 TLS 握手失败。
+                val gwPort = try {
+                    URI(if (gatewayUrl.contains("://")) gatewayUrl else "wss://$gatewayUrl").port
+                } catch (e: Exception) { -1 }
+                val port = if (host == gwHost && gwPort in 1..65535) gwPort else 443
                 val query = StringBuilder("/v1/noise?vm_id=").append(URLEncoder.encode(vmId, "UTF-8"))
                     .append("&auth_token=").append(URLEncoder.encode(authToken, "UTF-8"))
                 if (notaryToken != null) {
                     query.append("&notary_token=").append(URLEncoder.encode(notaryToken, "UTF-8"))
                 }
                 query.append("&app_id=hatch-web&request_id=").append(java.util.UUID.randomUUID())
-                val conn = MuseWs(host, query.toString()) { requireGate(submitted.get()) }
+                // 原项目 3 次尝试:首试 lease 网关,失败回退默认网关
+                // hatch.metaaivm.com 重连(提交前,未提交不重发风险)。
+                val conn = try {
+                    MuseWs(host, query.toString(), { requireGate(submitted.get()) }, port)
+                } catch (e: Exception) {
+                    if ((e.message ?: "").contains("GATE_CLOSED") || host == "hatch.metaaivm.com") throw e
+                    MuseWs("hatch.metaaivm.com", query.toString(), { requireGate(submitted.get()) }, 443)
+                }
                 ws = conn
                 conn.setTimeoutMs(5000) // 建后即设,握手读不长阻塞
 
@@ -5538,20 +5552,24 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     /** SSLSocket 主机名核验:手写 WS 无 HttpsURLConnection 自动核验,
      *  必须显式 SNI+HTTPS endpoint identification,否则任意有效
      *  证书(MITM)可冒充网关收 cookie/token。握手前设置。 */
-    private fun verifiedTlsSocket(host: String, gateCheck: () -> Unit = {}): javax.net.ssl.SSLSocket {
+    private fun verifiedTlsSocket(host: String, gateCheck: () -> Unit = {}, port: Int = 443): javax.net.ssl.SSLSocket {
         gateCheck() // 连前查门:关门不解析/不连
         val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
         val plain = java.net.Socket()
         try {
-            plain.connect(java.net.InetSocketAddress(host, 443), 15000)
+            plain.connect(java.net.InetSocketAddress(host, port), 15000)
             gateCheck() // TCP 连后、TLS 握手前复查
             // 分层套接字显式绑 peerHost,SNI+HTTPS endpoint identification,
             // 握手后显式 HostnameVerifier 核验,发送凭据前 fail-closed。
-            val socket = factory.createSocket(plain, host, 443, true) as javax.net.ssl.SSLSocket
+            val socket = factory.createSocket(plain, host, port, true) as javax.net.ssl.SSLSocket
             try {
                 val params = socket.sslParameters
                 params.endpointIdentificationAlgorithm = "HTTPS"
                 params.serverNames = listOf(javax.net.ssl.SNIHostName(host))
+                // 原项目 rustls(tokio-tungstenite)恒带 ALPN http/1.1;
+                // Android 默认无 ALPN,网关对无 ALPN ClientHello 回
+                // handshake_failure,照原项目补齐。
+                params.applicationProtocols = arrayOf("http/1.1")
                 socket.sslParameters = params
                 socket.soTimeout = 15000 // 握手有界,不无限挂
                 socket.startHandshake()
