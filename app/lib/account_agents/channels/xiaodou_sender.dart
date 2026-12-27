@@ -108,11 +108,96 @@ class XiaodouSseAccumulator {
     return null;
   }
 
-  bool _isUserEcho(String text, int? userType) =>
-      userType != 2 &&
-      prompt != null &&
-      prompt!.trim().isNotEmpty &&
-      text.trim() == prompt!.trim();
+  /// 回声归一:全角/零宽/markdown/引用/角色标签包裹的 prompt
+  /// 原文仍是回声(**hi**/ｈｉ/> hi/用户：hi 不冒充回复)。
+  static String normEchoText(String text) {
+    var t = ChannelFlow.foldConfusables(text).trim();
+    t = t.replaceAll(RegExp(r'^(?:>\s*)+'), '');
+    t = t.replaceFirst(
+        RegExp(r'^(?:user|human|you said|prompt|用户|提问|问题)\s*[:：]\s*',
+            caseSensitive: false),
+        '');
+    const strip = ' \t\n「『」』【】《》()[]<>"“”。.!！?？:：;；,，*_`#~';
+    while (t.isNotEmpty && strip.contains(t[0])) {
+      t = t.substring(1).trimLeft();
+    }
+    while (t.isNotEmpty && strip.contains(t[t.length - 1])) {
+      t = t.substring(0, t.length - 1).trimRight();
+    }
+    return t.replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+  }
+
+  static bool isEchoText(String text, String? prompt) {
+    if (prompt == null || prompt.trim().isEmpty) return false;
+    final t = normEchoText(text);
+    final pr = normEchoText(prompt);
+    if (pr.isEmpty) return false;
+    if (t == pr) return true;
+    if (t.replaceAll(' ', '') == pr.replaceAll(' ', '')) return true;
+    if (t == '$pr $pr' || t == '$pr$pr') return true;
+    // 短包裹变体只认足够长 prompt,短 prompt(hi)不误杀真回复开头。
+    if (pr.length >= 4 && t.contains(pr) && t.length <= pr.length + 12) {
+      return true;
+    }
+    return false;
+  }
+
+  // 回声不因 user_type=2 标注豁免:镜像用户消息误标 bot 与
+  // 原文复读不可区分,与轮询 isEcho 同判不假认。
+  bool _isUserEcho(String text, int? userType) => isEchoText(text, prompt);
+
+  /// 截断标记消费:truncated/partial/incomplete 真值或
+  /// finish_reason=length/max_tokens 等即部分文本冒充完整,
+  /// 记协议停带 partial,不因 END 到达当完整收尾。嵌套
+  /// message/data/result 同查;false/stop/end_turn 良性。
+  void _noteTruncation(Map<String, dynamic> m, [int depth = 0]) {
+    if (depth > 3) return;
+    bool truthy(Object? v) =>
+        v == true ||
+        v == 1 ||
+        (v is String &&
+            const {'true', 'yes', '1'}.contains(
+                ChannelFlow.foldConfusables(v).trim().toLowerCase()));
+    var hit = false;
+    for (final e in m.entries) {
+      final k = ChannelFlow.foldConfusables(e.key.toString())
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z]'), '');
+      final v = e.value;
+      if (const {'truncated', 'istruncated', 'truncation', 'partial',
+              'ispartial', 'incomplete', 'isincomplete'}
+              .contains(k) &&
+          truthy(v)) {
+        hit = true;
+      }
+      if (k == 'iscomplete' && (v == false || v == 0 || (v is String && !truthy(v)))) {
+        hit = true;
+      }
+      if (const {'finishreason', 'stopreason', 'endreason', 'finishstatus'}
+          .contains(k)) {
+        final rv = ChannelFlow.foldConfusables('$v')
+            .trim()
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^a-z]'), '');
+        if (const {'length', 'maxtokens', 'maxtoken', 'tokenlimit',
+                'truncated', 'incomplete', 'partial', 'maxoutputtokens'}
+            .contains(rv)) {
+          hit = true;
+        }
+      }
+      if (v is Map &&
+          const {'message', 'data', 'result', 'payload'}.contains(k)) {
+        _noteTruncation(v.cast<String, dynamic>(), depth + 1);
+      }
+    }
+    if (hit) {
+      structuredKind = structuredKind == null
+          ? ChannelErrorKind.protocolChanged
+          : ChannelFlow.mergeKind(
+              structuredKind!, ChannelErrorKind.protocolChanged);
+      errorMsg ??= '小豆回复截断标记(部分文本)';
+    }
+  }
 
   void _holdPending(String? qid, String text, List<dynamic>? blocks) {
     // END 封印后冲突 qid 不再入待槽等第二 END flush 重封。
@@ -447,7 +532,15 @@ class XiaodouSseAccumulator {
       _noteBoundExceeded('事件量');
       return;
     }
-    var ev = eventName.trim();
+    // 事件名归一:大小写/camel/连字符/全角变体(sse_reply_end/
+    // ReplyEnd/SSE-REPLY-END)与标准名同判,不漏终态。
+    var ev = ChannelFlow.foldConfusables(eventName.trim())
+        .replaceAllMapped(
+            RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]}_${m[2]}')
+        .replaceAllMapped(
+            RegExp(r'([A-Z]+)([A-Z][a-z])'), (m) => '${m[1]}_${m[2]}')
+        .replaceAll(RegExp(r'[\-\s.]+'), '_')
+        .toUpperCase();
     // END/FULL 别名归一:别名 END 同样定终态消费错误码,
     // 不因事件名别名漏终态或把镜像补丁当增量继续拼接。
     if (const {'REPLY_END', 'MSG_END', 'MESSAGE_END', 'STREAM_END', 'END'}.contains(ev)) {
@@ -457,16 +550,65 @@ class XiaodouSseAccumulator {
     }
     // END 后宽限:全文通知与错误帧仍收(END 常先于 FULL_MSG 到达);
     // 其余增量帧终态吸收,不再拼接改写。
-    final isErrorEvent = ev == 'STREAM_ERROR' || ev == 'gateway-error' ||
-        ev == 'SSE_ERROR' || ev == 'error' || ev == 'ERROR';
+    final isErrorEvent = ev == 'STREAM_ERROR' || ev == 'GATEWAY_ERROR' ||
+        ev == 'SSE_ERROR' || ev == 'ERROR';
+    final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (finished &&
         ev != 'SSE_REPLY_END' &&
         ev != 'FULL_MSG_NOTIFY' &&
         ev != 'SSE_ACK' &&
         !isErrorEvent) {
+      // END 后迟到增量:携带封印文本之外的新文本说明 END 时
+      // 回复未完,已收部分不得冒充完整——记协议停带 partial;
+      // 重放已含文本/心跳良性吸收不误停。
+      if (!isHeartbeat && rawData.trim().isNotEmpty) {
+        var lateText = '';
+        try {
+          final d = jsonDecode(rawData.trim());
+          if (d is Map) {
+            final dm = d.cast<String, dynamic>();
+            _noteTruncation(dm);
+            final patches = dm['patch_op'] ?? dm['patchOps'] ?? dm['ops'];
+            if (patches is List) {
+              for (final raw in patches.take(64)) {
+                if (raw is! Map) continue;
+                final pv = raw['patch_value'] ?? raw['patchValue'] ?? raw['value'];
+                if (pv is String) lateText += pv;
+                if (pv is Map) {
+                  lateText += XiaodouSseAccumulator.extractMessageText(
+                      pv.cast<String, dynamic>());
+                  final tb = pv['text_block'];
+                  if (tb is Map) lateText += tb['text']?.toString() ?? '';
+                }
+              }
+            }
+            if (lateText.isEmpty) {
+              lateText = XiaodouSseAccumulator.extractMessageText(dm);
+              final msg = dm['message'];
+              if (lateText.isEmpty && msg is Map) {
+                lateText = XiaodouSseAccumulator.extractMessageText(
+                    msg.cast<String, dynamic>());
+              }
+            }
+          } else if (d is String) {
+            lateText = d;
+          }
+        } catch (_) {
+          lateText = rawData.trim();
+        }
+        final lt = lateText.trim();
+        if (lt.isNotEmpty &&
+            !combinedText.contains(lt) &&
+            !isEchoText(lt, prompt)) {
+          structuredKind = structuredKind == null
+              ? ChannelErrorKind.protocolChanged
+              : ChannelFlow.mergeKind(
+                  structuredKind!, ChannelErrorKind.protocolChanged);
+          errorMsg ??= '小豆 END 后迟到增量帧(回复未完)';
+        }
+      }
       return;
     }
-    final isHeartbeat = ev == 'SSE_HEARTBEAT' || ev == 'SSE_LOADING_STATE' || ev == 'STREAM_TIMEOUT_CONTROL';
     if (ev == 'SSE_REPLY_END') {
       // 第二 END 不整帧丢弃:首 END 空载荷/通用码后第二 END 的
       // 错误码照常消费分类(具体码升级)、最终文本只增不减,
@@ -515,6 +657,17 @@ class XiaodouSseAccumulator {
             if (code != null) {
               _noteErrorCode(code);
             } else if (decodedEnd is String && decodedEnd.trim().isNotEmpty) {
+              // 裸 END 截断令牌(truncated/length)部分文本不冒充完整。
+              if (const {'truncated', 'incomplete', 'partial', 'length',
+                      'max_tokens', 'max-tokens'}
+                  .contains(ChannelFlow.foldConfusables(decodedEnd.trim())
+                      .toLowerCase())) {
+                structuredKind = structuredKind == null
+                    ? ChannelErrorKind.protocolChanged
+                    : ChannelFlow.mergeKind(structuredKind!,
+                        ChannelErrorKind.protocolChanged);
+                errorMsg ??= '小豆回复截断标记(部分文本)';
+              }
               final kind = ChannelFlow.classifyResponse(200, jsonEncode(decodedEnd.trim()));
               if (kind != ChannelErrorKind.unknown && kind != ChannelErrorKind.network) {
                 structuredKind = structuredKind == null
@@ -526,6 +679,7 @@ class XiaodouSseAccumulator {
           }
           if (decodedEnd is Map) {
             final val = decodedEnd.cast<String, dynamic>();
+            _noteTruncation(val);
             final sk = ChannelFlow.structuredErrorKind(val);
             if (sk != null) {
               structuredKind = structuredKind == null ? sk : ChannelFlow.mergeKind(structuredKind!, sk);
@@ -739,7 +893,9 @@ class XiaodouSseAccumulator {
     final userType = strictUserType(val['message'] is Map ? (val['message'] as Map)['user_type'] : null) ?? strictUserType(val['user_type']);
     // user_type:1=自己,2=assistant,其余(system 等)一律不入回复。
     if (userType != null && userType != 2) return;
+    if (ev != 'FULL_MSG_NOTIFY') _noteTruncation(val);
     if (ev == 'FULL_MSG_NOTIFY') {
+      _noteTruncation(val);
       final msg = (val['message'] is Map ? val['message'] as Map : null)?.cast<String, dynamic>() ?? val;
       final msgUt = strictUserType(msg['user_type']);
       if (msgUt == 2 || (msgUt == null && (userType == 2 || userType == null))) {
@@ -930,8 +1086,8 @@ String? findXiaodouReplyInRecent(
     if (questionId != null && questionId.isNotEmpty && mid == questionId) {
       return true;
     }
-    if (prompt != null && prompt.trim().isNotEmpty &&
-        XiaodouSseAccumulator.extractMessageText(m).trim() == prompt.trim()) {
+    if (XiaodouSseAccumulator.isEchoText(
+        XiaodouSseAccumulator.extractMessageText(m), prompt)) {
       return true;
     }
     return false;

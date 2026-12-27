@@ -720,34 +720,82 @@ abstract final class HarkSender {
   // 基线指纹全量:新 id 携带基线原文(任意长度全文相等)或
   // 长文包含关系(重放换 id、加前后缀冒充)不认作本轮回复;
   // responseId 直达候选不走此过滤,真回复与基线同文仍可认。
-  static String _normRole(String role) => role.trim().toLowerCase();
+  static String _normRole(String role) =>
+      ChannelFlow.foldConfusables(role).trim().toLowerCase();
   // 角色扩展别名:sender/author/actor/kind/type 任一指示非
   // assistant 角色(system/tool/function/developer/user 及其
-  // 复合变体 system-message/tool_result)即封堵。
+  // 复合变体 system-message/tool_result)即封堵。嵌套对象同扫:
+  // sender:{role:system}/author:{kind:tool}/meta:{role:user}/
+  // message:{role:system} 不因 role=assistant 顶层标注洗白;
+  // 全角/零宽/同形字角色值(systеm/ｓｙｓｔｅｍ)折叠同判。
+  // 深层 kind/type 只在身份键(sender/author 等)之下认,附件/
+  // tool_calls 等普通嵌套 type 不误封。嵌套 assistant 认领
+  // 不产生资格(资格仍只认顶层 role/delta 占位)。
   static String? _blockedRoleOf(Map<String, dynamic> m) {
-    for (final k in const ['role', 'sender', 'author', 'actor', 'kind', 'type', 'origin']) {
-      final v = m[k];
-      if (v is! String) continue;
-      final toks = v
+    const badRoles = ['system', 'tool', 'function', 'developer', 'user', 'human'];
+    const identityKeys = {'role', 'sender', 'author', 'actor', 'origin', 'from', 'participant', 'identity'};
+    String? checkValue(Object? v) {
+      if (v is! String) return null;
+      final toks = ChannelFlow.foldConfusables(v)
           .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'),
               (mm) => '${mm[1]} ${mm[2]}')
           .toLowerCase()
           .replaceAll(RegExp(r'[^a-z]+'), ' ')
           .split(' ')
           .toSet();
-      for (final bad in const ['system', 'tool', 'function', 'developer', 'user', 'human']) {
+      for (final bad in badRoles) {
         if (toks.contains(bad)) return bad;
       }
+      return null;
     }
-    return null;
+
+    var nodes = 0;
+    String? walk(Object? v, int depth, String parentKey, bool top) {
+      if (depth > 6 || ++nodes > 512) return null;
+      if (v is Map) {
+        for (final e in v.entries) {
+          final k = ChannelFlow.foldConfusables('${e.key}')
+              .trim()
+              .toLowerCase();
+          final isIdentity = identityKeys.contains(k);
+          final isKindType = k == 'kind' || k == 'type' || k == 'name';
+          if (isIdentity || (isKindType && (top || identityKeys.contains(parentKey)))) {
+            final hit = checkValue(e.value);
+            if (hit != null) return hit;
+            // 身份键下列表/对象形态(sender:['system']/
+            // author:{name:'system'})继续下钻核查。
+            if (e.value is Map || e.value is List) {
+              final nested = walk(e.value, depth + 1, k, false);
+              if (nested != null) return nested;
+            }
+            continue;
+          }
+          if (e.value is Map || e.value is List) {
+            final nested = walk(e.value, depth + 1, k, false);
+            if (nested != null) return nested;
+          }
+        }
+      } else if (v is List) {
+        for (final e in v.take(64)) {
+          // 身份键下裸字符串列表(sender:['system'])同判。
+          if (identityKeys.contains(parentKey)) {
+            final hit = checkValue(e);
+            if (hit != null) return hit;
+          }
+          if (e is Map || e is List) {
+            final nested = walk(e, depth + 1, parentKey, false);
+            if (nested != null) return nested;
+          }
+        }
+      }
+      return null;
+    }
+
+    return walk(m, 0, '', true);
   }
   // 回声归一:引号/括号/标点包裹的 prompt 原文仍是回声。
   static String _normEcho(String text) {
-    var t = text
-        .replaceAll(RegExp(r'[\u200b\u200c\u200d\ufeff]'), '')
-        .replaceAll('＂', '"')
-        .replaceAll('＇', "'")
-        .trim();
+    var t = ChannelFlow.foldConfusables(text).trim();
     // markdown/引用包裹与角色标签前缀剥离(**prompt**、> prompt、
     // 用户:prompt、You said: prompt 仍是回声)。
     t = t.replaceAll(RegExp(r'^(?:>\s*)+'), '');

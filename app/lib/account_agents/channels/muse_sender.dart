@@ -69,29 +69,174 @@ class MuseSendException implements Exception {
   String toString() => 'MuseSendException($outcome,$kind): $message';
 }
 
+/// 变体归一化:全角 ASCII/标点、percent 编码、camelCase、
+/// 分隔符(-/_/./空格/斜杠)统一成小写 token,防 approval-request /
+/// approvalRequest / approval%2Erequest / approval。request 等
+/// 同类变体绕过审批判定(2.6.43d 自查)。
+String _fullwidthToAscii(String s) => String.fromCharCodes(s.runes.map((r) {
+      if (r >= 0xFF01 && r <= 0xFF5E) return r - 0xFEE0;
+      if (r == 0x3002 || r == 0xFF0E) return 0x2E; // 。．
+      if (r == 0x3000) return 0x20;
+      return r;
+    }));
+
+String _percentDecodeLoose(String s) {
+  var out = s;
+  for (var i = 0; i < 2; i++) {
+    final next = out.replaceAllMapped(RegExp(r'%([0-9A-Fa-f]{2})'), (m) {
+      final code = int.parse(m.group(1)!, radix: 16);
+      return (code >= 0x20 && code < 0x7F) ? String.fromCharCode(code) : m.group(0)!;
+    });
+    if (next == out) break;
+    out = next;
+  }
+  return out;
+}
+
+List<String> _normTokens(String raw) {
+  var s = _percentDecodeLoose(_fullwidthToAscii(raw.trim()));
+  s = s.replaceAllMapped(
+    RegExp(r'([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])'),
+    (m) => m.group(1) != null ? '${m.group(1)} ${m.group(2)}' : '${m.group(3)} ${m.group(4)}',
+  );
+  return s
+      .toLowerCase()
+      .split(RegExp(r'[^a-z0-9]+'))
+      .where((e) => e.isNotEmpty)
+      .toList();
+}
+
+String _normKey(String raw) => _normTokens(raw).join('_');
+
+const _terminalStatus = {
+  'resolved', 'approved', 'denied', 'dismissed', 'expired',
+  'cancelled', 'canceled', 'completed', 'complete', 'done',
+};
+const _pendingApprovalStatus = {
+  'pending', 'waiting', 'waiting_approval', 'awaiting_approval',
+  'approval_pending', 'approval_required', 'requires_action',
+  'action_required', 'needs_approval', 'needs_review',
+  'pending_approval', 'open', 'created',
+};
+
+/// status 变体归一化:字符串数字/全角/percent/camel/分隔符,以及
+/// status 为列表/嵌套 map({state:pending}) 时取内层标量。
+String _statusNorm(Object? v, [int depth = 0]) {
+  if (depth > 3 || v == null) return '';
+  if (v is String) return _normKey(v);
+  if (v is num || v is bool) return '$v'.toLowerCase();
+  if (v is List) {
+    for (final e in v) {
+      final s = _statusNorm(e, depth + 1);
+      if (s.isNotEmpty) return s;
+    }
+    return '';
+  }
+  if (v is Map) {
+    for (final k in ['status', 'state', 'value', 'code', 'name']) {
+      final s = _statusNorm(v[k], depth + 1);
+      if (s.isNotEmpty) return s;
+    }
+  }
+  return '';
+}
+
+bool _truthyFlag(Object? v) {
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  if (v is String) {
+    return const {'true', 'yes', '1', 'on', 'required', 'pending'}
+        .contains(_normKey(v));
+  }
+  return false;
+}
+
+/// 文本字段变体提取:字符串直取;列表 parts / map{text,content,
+/// value} 递归拼;数字/布尔等畸形标记(不静默丢弃冒充完整回复)。
+(String, bool) _extractText(Object? v, [int depth = 0]) {
+  if (v == null) return ('', false);
+  if (v is String) return (v, false);
+  if (depth > 4) return ('', true);
+  if (v is List) {
+    final buf = StringBuffer();
+    var bad = false;
+    for (final e in v) {
+      final (t, b) = _extractText(e, depth + 1);
+      buf.write(t);
+      bad = bad || b;
+    }
+    return (buf.toString(), bad);
+  }
+  if (v is Map) {
+    for (final k in ['text', 'content', 'value', 'delta']) {
+      if (v.containsKey(k)) return _extractText(v[k], depth + 1);
+    }
+    return ('', true);
+  }
+  return ('', true);
+}
+
 /// 审批事件判定(对照原版 is_explicit_muse_approval_event):
-/// .status/.list 结尾不算;approval./permission./review. 前缀或
-/// approval_request 等关键词命中。终态事件不算待审批。
-bool isMuseApprovalEvent(String evLow) {
-  if (evLow.endsWith('.status') || evLow.endsWith('.list')) return false;
-  final tokens = evLow.split(RegExp(r'[._\-/ ]+')).where((e) => e.isNotEmpty).toSet();
-  const terminal = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
-  if (tokens.intersection(terminal).isNotEmpty && !tokens.contains('not')) return false;
-  return evLow.startsWith('approval.') ||
-      evLow.startsWith('permission.') ||
-      evLow.startsWith('review.') ||
-      evLow.contains('approval_request') ||
-      evLow.contains('approval.request') ||
-      evLow.contains('permission_request') ||
-      evLow.contains('permission.request') ||
-      evLow.contains('egress.request') ||
-      evLow.contains('egress_approval') ||
-      evLow.contains('requires_action') ||
-      evLow.contains('needs_review') ||
-      evLow.contains('task_review') ||
-      evLow.contains('review_request') ||
-      evLow.contains('review.request') ||
-      evLow.contains('sentinel.approval');
+/// status/list 结尾不算;终态不算(否定终态 not_resolved 算待批);
+/// 否定需求(not_approval_request/approval_not_required)不算;
+/// 其余 approval/permission/review/sentinel/egress 需求形态
+/// (分隔符/camel/percent/全角变体归一后)一律算待审批。
+bool isMuseApprovalEvent(String raw) {
+  final tokens = _normTokens(raw);
+  if (tokens.isEmpty) return false;
+  final set = tokens.toSet();
+  // status/list 结尾本身不算,但 pending_approval_status 这类
+  // 带 pending/required 需求词的状态事件仍是待审批证据。
+  if ((tokens.last == 'status' || tokens.last == 'list') &&
+      set.intersection({'pending', 'required', 'waiting', 'awaiting'}).isEmpty) {
+    return false;
+  }
+  final negatedTerminal = tokens.asMap().entries.any((e) =>
+      (e.value == 'not' || e.value == 'no' || e.value == 'never') &&
+      e.key + 1 < tokens.length &&
+      _terminalStatus.contains(tokens[e.key + 1]));
+  if (set.intersection(_terminalStatus).isNotEmpty && !negatedTerminal) {
+    return false;
+  }
+  // 否定需求:not/no/never 紧邻 approval/permission/review/
+  // required/needed/action,且非否定终态形态。
+  if (!negatedTerminal) {
+    for (var i = 0; i + 1 < tokens.length; i++) {
+      if (const {'not', 'no', 'never'}.contains(tokens[i]) &&
+          const {'approval', 'permission', 'review', 'required', 'needed', 'action'}
+              .contains(tokens[i + 1])) {
+        return false;
+      }
+    }
+    if (set.contains('not') &&
+        (set.contains('required') || set.contains('needed'))) {
+      return false;
+    }
+  }
+  final subject = set.intersection({'approval', 'permission', 'review'});
+  if (subject.isNotEmpty) {
+    if (tokens.length == 1) return true;
+    const demand = {
+      'request', 'requested', 'required', 'pending', 'waiting',
+      'awaiting', 'needed', 'needs', 'requires', 'action',
+      'egress', 'sentinel', 'task', 'created', 'open',
+    };
+    if (set.intersection(demand).isNotEmpty) return true;
+    if (const {'approval', 'permission', 'review'}.contains(tokens.first)) {
+      return true;
+    }
+  }
+  if (set.contains('sentinel') && set.contains('approval')) return true;
+  if (set.contains('egress') &&
+      (set.contains('approval') || set.contains('request'))) {
+    return true;
+  }
+  if (set.contains('requires') && set.contains('action')) return true;
+  if (set.contains('needs') &&
+      (set.contains('review') || set.contains('approval'))) {
+    return true;
+  }
+  return false;
 }
 
 /// 事件累加器(对照原版 process_muse_event_line 核心):
@@ -115,8 +260,6 @@ class MuseStreamAccumulator {
 
   String get text => _text.trim();
 
-  static String _str(Object? v) => v is String ? v : '';
-
   void _append(String chunk) {
     if (chunk.isEmpty) return;
     // 前缀去重加强:不设原版 >=4 字门槛,短气泡全量重发也不重复。
@@ -138,8 +281,8 @@ class MuseStreamAccumulator {
     } catch (_) {
       // 畸形行 fail-closed:非空行解析失败不得静默忽略当完成。
       malformedSentinel = true;
-      final lowRaw = trimmed.toLowerCase();
-      if (lowRaw.contains('approval') || lowRaw.contains('sentinel') || lowRaw.contains('permission')) {
+      final rawTokens = _normTokens(trimmed).toSet();
+      if (rawTokens.intersection({'approval', 'sentinel', 'permission'}).isNotEmpty) {
         approvalSignal = true;
         unknownApproval = true;
       }
@@ -150,17 +293,59 @@ class MuseStreamAccumulator {
       return;
     }
     final ev = decoded.cast<String, dynamic>();
-    final nameRaw = ev['event'] ?? ev['event_name'] ?? ev['type'];
-    if (nameRaw != null && nameRaw is! String) malformedSentinel = true;
-    final name = _str(nameRaw);
-    final low = name.toLowerCase();
+    // 事件名别名/变体:event/event_name/type/name,大小写/分隔符/
+    // camel/percent/全角归一成 token 串(delta_text_append)。
+    var name = '';
+    for (final k in ['event', 'event_name', 'eventName', 'type', 'name']) {
+      final v = ev[k];
+      if (v == null) continue;
+      if (v is! String) {
+        malformedSentinel = true;
+        continue;
+      }
+      if (name.isEmpty && v.trim().isNotEmpty) name = v;
+    }
+    final low = _normKey(name);
     if (ev['payload'] != null && ev['payload'] is! Map) malformedSentinel = true;
-    final payload = ev['payload'] is Map ? (ev['payload'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
+    var payload = ev['payload'] is Map
+        ? (ev['payload'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
+    // payload 缺失时 data/delta 子对象承载同字段(变体信封)。
+    if (payload.isEmpty) {
+      for (final k in ['data', 'delta', 'result']) {
+        if (ev[k] is Map) {
+          payload = (ev[k] as Map).cast<String, dynamic>();
+          break;
+        }
+      }
+    }
+    // session 绑定:首个 session_id/sessionId/conversation_id 定
+    // 本轮会话,异 session 事件整行不采信(文本/审批/错误不污染
+    // 本轮)且标畸形 fail-closed,不冒充本轮回复/终态。
+    String sidOf(Map<String, dynamic> m) {
+      for (final k in ['session_id', 'sessionId', 'conversation_id', 'conversationId']) {
+        final v = m[k];
+        if (v is String && v.trim().isNotEmpty) return v.trim();
+        if (v is num) return '$v';
+      }
+      return '';
+    }
+
+    final sid = sidOf(ev).isNotEmpty ? sidOf(ev) : sidOf(payload);
+    if (sid.isNotEmpty) {
+      if (sessionId == null) {
+        sessionId = sid;
+      } else if (sessionId != sid) {
+        malformedSentinel = true;
+        return;
+      }
+    }
     // 终态审批事件的 status=denied/expired 不是账号错误,不进结构分类。
-    final lowStatus0 = '${payload['status'] ?? ev['status'] ?? ''}'.trim().toLowerCase();
-    const terminal0 = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
-    final approvalish = low.contains('approval') || low.contains('permission') || low.contains('review');
-    if (!(approvalish && terminal0.contains(lowStatus0))) {
+    final lowStatus0 = _statusNorm(payload['status'] ?? payload['state'] ?? ev['status'] ?? ev['state']);
+    final nameTokens = _normTokens(name).toSet();
+    final approvalish = nameTokens
+        .intersection({'approval', 'permission', 'review', 'sentinel'}).isNotEmpty;
+    if (!(approvalish && _terminalStatus.contains(lowStatus0))) {
       for (final m in [ev, payload]) {
         final k = ChannelFlow.structuredErrorKind(m);
         if (k != null) {
@@ -168,84 +353,193 @@ class MuseStreamAccumulator {
         }
       }
     }
-    final sid = _str(ev['session_id']).isNotEmpty ? _str(ev['session_id']) : _str(payload['session_id']);
-    if (sid.isNotEmpty) sessionId = sid;
 
     // id/status 同节点绑定:不跨子对象拼凑(A 对象 id + B 对象
-    // status 不得合成终态/待批)。多 id 冲突 fail-closed 未知。
+    // status 不得合成终态/待批)。列表形态(approvals:[{id,status}])
+    // 逐项绑定,多 id 逐个结算,不因多 id 整批未知/误清。
     final bound = <({String id, String status})>[];
-    void collectBound(Map<String, dynamic> m, [int depth = 0]) {
-      if (depth > 4) return;
+    var boundOverflow = false;
+    void collectBound(Object? node, bool ctx, int depth) {
+      if (depth > 6) {
+        boundOverflow = true;
+        return;
+      }
+      if (node is List) {
+        for (final e in node) {
+          collectBound(e, ctx, depth + 1);
+        }
+        return;
+      }
+      if (node is! Map) return;
+      final m = node.cast<String, dynamic>();
       var ownId = '';
-      for (final k in ['approval_id', 'approvalId']) {
+      for (final k in ['approval_id', 'approvalId', 'approvalID']) {
         final v = m[k];
         if (v is String && v.trim().isNotEmpty) ownId = v.trim();
         if (v is num) ownId = '$v';
         if (ownId.isNotEmpty) break;
       }
-      if (ownId.isNotEmpty) {
-        bound.add((id: ownId, status: '${m['status'] ?? ''}'.trim().toLowerCase()));
+      if (ownId.isEmpty && (ctx || (depth == 0 && approvalish))) {
+        final v = m['id'];
+        if (v is String && v.trim().isNotEmpty) ownId = v.trim();
+        if (v is num) ownId = '$v';
       }
-      for (final k in ['approval', 'sentinel', 'data']) {
+      if (ownId.isNotEmpty) {
+        bound.add((id: ownId, status: _statusNorm(m['status'] ?? m['state'])));
+      }
+      const ctxKeys = {
+        'approval', 'sentinel', 'approvals', 'pending_approvals',
+        'pending', 'items', 'approval_request', 'permission',
+        'review', 'action',
+      };
+      for (final k in [...ctxKeys, 'data', 'result', 'request']) {
         final nestedAp = m[k];
-        if (nestedAp is Map) collectBound(nestedAp.cast<String, dynamic>(), depth + 1);
+        if (nestedAp is Map || nestedAp is List) {
+          collectBound(nestedAp, ctx || ctxKeys.contains(k), depth + 1);
+        }
       }
     }
 
-    collectBound(payload);
-    if (bound.isEmpty) collectBound(ev);
-    final boundIds = bound.map((b) => b.id).toSet();
-    final boundConflict = boundIds.length > 1;
-    final hint = boundConflict ? '' : (bound.isEmpty ? '' : bound.first.id);
+    collectBound(payload, false, 0);
+    if (bound.isEmpty) collectBound(ev, false, 0);
     // 同 id 多 status:非终态优先(fail-closed 不假终态清待批)。
-    const terminalSet0 = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
-    final boundStatuses = [for (final b in bound) if (b.id == hint && b.status.isNotEmpty) b.status];
-    final statusText = boundConflict
-        ? ''
-        : boundStatuses.isEmpty
-            ? ''
-            : boundStatuses.firstWhere((s) => !terminalSet0.contains(s), orElse: () => boundStatuses.first);
-    const terminalStatus = {'resolved', 'approved', 'denied', 'dismissed', 'expired', 'cancelled', 'completed'};
-    final tokens = low.split(RegExp(r'[._\-/ ]+')).toSet();
-    final isTerminalApproval = (low.contains('approval') || low.contains('permission') || low.contains('review')) &&
-        (terminalStatus.contains(statusText) || (tokens.intersection(terminalStatus).isNotEmpty && !tokens.contains('not')));
-    if (boundConflict && approvalish) {
-      // 多子对象多 id 冲突:不拼凑终态/待批,未知待批 fail-closed。
+    final boundById = <String, String>{};
+    for (final b in bound) {
+      final prev = boundById[b.id];
+      if (prev == null ||
+          (_terminalStatus.contains(prev) && !_terminalStatus.contains(b.status))) {
+        boundById[b.id] = b.status;
+      }
+    }
+    final eventApproval = isMuseApprovalEvent(name);
+    final terminalEvent = approvalish &&
+        nameTokens.intersection(_terminalStatus).isNotEmpty &&
+        !nameTokens.contains('not') &&
+        !nameTokens.contains('no');
+    // 布尔/字符串数字审批标志与 pending 类 status(任意事件,
+    // 含 message_done status=waiting_approval)同样是待审批证据,
+    // 不因事件名无 approval 而当成功回复供数。
+    bool flagIn(Map<String, dynamic> m, [int depth = 0]) {
+      if (const [
+        'requires_approval', 'approval_required', 'needs_approval',
+        'needs_review', 'requires_action', 'approval_pending',
+        'sentinel_pending', 'pending_approval',
+      ].any((k) => _truthyFlag(m[k]))) {
+        return true;
+      }
+      // 嵌套 approval/sentinel 对象内 required/pending 标志。
+      if (depth < 3) {
+        for (final k in ['approval', 'sentinel', 'data']) {
+          final nestedFlag = m[k];
+          if (nestedFlag is Map) {
+            final nm = nestedFlag.cast<String, dynamic>();
+            if (_truthyFlag(nm['required']) || _truthyFlag(nm['pending'])) {
+              return true;
+            }
+            if (flagIn(nm, depth + 1)) return true;
+          }
+        }
+      }
+      return false;
+    }
+    final boolFlag = flagIn(ev) || flagIn(payload);
+    final statusPending = _pendingApprovalStatus.contains(lowStatus0) ||
+        boundById.values.any(_pendingApprovalStatus.contains);
+    final approvalEvidence =
+        eventApproval || boolFlag || statusPending || boundById.isNotEmpty;
+    if (boundOverflow && approvalish) {
       approvalSignal = true;
       unknownApproval = true;
-    } else if (isTerminalApproval) {
-      if (hint.isNotEmpty) {
-        decidedApprovalIds.add(hint); // 墓碑:乱序/重放 pending 不复活
-        pendingApprovalIds.remove(hint);
+    } else if (approvalEvidence) {
+      var sawPending = false;
+      var sawTerminal = false;
+      // 同载荷多 id 混合待批/终态:跨子对象拼凑不可信,未知待批
+      // 且终态不落墓碑(防 B 对象 resolved 终结 A 对象待批)。
+      final mixedBound = boundById.length > 1 &&
+          boundById.values.any(_pendingApprovalStatus.contains) &&
+          boundById.values.any(_terminalStatus.contains);
+      if (mixedBound) unknownApproval = true;
+      for (final e in boundById.entries) {
+        final isTerminal = _terminalStatus.contains(e.value) ||
+            (e.value.isEmpty && terminalEvent);
+        if (isTerminal && !_pendingApprovalStatus.contains(e.value)) {
+          sawTerminal = true;
+          if (!mixedBound) {
+            decidedApprovalIds.add(e.key); // 墓碑:乱序/重放 pending 不复活
+            pendingApprovalIds.remove(e.key);
+          }
+        } else if (eventApproval ||
+            boolFlag ||
+            statusPending ||
+            _pendingApprovalStatus.contains(e.value)) {
+          if (!decidedApprovalIds.contains(e.key)) {
+            sawPending = true;
+            pendingApprovalIds.add(e.key);
+          }
+        }
       }
-      // 终态不清未知:无 id 终态/已知 id 终态都不能证明无 id 的
-      // 待审批已决,unknownApproval 保留待人工(fail-closed)。
-      if (pendingApprovalIds.isEmpty && !unknownApproval) {
-        approvalSignal = false; approvalId = null;
-      } else if ((approvalId == hint || approvalId == null) && pendingApprovalIds.isNotEmpty) {
-        approvalId = pendingApprovalIds.first;
-      } else if (unknownApproval) {
-        approvalSignal = true; approvalId = null;
+      if (boundById.isEmpty &&
+          (eventApproval || boolFlag || statusPending) &&
+          !terminalEvent &&
+          !_terminalStatus.contains(lowStatus0)) {
+        sawPending = true;
+        unknownApproval = true;
       }
-    } else if (isMuseApprovalEvent(low) || (const {'pending','waiting','waiting_approval','requires_action','open'}.contains(statusText) && hint.isNotEmpty && approvalish)) {
-      if (hint.isNotEmpty && decidedApprovalIds.contains(hint)) {
-        // 已决墓碑命中:忽略重放
-      } else {
+      if (sawPending) {
         approvalSignal = true;
-        if (hint.isNotEmpty) { pendingApprovalIds.add(hint); approvalId = hint; } else { unknownApproval = true; }
+        if (pendingApprovalIds.isNotEmpty) {
+          approvalId = pendingApprovalIds.first;
+        }
+      } else if (sawTerminal) {
+        // 终态不清未知:已知 id 终态不能证明无 id 待审批已决。
+        if (pendingApprovalIds.isEmpty && !unknownApproval) {
+          approvalSignal = false;
+          approvalId = null;
+        } else if (pendingApprovalIds.isNotEmpty) {
+          approvalSignal = true;
+          approvalId = pendingApprovalIds.first;
+        } else {
+          approvalSignal = true;
+          approvalId = null;
+        }
       }
     }
     // payload 错误码字段(code/error_code/type)同样参与分类:
     // 事件名无 error 时 rate_limited/account_disabled 不得漏判。
     final nested = payload['error'] is Map ? (payload['error'] as Map).cast<String, dynamic>() : const <String, dynamic>{};
     // 只认结构化 code/status/error 对象;正文 message 文本不分类,
-    // 正常回复谈验证码/封禁不得误停吞回复。
-    final errCode = [
-      _str(payload['code']), _str(payload['error_code']), _str(payload['errorCode']),
-      _str(ev['code']), _str(ev['error_code']), _str(nested['code']),
-      '${payload['status'] ?? ''}', '${nested['status'] ?? ''}',
-    ].where((e) => e.isNotEmpty).join(' ');
-    final isErrorEvent = low.contains('error') || nested.isNotEmpty;
+    // 正常回复谈验证码/封禁不得误停吞回复。数字码/字符串数字/
+    // errors 列表/error 字符串形态一并纳入(变体不漏 429 冷却)。
+    String codeStr(Object? v) =>
+        v is String ? v : (v is num ? '$v' : '');
+    final errParts = <String>[
+      codeStr(payload['code']), codeStr(payload['error_code']),
+      codeStr(payload['errorCode']), codeStr(ev['code']),
+      codeStr(ev['error_code']), codeStr(nested['code']),
+      codeStr(nested['type']), codeStr(payload['error']),
+      codeStr(ev['error']),
+    ];
+    final errorsList = payload['errors'] ?? ev['errors'];
+    if (errorsList is List) {
+      for (final e in errorsList.take(8)) {
+        if (e is Map) {
+          errParts.add(codeStr(e['code'] ?? e['error_code'] ?? e['type'] ?? e['status']));
+        } else {
+          errParts.add(codeStr(e));
+        }
+      }
+    }
+    // pending/终态审批 status 不是账号错误码,不进分类误停。
+    if (!_pendingApprovalStatus.contains(lowStatus0) &&
+        !_terminalStatus.contains(lowStatus0)) {
+      errParts.add(codeStr(payload['status']));
+    }
+    errParts.add(codeStr(nested['status']));
+    final errCode = errParts.where((e) => e.isNotEmpty).join(' ');
+    final isErrorEvent = nameTokens.intersection({'error', 'failed', 'failure'}).isNotEmpty ||
+        nested.isNotEmpty ||
+        codeStr(payload['error']).isNotEmpty ||
+        codeStr(ev['error']).isNotEmpty;
     if (isErrorEvent || errCode.isNotEmpty) {
       final kind = ChannelFlow.classifyNativeError('$low $errCode');
       if (isErrorEvent || kind != ChannelErrorKind.network) {
@@ -254,38 +548,72 @@ class MuseStreamAccumulator {
         }
       }
     }
-    switch (name) {
-      case 'message.user':
+    switch (low) {
+      case 'message_user':
         return;
-      case 'delta.message_start':
+      case 'delta_message_start' || 'message_start':
         finished = false;
         _bubble = '';
         if (_text.trim().isNotEmpty && !_text.endsWith('\n')) _text += '\n\n';
-      case 'delta.text_append':
+      case 'delta_text_append' || 'text_append':
         if (finished) finished = false; // done 后 append 重开,旧 finished 不掩盖截断
-        _append(_str(payload['text']));
-      case 'message.assistant':
-        final t = _str(payload['text']).isNotEmpty ? _str(payload['text']) : _str(ev['text']);
+        final (chunk, badChunk) = _extractText(
+            payload['text'] ?? payload['content'] ?? payload['delta'] ?? ev['text']);
+        if (badChunk) malformedSentinel = true;
+        _append(chunk);
+      case 'message_assistant' || 'assistant_message':
+        final (t, badT) = _extractText(
+            payload['text'] ?? payload['content'] ?? ev['text'] ?? ev['content']);
+        if (badT) malformedSentinel = true;
         if (t.trim().length > _text.trim().length) _text = t;
-      case 'delta.message_done':
-        final doneErr = '${payload['error'] ?? ev['error'] ?? ''}'.toLowerCase();
-        if (doneErr.contains('approval')) { approvalSignal = true; unknownApproval = true; }
-        finished = true;
+      case 'delta_message_done' || 'message_done':
+        final doneErrTokens =
+            _normTokens('${payload['error'] ?? ev['error'] ?? ''}').toSet();
+        if (doneErrTokens
+            .intersection({'approval', 'permission', 'sentinel', 'review'})
+            .isNotEmpty) {
+          approvalSignal = true;
+          unknownApproval = true;
+        }
+        // finish_reason/status 截断形态(length/max_tokens/failed/
+        // cancelled/incomplete/tool_calls 等)不得冒充完整终态;
+        // 未知 finish_reason 同样 fail-closed 按截断。
+        final finishReason = _statusNorm(payload['finish_reason'] ??
+            payload['finishReason'] ??
+            payload['stop_reason'] ??
+            payload['stopReason'] ??
+            ev['finish_reason']);
+        const benignFinish = {
+          '', 'stop', 'end_turn', 'complete', 'completed', 'done',
+          'ok', 'success', 'finished', 'natural',
+        };
+        const badStatus = {
+          'failed', 'error', 'cancelled', 'canceled', 'incomplete',
+          'truncated', 'timeout', 'aborted',
+        };
+        finished = benignFinish.contains(finishReason) &&
+            !badStatus.contains(lowStatus0);
         if (_text.trim().isEmpty) {
-          final dt = _str(payload['display_text']).isNotEmpty ? _str(payload['display_text']) : _str(ev['display_text']);
+          final (dt, badDt) = _extractText(payload['display_text'] ??
+              payload['displayText'] ??
+              ev['display_text'] ??
+              payload['text'] ??
+              payload['content']);
+          if (badDt) malformedSentinel = true;
           if (dt.trim().isNotEmpty) {
             _text = dt;
             break;
           }
-          final transcript = payload['transcript'];
-          final msgs = transcript is Map ? transcript['messages'] : null;
+          final transcript = payload['transcript'] ?? ev['transcript'];
+          final msgs = transcript is Map
+              ? transcript['messages']
+              : (transcript is List ? transcript : null);
           if (msgs is List) {
             for (final m in msgs.reversed) {
-              if (m is Map && m['role'] == 'assistant') {
-                final parts = m['content'];
-                if (parts is List) {
-                  _text = parts.whereType<Map>().map((p) => _str(p['text'])).join();
-                }
+              if (m is Map && _normKey('${m['role'] ?? ''}') == 'assistant') {
+                final (t, badT) = _extractText(m['content'] ?? m['text']);
+                if (badT) malformedSentinel = true;
+                _text = t;
                 break;
               }
             }
@@ -300,27 +628,49 @@ bool museApprovalJsonMalformed(String? approvalJson) {
   if (approvalJson == null || approvalJson.trim().isEmpty) return false;
   try {
     final v = jsonDecode(approvalJson);
-    if (v is List) return v.isNotEmpty && firstMuseApprovalId(approvalJson) == null;
-    if (v is! Map) return true;
-    if (v.isEmpty) return false;
+    if (v is! Map && v is! List) return true;
+    if ((v is Map && v.isEmpty) || (v is List && v.isEmpty)) return false;
     if (firstMuseApprovalId(approvalJson) != null) return false;
-    // 嵌套空态递归认:只含空列表/空 map/0/null/良性 status 的
-    // 结构算无待审批;其余未知形状一律畸形待人工,不假成功。
+    // 嵌套空态递归认:只含空列表/空 map/0/字符串"0"/false/null/
+    // 良性或终态 status(含终态审批对象 id+approved)算无待审批;
+    // 其余未知形状一律畸形待人工,不假成功。终态-only 列表不再
+    // 误报畸形待批(2.6.43d)。
     bool emptyish(Object? node, int depth) {
       if (depth > 6) return false;
       if (node == null) return true;
+      if (node is bool) return !node;
       if (node is num) return node == 0;
       if (node is String) {
-        return node.trim().isEmpty ||
-            const {'ok','success','none','resolved','approved','denied','dismissed','expired','cancelled','completed'}.contains(node.trim().toLowerCase());
+        final n = _normKey(node);
+        return n.isEmpty ||
+            n == '0' ||
+            const {'ok', 'success', 'none', 'false'}.contains(n) ||
+            _terminalStatus.contains(n);
       }
       if (node is List) return node.every((e) => emptyish(e, depth + 1));
       if (node is Map) {
-        const emptyKeys = {'approvals','pending_approvals','pending','items','data','count','total','status','state','result'};
-        return node.entries.every((e) => emptyKeys.contains('${e.key}') && emptyish(e.value, depth + 1));
+        final status = _statusNorm(node['status'] ?? node['state']);
+        if (_terminalStatus.contains(status)) {
+          // 终态审批对象:只含 id/status 类字段算已决无待批;
+          // 夹带未知字段仍畸形,不整棵放行。
+          const idKeys = {
+            'id', 'approval_id', 'status', 'state', 'type', 'kind',
+            'created_at', 'updated_at', 'resolved_at',
+          };
+          return node.keys.every((k) => idKeys.contains(_normKey('$k')));
+        }
+        const emptyKeys = {
+          'approvals', 'pending_approvals', 'pending', 'items',
+          'data', 'count', 'total', 'pending_count', 'status',
+          'state', 'result', 'has_pending', 'requires_approval',
+          'approval_required', 'needs_approval',
+        };
+        return node.entries.every(
+            (e) => emptyKeys.contains(_normKey('${e.key}')) && emptyish(e.value, depth + 1));
       }
       return false;
     }
+
     return !emptyish(v, 0);
   } catch (_) {
     return true;
@@ -331,31 +681,56 @@ String? firstMuseApprovalId(String? approvalJson) {
   if (approvalJson == null || approvalJson.trim().isEmpty) return null;
   try {
     final v = jsonDecode(approvalJson);
-    String? walk(Object? node, int depth, {bool approvalContext = false}) {
+    String? walk(Object? node, int depth,
+        {bool approvalContext = false, String parentKey = ''}) {
       if (depth > 6) return null;
       if (node is Map) {
-        final status = '${node['status'] ?? ''}'.trim().toLowerCase();
-        const terminal = {'resolved', 'approved', 'dismissed', 'expired', 'cancelled', 'completed', 'denied'};
+        final status = _statusNorm(node['status'] ?? node['state']);
         // 终态节点整棵跳过:其嵌套子项不得复活为待审批(墓碑)。
-        if (terminal.contains(status)) return null;
-        // 只认 approval 上下文 id,session/user 对象通用 id 不算
-        // 待审批(通用砖):generic id 须在 approvals/items 等
-        // 审批上下文或根节点,且同节点 pending 类 status 绑定;
-        // 父 status 不与子 id 跨对象拼凑。
-        final explicit = node['approval_id'] ?? node['approvalId'];
-        final generic = (approvalContext || depth == 0) && node.containsKey('status') ? node['id'] : null;
-        final idRaw = explicit ?? (const {'pending','waiting','waiting_approval','requires_action','open','created',''}.contains(status) ? generic : null);
+        if (_terminalStatus.contains(status)) return null;
+        // 只认 approval 上下文 id,session/user/account 等对象里
+        // 的 approval_id/id 不算待审批(通用砖);generic id 须在
+        // approvals/items 等审批上下文或根节点,且同节点 pending
+        // 类 status 绑定;父 status 不与子 id 跨对象拼凑。
+        const nonApprovalParents = {
+          'session', 'user', 'account', 'profile', 'conversation',
+          'message', 'transcript',
+        };
+        final explicitAllowed = !nonApprovalParents.contains(parentKey) &&
+            (approvalContext ||
+                depth <= 1 ||
+                const {'data', 'result', 'approval', 'sentinel'}
+                    .contains(parentKey));
+        final explicit = explicitAllowed
+            ? (node['approval_id'] ?? node['approvalId'] ?? node['approvalID'])
+            : null;
+        final generic = (approvalContext || depth == 0) &&
+                (node.containsKey('status') || node.containsKey('state'))
+            ? node['id']
+            : null;
+        final idRaw = explicit ??
+            ((_pendingApprovalStatus.contains(status) || status.isEmpty)
+                ? generic
+                : null);
         final id = idRaw is num ? '$idRaw' : idRaw;
         if (id is String && id.trim().isNotEmpty) return id.trim();
         for (final e in node.entries) {
+          final key = _normKey('${e.key}');
           final ctx = approvalContext ||
-              const {'approvals','pending_approvals','pending','items','approval','sentinel'}.contains('${e.key}');
-          final found = walk(e.value, depth + 1, approvalContext: ctx);
+              const {
+                'approvals', 'pending_approvals', 'pending', 'items',
+                'approval', 'sentinel', 'approval_request',
+              }.contains(key);
+          final found = walk(e.value, depth + 1,
+              approvalContext: ctx, parentKey: key);
           if (found != null) return found;
         }
       } else if (node is List) {
+        // 根列表即审批列表,子项处审批上下文。
+        final ctx = approvalContext || depth == 0;
         for (final child in node) {
-          final found = walk(child, depth + 1, approvalContext: approvalContext);
+          final found = walk(child, depth + 1,
+              approvalContext: ctx, parentKey: parentKey);
           if (found != null) return found;
         }
       }
@@ -363,6 +738,46 @@ String? firstMuseApprovalId(String? approvalJson) {
     }
 
     return walk(v, 0);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// sentinel JSON 里的结构化错误 kind(如 {"error":{"code":429}}):
+/// 只认 error/errors/code 类字段承载的错误,不把待审批列表本身
+/// 误分类;429 等须进冷却停号而非误报待审批。
+ChannelErrorKind? museApprovalJsonErrorKind(String? approvalJson) {
+  if (approvalJson == null || approvalJson.trim().isEmpty) return null;
+  try {
+    final v = jsonDecode(approvalJson);
+    bool hasErrorField(Object? node, int depth) {
+      if (depth > 4) return false;
+      if (node is Map) {
+        for (final e in node.entries) {
+          final k = _normKey('${e.key}');
+          if (const {'error', 'errors', 'error_code', 'code'}.contains(k) &&
+              e.value != null &&
+              e.value != false &&
+              '${e.value}'.trim().isNotEmpty) {
+            // code:0/200 良性不算错误字段。
+            if (k == 'code' && (e.value == 0 || e.value == 200 || e.value == '0' || e.value == '200')) {
+              continue;
+            }
+            return true;
+          }
+          if (hasErrorField(e.value, depth + 1)) return true;
+        }
+      } else if (node is List) {
+        return node.any((e) => hasErrorField(e, depth + 1));
+      }
+      return false;
+    }
+
+    if (!hasErrorField(v, 0)) return null;
+    final wrapped = v is Map
+        ? v.cast<String, dynamic>()
+        : <String, dynamic>{'items': v};
+    return ChannelFlow.structuredErrorKind(wrapped);
   } catch (_) {
     return null;
   }
@@ -376,7 +791,43 @@ abstract final class MuseSender {
     required String nodeId,
     MuseTransport? transport,
   }) async {
+    // 直调 sendOnce 同样守抗风控硬线,不因绕过 sendWithAntiBan
+    // 选号而放行:渠道/verified/额度未知·过期·来源伪造·>=85/
+    // 代理未接线/UA 注入形态/prompt 与 nodeId 畸形一律未提交拒发。
+    MuseSendException refuse(String m) =>
+        MuseSendException(m, outcome: TurnOutcome.notSubmitted);
+    if (account.channel != AccountChannel.muse) {
+      throw refuse('Muse 渠道账号不匹配,拒绝发送');
+    }
     ChannelFlow.requireVerifiedSend(account);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (account.quotaUsedPercent == null ||
+        account.quotaStale(nowMs) ||
+        !AntiBanPolicy.validQuotaSource(account)) {
+      throw refuse('Muse 额度未知/过期,加严拒发保号(先确认额度已用 <85%)');
+    }
+    if (account.quotaUsedPercent! >= AntiBanPolicy.quotaWarnPercent) {
+      throw refuse('Muse 额度已用 >=85%,加严拒发保号');
+    }
+    if (account.hasProxy || (account.proxyUrl != null && account.proxyUrl!.isNotEmpty)) {
+      throw refuse('代理尚未接线:拒绝直连发送防出口泄漏');
+    }
+    final ua = account.userAgent;
+    if (ua != null &&
+        ua.isNotEmpty &&
+        (ua.length > 512 ||
+            ua != ua.trim() ||
+            ua.runes.any((r) => r < 0x20 || r == 0x7F || r > 0x7E))) {
+      throw refuse('Muse UA 畸形(CRLF/控制/非 ASCII/超长),拒绝注入发送');
+    }
+    if (prompt.trim().isEmpty || prompt.length > 65536) {
+      throw refuse('Muse prompt 为空或超长,拒绝发送');
+    }
+    if (nodeId.isEmpty ||
+        nodeId.length > 128 ||
+        nodeId.runes.any((r) => r < 0x21 || r > 0x7E)) {
+      throw refuse('Muse nodeId 畸形,拒绝发送');
+    }
     final t = transport ?? AccountProfileStoreBridge.museSend;
     final MuseNativeResult result;
     try {
@@ -384,32 +835,60 @@ abstract final class MuseSender {
     } on MuseSendException {
       rethrow;
     } catch (e) {
-      final s = e is PlatformException ? e.code : '$e';
+      final s = e is PlatformException
+          ? '${e.code} ${e.message ?? ''}'
+          : '$e';
       final acc = MuseStreamAccumulator();
-      if (e is PlatformException && e.details is String) {
-        for (final line in (e.details as String).split('\n')) {
-          if (line.isNotEmpty) acc.pushLine(line);
+      if (e is PlatformException) {
+        // details 变体:String 多行 / List 行 / Map{lines:[...]}。
+        void feedDetails(Object? d, int depth) {
+          if (depth > 3 || d == null) return;
+          if (d is String) {
+            for (final line in d.split('\n')) {
+              if (line.trim().isNotEmpty) acc.pushLine(line);
+            }
+          } else if (d is List) {
+            for (final item in d) {
+              feedDetails(item, depth + 1);
+            }
+          } else if (d is Map) {
+            feedDetails(d['lines'] ?? d['events'], depth + 1);
+          }
         }
+
+        feedDetails(e.details, 0);
       }
       final partial = acc.text;
       final needsAp = acc.hasPendingApproval || acc.malformedSentinel;
-      // 相位判定:POST_/部分文本/审批证据即已提交;PRE_ 仅无证据
-      // 时确认未提交;auth 字样只定 kind 不推断三态。
-      final hasPost = RegExp(r'(^|[^A-Z])POST_[A-Z0-9_]+').hasMatch(s);
-      final hasPre = RegExp(r'(^|[^A-Z])PRE_[A-Z0-9_]+').hasMatch(s);
+      // 相位判定:POST/部分文本/审批证据即已提交;PRE 仅无证据
+      // 时确认未提交;auth 字样只定 kind 不推断三态。相位词
+      // 分隔符/大小写/percent/全角变体归一后判,词界防
+      // XPOST/NOT_PRE_CVM 之类夹带冒充。
+      final phaseNorm = _percentDecodeLoose(_fullwidthToAscii(s))
+          .toUpperCase()
+          .replaceAll(RegExp(r'[-./]+'), '_');
+      bool phaseWord(String w) =>
+          RegExp('(^|[^A-Z0-9_])${w}_[A-Z0-9]').hasMatch(phaseNorm) ||
+          RegExp('(^|[^A-Z0-9_])$w([^A-Z0-9_]|\$)').hasMatch(phaseNorm);
+      final hasPost = phaseWord('POST');
+      final hasPre = phaseWord('PRE');
       final evidence = partial.isNotEmpty || needsAp || acc.structuredKind != null || acc.errorMsg != null;
       final phaseOutcome = hasPost || evidence
           ? TurnOutcome.submitted
           : hasPre
               ? TurnOutcome.notSubmitted
               : TurnOutcome.unknown;
-      if (s.contains('MUSE_NEEDS_AUTH')) {
+      if (phaseNorm.contains('MUSE_NEEDS_AUTH') ||
+          phaseNorm.contains('NEEDS_AUTH') ||
+          phaseNorm.contains('NEEDS AUTH')) {
         throw MuseSendException('Muse 登录已失效',
             outcome: phaseOutcome,
             kind: acc.structuredKind == null ? ChannelErrorKind.auth : ChannelFlow.mergeKind(ChannelErrorKind.auth, acc.structuredKind!), partialText: partial,
             needsApproval: needsAp, approvalId: acc.approvalId);
       }
-      if (s.contains('PRE_CVM') && !hasPost && !evidence) {
+      if (RegExp(r'(^|[^A-Z0-9_])PRE_CVM(_|[^A-Z0-9_]|$)').hasMatch(phaseNorm) &&
+          !hasPost &&
+          !evidence) {
         throw MuseSendException('Muse CVM 机密实例需网页端证明,未提交',
             outcome: TurnOutcome.notSubmitted, cvmFallback: true, partialText: partial);
       }
@@ -428,10 +907,22 @@ abstract final class MuseSender {
     // 墓碑同源:哨兵 JSON 里已决 id 的陈旧 pending 不复活待审批。
     final approvalId = acc.approvalId ??
         (sentinelId != null && acc.decidedApprovalIds.contains(sentinelId) ? null : sentinelId);
-    if (acc.malformedSentinel || museApprovalJsonMalformed(result.approvalJson)) {
+    final sentinelKind = museApprovalJsonErrorKind(result.approvalJson);
+    if (acc.malformedSentinel ||
+        (museApprovalJsonMalformed(result.approvalJson) &&
+            !(sentinelKind != null &&
+                approvalId == null &&
+                !acc.hasPendingApproval))) {
       throw MuseSendException('Muse 审批哨兵畸形,待人工核实未自动批准',
           outcome: TurnOutcome.submitted, needsApproval: true,
+          kind: sentinelKind ?? ChannelErrorKind.unknown,
           approvalId: approvalId, partialText: acc.text);
+    }
+    if (sentinelKind != null && approvalId == null && !acc.hasPendingApproval) {
+      // sentinel 结构化错误(429/封禁等)进分类冷却,不误报待审批。
+      throw MuseSendException('Muse sentinel 错误体',
+          outcome: TurnOutcome.submitted, kind: sentinelKind,
+          partialText: acc.text);
     }
     if (acc.structuredKind != null) {
       throw MuseSendException(acc.errorMsg ?? 'Muse 结构化错误体',
@@ -450,6 +941,7 @@ abstract final class MuseSender {
         'Muse 待人工审批(sentinel),未自动批准',
         outcome: TurnOutcome.submitted,
         needsApproval: true,
+        kind: sentinelKind ?? ChannelErrorKind.unknown,
         approvalId: approvalId,
         partialText: acc.text,
       );
@@ -480,6 +972,9 @@ abstract final class MuseSender {
     AccountReservation? existingReservation,
   }) async {
     AccountChannelGate.require(AccountChannel.muse);
+    // epoch 入口冻结:选号/markUsed/相位推进期间门翻转(关后重开
+    // epoch 已变)不得靠发送前重捕获新 epoch 洗白旧代际发送。
+    final gateEpoch = AccountChannelGate.epoch;
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final accounts = await store.list();
     final picked = existingReservation != null
@@ -496,29 +991,34 @@ abstract final class MuseSender {
       throw MuseSendException('Muse 账号不可用(门关/冷却/忙/间隔/额度/未启用)', outcome: TurnOutcome.notSubmitted);
     }
     final (account, reservation) = picked;
-    var gateEpoch = AccountChannelGate.epoch;
     String? phaseToken;
     var phaseSubmitting = false;
     try {
       if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw MuseSendException('Muse 登录未经 cookie 核实(用户自证),拒绝协议发送', outcome: TurnOutcome.notSubmitted);
       }
-      if (account.hasProxy) {
+      // proxyUrl 运行时残留(含空白畸形)同样算配了代理:只查
+      // hasProxy 会直连泄漏出口;同出口计数只认 vault 真代理
+      // (hasProxy)为独立出口,proxyUrl-only 号本身会被拒发。
+      if (account.hasProxy ||
+          (account.proxyUrl != null && account.proxyUrl!.isNotEmpty)) {
         throw MuseSendException('代理尚未接线:拒绝直连发送防出口泄漏', outcome: TurnOutcome.notSubmitted);
       }
       // 抗风控加严(自创,严于原版):额度 >=85 直接拒发不等 100;
       // 多个启用 Muse 号同出口无独立代理一律拒发,防关联判定。
-      // 额度未知拒发:无额度抓取渠道,未知按 0 放行是假安全;
-      // 须人工/抓取确认已用 <85 才可发(抗风控加严)。
-      if (account.quotaUsedPercent == null) {
-        throw MuseSendException('Muse 额度未知,加严拒发保号(先确认额度已用 <85%)',
+      // 额度未知/过期/来源伪造拒发:无额度抓取渠道,未知按 0
+      // 放行是假安全;须人工确认已用 <85 才可发(抗风控加严)。
+      if (account.quotaUsedPercent == null ||
+          account.quotaStale(now) ||
+          !AntiBanPolicy.validQuotaSource(account)) {
+        throw MuseSendException('Muse 额度未知/过期,加严拒发保号(先确认额度已用 <85%)',
             outcome: TurnOutcome.notSubmitted);
       }
       if (account.quotaUsedPercent! >= AntiBanPolicy.quotaWarnPercent) {
         throw MuseSendException('Muse 额度已用 >=85%,加严拒发保号', outcome: TurnOutcome.notSubmitted);
       }
       final sharedEgress = accounts
-          .where((a) => a.channel == AccountChannel.muse && a.enabled && !a.proxyConfigured)
+          .where((a) => a.channel == AccountChannel.muse && a.enabled && !a.hasProxy)
           .length;
       if (sharedEgress > 1) {
         throw MuseSendException('多个 Muse 号同 IP 出口无独立代理,加严拒发防关联', outcome: TurnOutcome.notSubmitted);
@@ -540,13 +1040,22 @@ abstract final class MuseSender {
       } catch (_) {
         throw MuseSendException('发送相位推进落盘失败,按未知停号不提交', outcome: TurnOutcome.unknown);
       }
-      final nodeId = 'node-${now.toRadixString(16)}-${account.id.hashCode.abs().toRadixString(16)}';
-      gateEpoch = AccountChannelGate.epoch;
+      final nodeId =
+          'node-${now.toRadixString(16)}-${(account.id.hashCode & 0x7fffffff).toRadixString(16)}';
+      if (AccountChannelGate.epoch != gateEpoch ||
+          !AccountChannelGate.allows(AccountChannel.muse)) {
+        throw MuseSendException('发送前渠道门翻转,未提交拒发',
+            outcome: TurnOutcome.notSubmitted);
+      }
       final result = await runZoned(() => sendOnce(account, prompt, nodeId: nodeId, transport: transport), zoneValues: {#accountGateEpoch: gateEpoch});
       if (AccountChannelGate.epoch != gateEpoch) {
         throw MuseSendException('发送期间渠道门翻转,结果按未知已提交停号', outcome: TurnOutcome.unknown, partialText: result);
       }
       await ChannelFlow.invalidateQuotaOrQuarantine(store, account);
+      if (AccountChannelGate.epoch != gateEpoch) {
+        throw MuseSendException('额度失效期间渠道门翻转,结果按未知已提交停号',
+            outcome: TurnOutcome.unknown, partialText: result);
+      }
       try {
         await AntiBanPolicy.endSendPhase(phaseToken, definite: true);
       } catch (_) {

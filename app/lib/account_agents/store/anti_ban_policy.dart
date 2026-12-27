@@ -165,6 +165,7 @@ abstract final class AntiBanPolicy {
   /// 同账号已有相位(重复占位)拒绝,防双发。
   static Future<String> beginSendPhase(AccountChannel c, String accountId) =>
       _serializedQuarantine(() async {
+        if (!isValidAccountId(accountId)) throw ArgumentError('SEND_PHASE_ACCOUNT_INVALID');
         await _loadQuarantineLocked();
         if (isQuarantined(c)) throw StateError('SEND_PHASE_QUARANTINED');
         if (hasSendPhaseFor(accountId) ||
@@ -250,6 +251,7 @@ abstract final class AntiBanPolicy {
               ? AccountChannel.values.where((c) => c.name == v['channel']).firstOrNull
               : null;
           if (channel == null || v is! Map || v['accountId'] is! String ||
+              !isValidAccountId(v['accountId'] as String?) ||
               !const {'preSubmit', 'submitting', 'unknown'}.contains(v['phase'])) {
             corrupt = true;
             continue;
@@ -373,6 +375,11 @@ abstract final class AntiBanPolicy {
     _reservationChannels.removeWhere((id, _) => !_reservations.containsKey(id));
     _claimedTokens.removeWhere((t, exp) => exp <= nowMs && !_inFlightTokens.contains(t) &&
         !_reservations.values.any((r) => r.token == t));
+    // consumed 墓碑随预留/claimed 一同回收,不无限累积;
+    // 预留已过期时 adopt 本就因 ownsReservation 失败被拒。
+    _consumedTokens.removeWhere((t) => !_claimedTokens.containsKey(t) &&
+        !_inFlightTokens.contains(t) &&
+        !_reservations.values.any((r) => r.token == t));
   }
 
   static bool isReserved(String accountId, int nowMs) {
@@ -382,6 +389,7 @@ abstract final class AntiBanPolicy {
 
   /// 并发预留:同步原子占号,同账号第二路 pick 必落空/另选。
   static AccountReservation? reserve(AccountRecord a, int nowMs, {int ttlMs = 660000}) {
+    if (!isValidAccountId(a.id) || ttlMs <= 0 || ttlMs > 3600000) return null;
     _pruneReservations(nowMs);
     // 兄占位互斥:同渠道任一账号额度抓取/未决发送相位在飞,
     // 本号不得再占发送位并发撞同渠道(重复投/风控形态)。
@@ -417,6 +425,7 @@ abstract final class AntiBanPolicy {
   /// 未决相位在飞一律拒;结束须持令牌,失败路的 end 不得
   /// 清掉先行者的占位(重复抓取/发送窗口)。
   static String? beginQuotaFetchToken(String id, {AccountChannel? channel, int? nowMs}) {
+    if (!isValidAccountId(id)) return null;
     _pruneReservations(nowMs ?? DateTime.now().millisecondsSinceEpoch);
     if (_reservations.containsKey(id) || _quotaBusy.contains(id)) return null;
     if (channel != null &&
@@ -475,7 +484,7 @@ abstract final class AntiBanPolicy {
     if (isQuarantined(a.channel)) return AccountHealth.quarantined;
     if (a.needsAuth) return AccountHealth.needsAuth;
     if (!a.enabled) return AccountHealth.disabled;
-    if (a.riskAcknowledgedMs == 0) return AccountHealth.unacknowledged;
+    if (a.riskAcknowledgedMs <= 0) return AccountHealth.unacknowledged;
     if (a.cooldownUntilMs > nowMs) return AccountHealth.cooling;
     if (!a.authenticated) return AccountHealth.unauthenticated;
     // 额度未知 fail-closed:中央层一律不可用,不按 50% 估放行;
@@ -564,11 +573,13 @@ abstract final class AntiBanPolicy {
         pool.add(first);
       }
     }
-    final profileCounts = <String, int>{};
+    // profile 冲突按不同 id 计:同 id 完全相同副本只留一份,
+    // 不因副本计数把唯一账号整组排除。
+    final profileOwners = <String, Set<String>>{};
     for (final a in accounts) {
-      profileCounts[a.profileId] = (profileCounts[a.profileId] ?? 0) + 1;
+      (profileOwners[a.profileId] ??= {}).add(a.id);
     }
-    pool.removeWhere((a) => (profileCounts[a.profileId] ?? 0) > 1);
+    pool.removeWhere((a) => (profileOwners[a.profileId]?.length ?? 0) > 1);
     bool eligible(AccountRecord a) =>
         (eligibleIds == null || eligibleIds.contains(a.id)) &&
         !excludedIds.contains(a.id) &&

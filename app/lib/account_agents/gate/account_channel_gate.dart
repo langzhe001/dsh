@@ -115,6 +115,23 @@ bool isValidCustomOrigin(String? origin) {
   // 全数字/八进制/十六进制标签=IP 伪装形态,一律拒绝(含 127.1 短式)。
   bool numericLabel(String l) => RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(l);
   if (labels.every(numericLabel)) return false;
+  // 通配 DNS 私网伪装:127.0.0.1.nip.io/127-0-0-1.sslip.io/
+  // 10.0.0.1.example.com/lvh.me 等解析回私网/回环,一律拒绝。
+  const wildcardPrivateSuffixes = [
+    '.nip.io', '.sslip.io', '.xip.io', '.traefik.me', '.local.gd',
+  ];
+  if (wildcardPrivateSuffixes.any(host.endsWith) ||
+      host == 'lvh.me' || host.endsWith('.lvh.me') ||
+      host == 'localtest.me' || host.endsWith('.localtest.me')) {
+    return false;
+  }
+  // 任意位置四连数字/十六进制标签=嵌入 IPv4;虚线四段标签同理;
+  // 单个 0x 标签=十六进制 IP 伪装。
+  for (var i = 0; i < labels.length; i++) {
+    if (labels[i].startsWith('0x')) return false;
+    if (RegExp(r'^\d+-\d+-\d+-\d+$').hasMatch(labels[i])) return false;
+    if (i + 3 < labels.length && labels.sublist(i, i + 4).every(numericLabel)) return false;
+  }
   if (host.contains(':')) return false;
   return true;
 }
@@ -224,6 +241,11 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         return;
       }
       if (loaded == null) {
+        final legacyEpochRaw = prefs.getInt(_epochKey);
+        if (legacyEpochRaw != null && (legacyEpochRaw < 0 || legacyEpochRaw > 9007199254740990)) {
+          // 旧 epoch 畸形(负/超界):整态按损坏全关,不迁移开态。
+          throw StateError('GATE_LEGACY_EPOCH_CORRUPT');
+        }
         final legacy = AccountChannelSwitches(
           master: prefs.getBool(_masterKey) ?? false,
           channels: {

@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import '../channels/channel_adapter.dart';
 import '../gate/account_channel_gate.dart';
 import '../store/account_store.dart';
+import '../store/anti_ban_policy.dart';
 import '../vault/account_vault.dart';
 
 enum ProfileExistence { bound, absent, unboundOrMismatch }
@@ -76,6 +77,16 @@ class AccountWebViewScope {
       profileId == other.profileId &&
       gateEpoch == other.gateEpoch &&
       origin == other.origin;
+
+  // 值相等:pending/failed 销毁登记按值去重,同 scope 两对象
+  // 不双登记双销毁竞态(一成一败残留 failed 假未销毁)。
+  @override
+  bool operator ==(Object other) =>
+      other is AccountWebViewScope && sameAs(other);
+
+  @override
+  int get hashCode =>
+      Object.hash(kind, channel, accountId, profileId, gateEpoch, origin);
 }
 
 abstract final class AccountProfileStoreBridge {
@@ -98,6 +109,8 @@ abstract final class AccountProfileStoreBridge {
       _failedDestroys.any((sc) => sc.kind == kind && sc.accountId == accountId);
 
   static Future<bool> _trackDestroy(AccountWebViewScope scope) {
+    final inFlight = _pendingDestroys[scope];
+    if (inFlight != null) return inFlight;
     _failedDestroys.remove(scope);
     final fut = () async {
       var ok = await _destroyNative(scope);
@@ -134,15 +147,24 @@ abstract final class AccountProfileStoreBridge {
     late final Future<bool> run;
     run = () async {
       try {
-        while (_pendingDestroys.isNotEmpty) {
-          await Future.wait(List.of(_pendingDestroys.values));
-        }
-        if (_failedDestroys.isNotEmpty) {
-          final retry = List.of(_failedDestroys);
-          await Future.wait([for (final sc in retry) _trackDestroy(sc)]);
+        // 结算期间新翻转登记的销毁一并落定;有界轮次防活锁,
+        // 仍未确认如实回 false 登记保留。
+        for (var round = 0; round < 8; round++) {
           while (_pendingDestroys.isNotEmpty) {
             await Future.wait(List.of(_pendingDestroys.values));
           }
+          if (_failedDestroys.isEmpty) return true;
+          final retry = List.of(_failedDestroys);
+          await Future.wait([for (final sc in retry) _trackDestroy(sc)]);
+          // 本轮重试仍失败的同批登记不连环锤原生;仅结算期间
+          // 新登记的失败才进下一轮。
+          if (_failedDestroys.every(retry.contains) &&
+              _pendingDestroys.isEmpty) {
+            return false;
+          }
+        }
+        while (_pendingDestroys.isNotEmpty) {
+          await Future.wait(List.of(_pendingDestroys.values));
         }
         return _failedDestroys.isEmpty;
       } finally {
@@ -177,6 +199,10 @@ abstract final class AccountProfileStoreBridge {
   }
 
   static AccountWebViewScope _registerScope(String kind, AccountRecord account) {
+    _requireValidIds(account);
+    if (account.channel == AccountChannel.gemini) {
+      throw StateError('GEMINI_AUTOMATION_BLOCKED');
+    }
     // 门关不登记:登记后翻转监听未必再触发(同 epoch 关门),
     // scope 会漏销毁。调用方 loginViewParams/domSend 均已查门
     // 且能承受抛错(登录页 catch 显错、domSend 异步上抛),
@@ -257,19 +283,30 @@ abstract final class AccountProfileStoreBridge {
     final scope = _scopes.remove(_scopeKey(kind, accountId));
     if (scope != null && !await _trackDestroy(scope)) ok = false;
     // 翻转销毁在途/失败的同账号登记一并 await/重试,不因 Dart
-    // 登记已摘就回 true 冒充原生已销毁。
-    for (final sc in [
-      for (final s in _pendingDestroys.keys)
-        if (s.kind == kind && s.accountId == accountId) s,
-    ]) {
-      if (!await _pendingDestroys[sc]!) ok = false;
+    // 登记已摘就回 true 冒充原生已销毁。await 期间新登记的
+    // 同账号销毁同样落定后才回,不漏交接竞态;同批失败只重试
+    // 一轮不连环锤原生。
+    final retried = <AccountWebViewScope>{};
+    for (var round = 0; round < 8; round++) {
+      final pending = [
+        for (final s in _pendingDestroys.keys)
+          if (s.kind == kind && s.accountId == accountId) s,
+      ];
+      final failed = [
+        for (final s in _failedDestroys)
+          if (s.kind == kind && s.accountId == accountId && !retried.contains(s)) s,
+      ];
+      if (pending.isEmpty && failed.isEmpty) break;
+      for (final sc in pending) {
+        final fut = _pendingDestroys[sc];
+        if (fut != null && !await fut) ok = false;
+      }
+      for (final sc in failed) {
+        retried.add(sc);
+        if (!await _trackDestroy(sc)) ok = false;
+      }
     }
-    for (final sc in [
-      for (final s in _failedDestroys)
-        if (s.kind == kind && s.accountId == accountId) s,
-    ]) {
-      if (!await _trackDestroy(sc)) ok = false;
-    }
+    if (_hasUnconfirmedDestroy(kind, accountId)) ok = false;
     return ok;
   }
 
@@ -283,11 +320,29 @@ abstract final class AccountProfileStoreBridge {
       _scopes.remove(_scopeKey(sc.kind, sc.accountId));
       if (!await _trackDestroy(sc)) ok = false;
     }
-    for (final sc in [for (final s in _pendingDestroys.keys) if (s.channel == channel) s]) {
-      if (!await _pendingDestroys[sc]!) ok = false;
+    final retried = <AccountWebViewScope>{};
+    for (var round = 0; round < 8; round++) {
+      final pending = [
+        for (final s in _pendingDestroys.keys)
+          if (s.channel == channel) s,
+      ];
+      final failed = [
+        for (final s in _failedDestroys)
+          if (s.channel == channel && !retried.contains(s)) s,
+      ];
+      if (pending.isEmpty && failed.isEmpty) break;
+      for (final sc in pending) {
+        final fut = _pendingDestroys[sc];
+        if (fut != null && !await fut) ok = false;
+      }
+      for (final sc in failed) {
+        retried.add(sc);
+        if (!await _trackDestroy(sc)) ok = false;
+      }
     }
-    for (final sc in [for (final s in _failedDestroys) if (s.channel == channel) s]) {
-      if (!await _trackDestroy(sc)) ok = false;
+    if (_pendingDestroys.keys.any((s) => s.channel == channel) ||
+        _failedDestroys.any((s) => s.channel == channel)) {
+      ok = false;
     }
     return ok;
   }
@@ -300,9 +355,23 @@ abstract final class AccountProfileStoreBridge {
   /// 登录面 PlatformView 类型(与原生 LOGIN_VIEW_TYPE 一致)。
   static const loginViewType = 'dsh/account_login_webview';
 
+  /// MULTI_PROFILE 支持态缓存:isSupported 实测为 false 后整
+  /// 功能关闭(D-9),create/loginViewParams 不再产出可加载面;
+  /// 未实测(null)不预判,原生侧仍硬查。
+  static bool? _supportedCache;
+
   /// 登录面导航白名单:描述符认证域(authHosts,与 cookie 域分开);
-  /// 无描述符为空(拒绝加载)。
-  static List<String> allowedHostsFor(AccountRecord account) => descriptorForAccount(account)?.authHosts ?? const [];
+  /// 门关/custom origin 未 opt-in/gemini/无描述符为空(拒绝加载),
+  /// 不在门外泄漏含 IdP 的白名单供他用。
+  static List<String> allowedHostsFor(AccountRecord account) {
+    if (account.channel == AccountChannel.gemini ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      return const [];
+    }
+    return descriptorForAccount(account)?.authHosts ?? const [];
+  }
 
   static void _requireValidIds(AccountRecord account) {
     if (!isValidAccountId(account.id) || !isValidAccountId(account.profileId)) {
@@ -313,6 +382,9 @@ abstract final class AccountProfileStoreBridge {
   /// 登录面创建参数;门关/gemini/无描述符直接抛,不产出可加载参数。
   static Map<String, Object?> loginViewParams(AccountRecord account) {
     _requireValidIds(account);
+    if (_supportedCache == false) {
+      throw StateError('MULTI_PROFILE_UNSUPPORTED');
+    }
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
@@ -332,11 +404,18 @@ abstract final class AccountProfileStoreBridge {
     };
   }
 
-  static Future<bool> isSupported() async => await _channel.invokeMethod<bool>('isSupported') ?? false;
+  static Future<bool> isSupported() async {
+    final ok = await _channel.invokeMethod<bool>('isSupported') ?? false;
+    _supportedCache = ok;
+    return ok;
+  }
 
   /// 建 profile 并绑定账号:门开+非 gemini+描述符域下发原生。
   static Future<void> create(AccountRecord account) async {
     _requireValidIds(account);
+    if (_supportedCache == false) {
+      throw StateError('MULTI_PROFILE_UNSUPPORTED');
+    }
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     if (account.channel == AccountChannel.gemini) throw StateError('GEMINI_AUTOMATION_BLOCKED');
@@ -344,6 +423,7 @@ abstract final class AccountProfileStoreBridge {
     if (descriptor == null || descriptor.cookieDomains.isEmpty) {
       throw StateError('CHANNEL_NO_COOKIE_DESCRIPTOR');
     }
+    final epoch0 = AccountChannelGate.epoch;
     final ok = await _channel.invokeMethod<bool>('createProfile', {
       'profileId': account.profileId,
       'accountId': account.id,
@@ -351,6 +431,14 @@ abstract final class AccountProfileStoreBridge {
       'domains': descriptor.cookieDomains,
     });
     if (ok != true) throw StateError('PROFILE_CREATE_FAILED');
+    // 创建在途门翻转:绑定可能已落盘(幂等,不盲删既有 profile),
+    // 但旧代际创建结果不供登录面继续,调用方须重开流程。
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(account.channel) ||
+        (account.channel == AccountChannel.custom &&
+            !AccountChannelGate.allowsCustomOrigin(account.customSiteOrigin))) {
+      throw StateError('PROFILE_CREATE_GATE_FLIPPED');
+    }
   }
 
   /// 删除须带账号绑定核实(原生侧);关门状态下也必须能清理,故不查门。
@@ -367,12 +455,20 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
-    return (await _channel.invokeListMethod<String>('listProfiles', {
+    final epoch0 = AccountChannelGate.epoch;
+    final result = (await _channel.invokeListMethod<String>('listProfiles', {
           'profileId': account.profileId,
           'accountId': account.id,
           'channel': account.channel.name,
         })) ??
-        const [];
+        const <String>[];
+    // 列表在途门翻转:旧代际结果不供数。
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(account.channel)) {
+      throw StateError('PROFILE_LIST_GATE_FLIPPED');
+    }
+    // 只回本账号 profileId,不透传原生可能多回的他人 profile 名。
+    return result.where((p) => p == account.profileId).toList();
   }
 
   /// 删除核实三态:bound=绑定存在,absent=确不存在,
@@ -393,7 +489,27 @@ abstract final class AccountProfileStoreBridge {
 
   /// 门开+账号渠道匹配+URL 域在描述符白名单内时,原生捕获 cookie
   /// 加密落盘,只回掩码;vault 存标记不存原始 cookie。
+  static final _capturesInFlight = <String>{};
+
   static Future<String> captureCookieToVault({
+    required AccountRecord account,
+    required String url,
+    required AccountVault vault,
+    AccountStore? store,
+  }) async {
+    // 同账号并发捕获互斥:两路标记/回滚互删会串代际证据。
+    if (!_capturesInFlight.add(account.id)) {
+      throw StateError('COOKIE_CAPTURE_IN_FLIGHT');
+    }
+    try {
+      return await _captureCookieToVaultInner(
+          account: account, url: url, vault: vault, store: store);
+    } finally {
+      _capturesInFlight.remove(account.id);
+    }
+  }
+
+  static Future<String> _captureCookieToVaultInner({
     required AccountRecord account,
     required String url,
     required AccountVault vault,
@@ -448,6 +564,7 @@ abstract final class AccountProfileStoreBridge {
         account.cooldownUntilMs <= nowMs &&
         account.quotaUsedPercent != null &&
         !account.quotaStale(nowMs) &&
+        AntiBanPolicy.validQuotaSource(account) &&
         account.quotaUsedPercent! < 100;
     if (account.busyUntilMs > nowMs || (!loginCapture && !refreshCapture)) {
       throw StateError('COOKIE_CAPTURE_BLOCKED');
@@ -468,7 +585,13 @@ abstract final class AccountProfileStoreBridge {
     final originOk = account.channel == AccountChannel.custom
         ? urlOrigin == account.customSiteOrigin
         : uri != null && (!uri.hasPort || uri.port == 443);
+    // URL 畸形变体:反斜杠/空白/控制字符在 Dart 与原生/WebView
+    // 解析可能分叉,一律拒绝;下发原生只用规范 origin URL,
+    // 路径/query/fragment 不参与 cookie 捕获域结算。
+    final urlMalformed = url.contains('\\') ||
+        url.runes.any((r) => r <= 0x20 || r == 0x7F);
     if (uri == null ||
+        urlMalformed ||
         uri.scheme != 'https' ||
         uri.userInfo.isNotEmpty ||
         !originOk ||
@@ -478,15 +601,32 @@ abstract final class AccountProfileStoreBridge {
     requireCaptureEpoch();
     final mask = await _channel.invokeMethod<String>('captureCookies', {'gateEpoch': epoch0,
       'profileId': account.profileId,
-      'url': url,
+      'url': '$urlOrigin/',
       'channel': account.channel.name,
       'accountId': account.id,
     });
     // 捕获在途门翻转/origin 撤销:掩码不落标记,不复活已撤销面。
     requireCaptureEpoch();
-    // H2:非空掩码才算捕获成功;空 cookie 不写标记、不置认证。
-    if (mask == null || mask.isEmpty) {
+    // H2:掩码须为原生 ****+last4 形态;空白/超长/疑似原始
+    // cookie 一律不写标记、不置认证(防真值进 vault 标记)。
+    if (mask == null ||
+        !RegExp(r'^\*\*\*\*[^\s]{0,4}$').hasMatch(mask)) {
       throw StateError('COOKIE_CAPTURE_EMPTY:未捕获到登录 cookie,请完成登录后再确认');
+    }
+    // 捕获在途账号状态变化(启用/忙碌/authEpoch/绑定)复查:
+    // 入口新鲜快照不得覆盖在途停号/发送状态写标记。
+    if (store != null) {
+      final fresh = (await store.list()).where((a) => a.id == account.id).firstOrNull;
+      if (fresh == null ||
+          fresh.channel != account.channel ||
+          fresh.profileId != account.profileId ||
+          fresh.authEpoch != account.authEpoch ||
+          fresh.enabled != account.enabled ||
+          fresh.busyUntilMs > DateTime.now().millisecondsSinceEpoch) {
+        throw StateError('COOKIE_CAPTURE_STATE_CHANGED');
+      }
+      account = fresh;
+      requireCaptureEpoch();
     }
     if (await exists(account) != ProfileExistence.bound) {
       throw StateError('COOKIE_CAPTURE_BINDING_LOST');
@@ -611,14 +751,35 @@ abstract final class AccountProfileStoreBridge {
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.muse);
     ChannelFlow.requireVerifiedSend(account);
-    final r = await _channel.invokeMapMethod<String, Object?>('museSend', {'gateEpoch': _gateEpoch,
+    // UA 注入防线:原生对 CRLF/超长 UA 是静默丢弃(指纹与登录面
+    // 不一致反增风控),Dart 先拒发;CRLF/控制/非 ASCII/首尾
+    // 空白/纯空白 UA 一律 PRE 拒绝,不下发原生请求头。
+    final ua = account.userAgent;
+    if (prompt.trim().isEmpty ||
+        prompt.length > 65536 ||
+        nodeId.isEmpty ||
+        nodeId.length > 128 ||
+        nodeId.runes.any((r) => r < 0x21 || r > 0x7E) ||
+        (ua != null &&
+            ua.isNotEmpty &&
+            (ua.length > 512 ||
+                ua != ua.trim() ||
+                ua.runes.any((r) => r < 0x20 || r == 0x7F || r > 0x7E)))) {
+      throw StateError('PRE_MUSE_REQUEST_REJECTED');
+    }
+    final epoch0 = _gateEpoch;
+    final r = await _channel.invokeMapMethod<String, Object?>('museSend', {'gateEpoch': epoch0,
       'profileId': account.profileId,
       'accountId': account.id,
       'channel': 'muse',
       'prompt': prompt,
       'nodeId': nodeId,
-      'userAgent': account.userAgent,
+      'userAgent': (ua == null || ua.isEmpty) ? null : ua,
     });
+    if (AccountChannelGate.epoch != epoch0 ||
+        !AccountChannelGate.allows(AccountChannel.muse)) {
+      throw StateError('POST_MUSE_GATE_FLIPPED_UNKNOWN');
+    }
     if (r == null) throw StateError('POST_MUSE_NATIVE_NO_RESPONSE');
     final rawLines = r['lines'];
     if (rawLines is! List || rawLines.any((e) => e is! String)) {

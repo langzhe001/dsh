@@ -53,6 +53,14 @@ abstract final class MemberExecutorRegistry {
   }) {
     final executor = _executors[_key(id, kind)];
     if (executor == null) throw StateError('EXECUTOR_NOT_REGISTERED:$id');
+    // 账号渠道派发必须带渠道:省略渠道不得绕同渠道兄账号互斥;
+    // 非账号成员不得携带账号预留/渠道占位冒充账号派发。
+    if (kind == MemberKind.accountChannel && channel == null) {
+      throw StateError('DISPATCH_CHANNEL_REQUIRED:$id');
+    }
+    if (kind != MemberKind.accountChannel && (reservation != null || channel != null)) {
+      throw StateError('DISPATCH_RESERVATION_KIND_MISMATCH:$id');
+    }
     if (reservation != null && reservation.accountId != id) {
       throw StateError('RESERVATION_ACCOUNT_MISMATCH');
     }

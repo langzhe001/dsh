@@ -66,7 +66,14 @@ final class AccountVault {
         throw StateError('VAULT_KEY_PERSIST_FAILED');
       }
     }
-    return SecretKey(base64Decode(encoded));
+    final List<int> keyBytes;
+    try {
+      keyBytes = base64Decode(encoded);
+    } catch (_) {
+      throw StateError('VAULT_KEY_INVALID');
+    }
+    if (keyBytes.length != 32) throw StateError('VAULT_KEY_INVALID');
+    return SecretKey(keyBytes);
   }
 
   Future<Map<String, String>> _records() async {
@@ -78,13 +85,25 @@ final class AccountVault {
       throw const FormatException('VAULT_RECORDS_CORRUPT');
     }
     final records = decoded.cast<String, String>();
+    // 键形态全校验:非旧键/非 [id,kind] JSON 的畸形键可能是
+    // 凭据残留,整库 fail-closed 抛错,删除不得报假已清。
+    for (final key in records.keys) {
+      if (key.contains('\u0000')) continue; // 旧键下方迁移校验
+      Object? d;
+      try { d = jsonDecode(key); } catch (_) { d = null; }
+      if (d is! List || d.length != 2 ||
+          d[0] is! String || d[1] is! String ||
+          !isValidAccountId(d[0] as String) || !isValidAccountId(d[1] as String)) {
+        throw const FormatException('VAULT_RECORDS_CORRUPT');
+      }
+    }
     // 旧键迁移:2.6.5 前 recordId='$id\u0000$kind',不迁移旧密文
     // 不可见、删除报已清而凭据永久残留。迁移后回读核实才供数。
     var migrated = false;
     for (final key in records.keys.toList()) {
       if (!key.contains('\u0000')) continue;
       final parts = key.split('\u0000');
-      if (parts.length != 2 || parts.any((x) => x.isEmpty)) {
+      if (parts.length != 2 || parts.any((x) => !isValidAccountId(x))) {
         throw const FormatException('VAULT_RECORDS_CORRUPT');
       }
       final newKey = _recordId(parts[0], parts[1]);
@@ -103,7 +122,9 @@ final class AccountVault {
   }
 
   Future<void> _saveRecords(Map<String, String> records) async {
-    if (!await (await _prefs).setString(_recordsKey, jsonEncode(records))) {
+    final prefs = await _prefs;
+    final encoded = jsonEncode(records);
+    if (!await prefs.setString(_recordsKey, encoded) || prefs.getString(_recordsKey) != encoded) {
       throw StateError('VAULT_PERSIST_FAILED');
     }
   }
@@ -190,6 +211,9 @@ final class AccountVault {
     return before - records.length;
   }
 
-  /// 对外掩码只露 last-4。
-  static String mask(String secret) => secret.length <= 4 ? '****' : '****${secret.substring(secret.length - 4)}';
+  /// 对外掩码只露 last-4(按 rune 计,不切代理对)。
+  static String mask(String secret) {
+    final runes = secret.runes.toList();
+    return runes.length <= 4 ? '****' : '****${String.fromCharCodes(runes.sublist(runes.length - 4))}';
+  }
 }

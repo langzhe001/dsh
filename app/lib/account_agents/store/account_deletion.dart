@@ -85,6 +85,10 @@ final class AccountDeletionService {
     final dir = Directory('${root.path}/$accountId');
     // 规范包含:解析符号链接后父目录必须恰为媒体根,防 .. / 链接逃逸
     // 递归删除到根外。根不存在时按词法规范路径判定。
+    // 账号目录本身是符号链接(指向兄账号目录等)一律拒绝递归删。
+    if (await FileSystemEntity.type(dir.path, followLinks: false) == FileSystemEntityType.link) {
+      throw ArgumentError('MEDIA_PATH_ESCAPE');
+    }
     final rootPath = await root.exists() ? await root.resolveSymbolicLinks() : root.absolute.path;
     final dirPath = await dir.exists() ? await dir.resolveSymbolicLinks() : dir.absolute.path;
     if (!dirPath.startsWith('$rootPath/') || dirPath.substring(rootPath.length + 1).contains('/')) {
@@ -151,6 +155,14 @@ final class AccountDeletionService {
       return _receipt(input.id, false, false, 0, false, mediaStatus, false, errors);
     }
     final account = stored;
+    // 在飞守卫:预留/额度抓取/发送相位在飞时不删,防发送途中
+    // 清 vault/profile 后捕获标记复活成孤儿凭据。
+    if (AntiBanPolicy.isReserved(account.id, DateTime.now().millisecondsSinceEpoch) ||
+        AntiBanPolicy.isQuotaBusy(account.id) ||
+        AntiBanPolicy.hasSendPhaseFor(account.id)) {
+      errors.add('in_flight:reservation_or_quota_or_send_phase');
+      return _receipt(account.id, false, false, 0, false, mediaStatus, false, errors);
+    }
     // 1) 先停用并落盘,防删除途中被派活;失败即中止。
     try {
       await _store.disableForDeletion(account);
@@ -236,6 +248,19 @@ final class AccountDeletionService {
       }
     }
 
+    // 终局复核:元数据删除后 vault 又出现残留(并发捕获复活)
+    // 回执不得报完整。
+    if (vaultCleared) {
+      try {
+        if (await _vault.hasAny(account.id)) {
+          vaultCleared = false;
+          errors.add('vault:residual_after_record_removal');
+        }
+      } catch (e) {
+        vaultCleared = false;
+        errors.add('vault:final_verify:$e');
+      }
+    }
     return _receipt(
       account.id,
       disabled,

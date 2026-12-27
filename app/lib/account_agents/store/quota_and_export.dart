@@ -109,12 +109,13 @@ abstract final class EncryptedExport {
   static const _consentSeqKey = 'account_agents.export.d7_opt_in.seq';
   static Future<bool> exportConsent() async {
     final p = await SharedPreferences.getInstance();
-    return p.getBool(_consentKey) == true;
+    return p.get(_consentKey) == true; // 类型损坏按未同意
   }
 
   static Future<void> setExportConsent(bool enabled) async {
     final p = await SharedPreferences.getInstance();
-    final seq = (p.getInt(_consentSeqKey) ?? 0) + 1;
+    final seqRaw = p.get(_consentSeqKey);
+    final seq = (seqRaw is int ? seqRaw : 0) + 1;
     if (!await p.setBool(_consentKey, enabled) ||
         !await p.setInt(_consentSeqKey, seq) ||
         p.getBool(_consentKey) != enabled) {
@@ -125,8 +126,9 @@ abstract final class EncryptedExport {
   /// 返回同意代际;导出/预览结束复查代际未变(撤销 TOCTOU)。
   static Future<int> _requireConsent() async {
     final p = await SharedPreferences.getInstance();
-    if (p.getBool(_consentKey) != true) throw StateError('EXPORT_D7_NOT_ENABLED');
-    return p.getInt(_consentSeqKey) ?? 0;
+    if (p.get(_consentKey) != true) throw StateError('EXPORT_D7_NOT_ENABLED');
+    final seqRaw = p.get(_consentSeqKey);
+    return seqRaw is int ? seqRaw : 0;
   }
 
   static Future<void> _recheckConsent(int seq) async {
@@ -158,20 +160,23 @@ abstract final class EncryptedExport {
         throw ArgumentError('EXPORT_CUSTOM_SITE_INVALID');
       }
     }
-    // exportable 绑定落盘记录:伪造账号不得导出。
+    // exportable 绑定落盘记录:伪造账号不得导出,导出值以落盘
+    // 记录为准(同 id/profile 伪造 label/站点不得进导出包)。
     final stored = {for (final a in await AccountStore().list()) a.id: a};
+    final bound = <AccountRecord>[];
     for (final a in accounts) {
       final st = stored[a.id];
       if (st == null || st.channel != a.channel || st.profileId != a.profileId) {
         throw StateError('EXPORT_ACCOUNT_NOT_BOUND');
       }
+      bound.add(st);
     }
     final random = Random.secure();
     final salt = List<int>.generate(32, (_) => random.nextInt(256));
     final saltB64 = base64Encode(salt);
     final plain = jsonEncode({
       'schema': 'account-agents-export',
-      'accounts': [for (final a in accounts) _allowlisted(a)],
+      'accounts': [for (final a in bound) _allowlisted(a)],
     });
     final box = await _aes.encrypt(
       utf8.encode(plain),
@@ -245,6 +250,7 @@ abstract final class EncryptedExport {
           label is! String ||
           label.isEmpty ||
           label.length > _maxFieldChars ||
+          label.contains('\u0000') ||
           channelName is! String) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
@@ -253,13 +259,21 @@ abstract final class EncryptedExport {
       }
       final channel = AccountChannel.values.where((c) => c.name == channelName).firstOrNull;
       if (channel == null) throw const FormatException('EXPORT_CHANNEL_UNKNOWN');
-      if ((e['timezone'] != null && (e['timezone'] is! String || (e['timezone'] as String).length > 64)) ||
+      if ((e['timezone'] != null &&
+              (e['timezone'] is! String ||
+                  (e['timezone'] as String).length > 64 ||
+                  (e['timezone'] as String).contains('\u0000'))) ||
           (e['userAgent'] != null &&
-              (e['userAgent'] is! String || (e['userAgent'] as String).length > _maxFieldChars)) ||
+              (e['userAgent'] is! String ||
+                  (e['userAgent'] as String).length > _maxFieldChars ||
+                  (e['userAgent'] as String).contains('\u0000'))) ||
           channelName.length > 32) {
         throw const FormatException('EXPORT_SCHEMA_INVALID');
       }
       final customOrigin = e['customSiteOrigin'];
+      if (customOrigin != null && customOrigin is! String) {
+        throw const FormatException('EXPORT_CUSTOM_SITE_INVALID');
+      }
       if (channel == AccountChannel.custom
           ? !AccountStore.validCustomOrigin(customOrigin as String?)
           : customOrigin != null) {

@@ -28,17 +28,28 @@ abstract final class QuotaFetch {
   static bool supports(AccountChannel channel) =>
       channel == AccountChannel.cue || channel == AccountChannel.xiaodou;
 
+  /// 数值字段:缺失/null 跳别名;存在但畸形(bool/列表/非有限/
+  /// 百分号/全角/乱逗号字符串数字)回 NaN 哨兵,调用方一律按
+  /// 未知处理,不得跳到别名字段或默认值冒充已知额度。
   static double? _num(Map<String, dynamic> v, List<String> keys) {
     for (final k in keys) {
+      if (!v.containsKey(k) || v[k] == null) continue;
       final x = v[k];
-      if (x is num) return x.toDouble();
+      if (x is num) return x.isFinite ? x.toDouble() : double.nan;
       if (x is String) {
-        final n = double.tryParse(x.trim().replaceAll(',', ''));
-        if (n != null) return n;
+        final t = x.trim();
+        if (t.contains(',') && !RegExp(r'^-?\d{1,3}(,\d{3})+(\.\d+)?$').hasMatch(t)) {
+          return double.nan;
+        }
+        final n = double.tryParse(t.replaceAll(',', ''));
+        return (n != null && n.isFinite) ? n : double.nan;
       }
+      return double.nan;
     }
     return null;
   }
+
+  static bool _truthy(Object? v) => v == true || v == 1 || v == 'true';
 
   static Map<String, dynamic> _map(Object? v) => v is Map ? v.cast<String, dynamic>() : const {};
 
@@ -53,7 +64,8 @@ abstract final class QuotaFetch {
     if (left == null || !left.isFinite) return null;
     if (left <= 0) return 100;
     final total = _num(fq, ['totalQuota', 'total_quota', 'maxQuota', 'max_quota']);
-    if (total != null && total > 0 && left <= total) {
+    if (total != null) {
+      if (!total.isFinite || total <= 0 || left > total) return null;
       return (((total - left) / total) * 100).round().clamp(0, 100);
     }
     return AntiBanPolicy.quotaWarnPercent;
@@ -62,12 +74,14 @@ abstract final class QuotaFetch {
   static int? parseCueUsedPercent(Map<String, dynamic> payload) {
     final credits = _map(payload['credits']);
     if (credits.isEmpty) return _freeQuotaUsedPercent(payload);
-    final capDaily = _num(credits, ['maxRefreshCredits', 'max_refresh_credits']) ?? 0;
+    final capRaw = _num(credits, ['maxRefreshCredits', 'max_refresh_credits']);
+    if (capRaw != null && (!capRaw.isFinite || capRaw < 0)) return null;
+    final capDaily = capRaw ?? 0;
     if (capDaily > 0) {
       final remRaw = _num(credits, ['refreshCredits', 'refresh_credits']);
       // 换算守卫:剩余缺失/为负/超过上限=口径不明,返回未知
       // 不冒充已用 0%(假额度会放行撞风控)。
-      if (remRaw == null || remRaw < 0 || remRaw > capDaily) return null;
+      if (remRaw == null || !remRaw.isFinite || remRaw < 0 || remRaw > capDaily) return null;
       return (((capDaily - remRaw) / capDaily) * 100).round().clamp(0, 100);
     }
     final periodic = _num(credits, [
@@ -77,6 +91,7 @@ abstract final class QuotaFetch {
       'pro_monthly_credits',
     ]);
     final total = _num(credits, ['totalCredits', 'total_credits']);
+    if ((periodic != null && !periodic.isFinite) || (total != null && !total.isFinite)) return null;
     if (periodic != null && periodic > 0 && total != null) {
       if (total < 0 || total > periodic) return null;
       return (((periodic - total) / periodic) * 100).round().clamp(0, 100);
@@ -91,8 +106,9 @@ abstract final class QuotaFetch {
     final data = _map(payload['data']);
     if (data.isEmpty) return null;
     final remaining = _num(data, ['quota_remaining_amount']);
-    final windowExhausted = _map(data['window_limit_section'])['usage_exhausted'] == true;
-    final incentiveExhausted = _map(data['incentive_quota_section'])['usage_exhausted'] == true;
+    if (remaining != null && !remaining.isFinite) return null;
+    final windowExhausted = _truthy(_map(data['window_limit_section'])['usage_exhausted']);
+    final incentiveExhausted = _truthy(_map(data['incentive_quota_section'])['usage_exhausted']);
     if (remaining == 0 && (windowExhausted || incentiveExhausted)) return 100;
     final usage = data['quota_blance_usage'] ?? data['quota_balance_usage'];
     if (usage is List && usage.isNotEmpty) {
@@ -107,10 +123,11 @@ abstract final class QuotaFetch {
         if (t == null || u == null || !t.isFinite || !u.isFinite || t < 0 || u < 0) return null;
         totalSum += t;
         usedSum += u;
-        final title = (m['title'] as String?)?.trim() ?? '';
-        final cat = (m['category'] as num?)?.toInt() ?? 0;
+        final title = m['title'] is String ? (m['title'] as String).trim() : '';
+        final catRaw = _num(m, ['category']);
+        final cat = (catRaw != null && catRaw.isFinite) ? catRaw.toInt() : 0;
         if (primaryPct == null && (title == '套餐' || cat == 1)) {
-          final rawPct = (m['used_percent'] as num?)?.toDouble();
+          final rawPct = _num(m, ['used_percent']);
           primaryPct = (rawPct == null || !rawPct.isFinite || rawPct < 0 || rawPct > 100)
               ? null
               : rawPct.toInt();
@@ -126,6 +143,7 @@ abstract final class QuotaFetch {
   }
 
   static int? parseUsedPercent(AccountChannel channel, String json) {
+    if (json.length > 1024 * 1024) return null; // 巨型响应不解析
     final v = jsonDecode(json);
     if (v is! Map) return null;
     final payload = v.cast<String, dynamic>();
@@ -148,7 +166,8 @@ abstract final class QuotaFetch {
     int? nowMs,
   }) {
     // 占位快照含全部排除字段:快照不符不 join 第一路结果绕排除。
-    final snap = '${account.channel.name}|${account.authSource.name}|${account.hasProxy}'
+    final snap = '${account.channel.name}|${account.profileId}|${account.customSiteOrigin}'
+        '|${account.authSource.name}|${account.hasProxy}'
         '|${account.authenticated}|${account.needsAuth}|${account.enabled}'
         '|${account.authCookieExact}|${account.riskAcknowledgedMs > 0}';
     final running = _inFlight[account.id];
@@ -247,8 +266,12 @@ abstract final class QuotaFetch {
       throw StateError('账号冷却/隔离中,额度抓取停抓不撞风控');
     }
     final last = _lastFetchMs[stored.id] ?? 0;
-    if (last > 0 && now >= last && now - last < minFetchIntervalMs) {
-      if (stored.quotaStale(now)) { await _clearQuota(store, stored, now); return null; }
+    if (last > 0 && (now < last || now - last < minFetchIntervalMs)) {
+      // 时钟回拨同样不重抓;缓存过期/source 不符不供数并清。
+      if (stored.quotaStale(now) || !AntiBanPolicy.validQuotaSource(stored)) {
+        await _clearQuota(store, stored, now);
+        return null;
+      }
       return stored.quotaUsedPercent;
     }
     if (AccountChannelGate.epoch != epoch0) {
@@ -297,6 +320,7 @@ abstract final class QuotaFetch {
     // 不得解析成 null 静默放行下轮发送。
     ChannelErrorKind? bodyKind;
     try {
+      if (json.length > 1024 * 1024) throw const FormatException('QUOTA_BODY_TOO_LARGE');
       final v = jsonDecode(json);
       if (v is Map) {
         final payload = v.cast<String, dynamic>();

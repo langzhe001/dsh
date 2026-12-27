@@ -155,6 +155,16 @@ DomSendException mapDomNativeError(String code, String message, {String partialT
       t.contains('REWRITE') ||
       t.contains('REPLAC') ||
       t.contains('SHOWN') ||
+      // 计一次变体:双计/多段合并/稳定轮重计/基线重认领一律
+      // 协议停(不用 COUNT 子串,ACCOUNT 码不误伤)。
+      t.contains('DOUBLE') ||
+      t.contains('TWICE') ||
+      t.contains('RECOUNT') ||
+      t.contains('COUNTED') ||
+      t.contains('SEGMENT') ||
+      t.contains('MULTIPART') ||
+      t.contains('MULTI_PART') ||
+      t.contains('RECLAIM') ||
       t.contains('RATIO'))) {
     // 遮挡采样(pointer-events:none 子/clip 裁剪)判未 shown、
     // 基线 shown 窗相同文本、超时宽限墙面:协议停号带部分
@@ -211,7 +221,7 @@ abstract final class DomSender {
     // 基线身份防冒充:新鲜收集的最后一条若与 prompt 原文相同,
     // 是用户气泡回声/历史条目冒充 assistant,不认作回复。
     String normEcho(String x) {
-      var t = x.replaceAll(RegExp(r'[\u200b\u200c\u200d\ufeff]'), '').trim();
+      var t = ChannelFlow.foldConfusables(x).trim();
       t = t.replaceAll(RegExp(r'^(?:>\s*)+'), '');
       t = t.replaceFirst(
           RegExp(r'^(?:user|human|you said|prompt|用户|提问|问题)\s*[:：]\s*',
@@ -240,19 +250,57 @@ abstract final class DomSender {
           kind: ChannelErrorKind.protocolChanged,
           partialText: trimmed);
     }
+    // 计一次:同一回复被多段/稳定轮重复计数拼接(整段精确
+    // 重复两遍/多段全同)是收集产物不是回复,协议停带 partial
+    // 不冒充完整;段长门槛防短句合法重复(好的好的)误杀。
+    bool duplicatedSegments() {
+      bool segOk(String seg) => seg.trim().length >= 16 && seg.trim().split('').toSet().length >= 8;
+      final paras = trimmed
+          .split(RegExp(r'\n\s*\n'))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (paras.length >= 2 &&
+          segOk(paras.first) &&
+          paras.every((e) => e == paras.first)) {
+        return true;
+      }
+      final lines = trimmed
+          .split('\n')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      if (lines.length == 2 && segOk(lines.first) && lines[0] == lines[1]) {
+        return true;
+      }
+      if (trimmed.length.isEven && trimmed.length >= 32 && segOk(trimmed.substring(0, trimmed.length ~/ 2))) {
+        final half = trimmed.length ~/ 2;
+        if (trimmed.substring(0, half) == trimmed.substring(half)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    if (duplicatedSegments()) {
+      throw DomSendException('DOM 同一回复重复计数拼接(已提交,不重发)',
+          outcome: TurnOutcome.submitted,
+          kind: ChannelErrorKind.protocolChanged,
+          partialText: trimmed);
+    }
     // 验证码/游客墙文本:整段短文本是墙面文案(小验证码/纯文本
     // 挑战/游客上限墙)按 captcha/auth 停号,不当回复成功;
     // 长回复正文谈及验证码/登录不误杀。超时/墙宽限下墙面常
     // 拼在基线 shown 窗文本头/尾:长文本只扫头尾窗的强祈使
     // 墙面短语,正文中段谈及不误杀。
     if (trimmed.length >= 300) {
-      final head = trimmed.substring(0, 300).toLowerCase();
-      final tail = trimmed.substring(trimmed.length - 300).toLowerCase();
+      final head = ChannelFlow.foldConfusables(trimmed.substring(0, 300)).toLowerCase();
+      final tail = ChannelFlow.foldConfusables(trimmed.substring(trimmed.length - 300)).toLowerCase();
       bool wallIn(List<String> phrases) =>
           phrases.any((p) => head.contains(p) || tail.contains(p));
       // 强组合任意位置停:长墙填充把 ray/error/waf 嵌中段
       // 不靠头尾窗漏过;单一谈及词不触发组合。
-      final lowAll = trimmed.toLowerCase();
+      final lowAll = ChannelFlow.foldConfusables(trimmed).toLowerCase();
       if ((lowAll.contains('cloudflare') &&
               (lowAll.contains('ray id') ||
                   lowAll.contains('attention required') ||
@@ -353,7 +401,7 @@ abstract final class DomSender {
       }
     }
     if (trimmed.length < 300) {
-      final low = trimmed.toLowerCase();
+      final low = ChannelFlow.foldConfusables(trimmed).toLowerCase();
       if (low.contains('complete the captcha') ||
           low.contains('complete captcha') ||
           low.contains('captcha verification') ||

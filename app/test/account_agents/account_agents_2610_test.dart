@@ -160,12 +160,12 @@ void main() {
     SharedPreferences.setMockInitialValues({
       'account_agents.accounts.v1':
           '[{"id":"u1","channel":"futureChan","label":"u","profileId":"p-u","proxyUrl":"http://u:p@h:1","createdMs":0},'
-          '{"id":"a","channel":"muse","label":"a","profileId":"p-a","enabled":false,"createdMs":0}]',
+          '{"id":"a2610del","channel":"muse","label":"a","profileId":"p-a2610del","enabled":false,"createdMs":0}]',
     });
     final prefs = await SharedPreferences.getInstance();
     final store = AccountStore(prefs: prefs);
     final listed = await store.list();
-    expect(listed.map((a) => a.id), ['a']);
+    expect(listed.map((a) => a.id), ['a2610del']);
     expect(prefs.getString('account_agents.accounts.v1'), isNot(contains('proxyUrl')));
     final vault = AccountVault(prefs: prefs);
     final svc = AccountDeletionService(

@@ -196,7 +196,7 @@ class AccountRecord {
     label: j['label'] as String,
     profileId: j['profileId'] as String,
     // 旧版明文 proxyUrl 不进内存记录;迁移由 AccountStore.list 先行处理。
-    hasProxy: j['hasProxy'] as bool? ?? ((j['proxyUrl'] as String?)?.isNotEmpty ?? false),
+    hasProxy: j['hasProxy'] as bool? ?? (j['proxyUrl'] is String && (j['proxyUrl'] as String).isNotEmpty),
     timezone: j['timezone'] as String?,
     userAgent: j['userAgent'] as String?,
     customSiteOrigin: j['customSiteOrigin'] as String?,
@@ -209,7 +209,7 @@ class AccountRecord {
     authCookieExact: j['authCookieExact'] == true && j['authSource'] == 'verified',
     needsAuth: j['needsAuth'] as bool? ?? false,
     busyUntilMs: j['busyUntilMs'] as int? ?? 0,
-    quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] as num?)?.toInt() ?? (j['quotaPercent'] as num?)?.toInt()),
+    quotaUsedPercent: _clampQuota((j['quotaUsedPercent'] is num ? (j['quotaUsedPercent'] as num).toInt() : null) ?? (j['quotaPercent'] is num ? (j['quotaPercent'] as num).toInt() : null)),
     quotaUpdatedMs: j['quotaUpdatedMs'] is int ? j['quotaUpdatedMs'] as int : 0,
     // 落盘缺失 source 不得伪造合法来源:标 missing 判无效停发。
     quotaSource: j['quotaUsedPercent'] == null
@@ -257,6 +257,79 @@ final class AccountStore {
     return _list();
   });
 
+
+  static const _schemaKeys = {
+    'id', 'channel', 'label', 'profileId', 'hasProxy', 'timezone',
+    'userAgent', 'customSiteOrigin', 'enabled', 'authenticated',
+    'authSource', 'authCookieExact', 'needsAuth', 'busyUntilMs',
+    'quotaUsedPercent', 'quotaPercent', 'quotaUpdatedMs', 'quotaSource',
+    'cooldownUntilMs', 'lastUsedMs', 'riskAcknowledgedMs', 'authEpoch',
+    'createdMs', 'proxyUrl',
+  };
+
+  /// 秘密字段识别(归一化键名:大小写/下划线/连字符变体同判,
+  /// 嵌套 Map/List 递归):隔离/未知条目重存前一律抹除。
+  static bool _isSecretKey(String k, {bool top = true}) {
+    if (top && _schemaKeys.contains(k)) return false;
+    final n = k.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    return n.contains('token') || n.contains('secret') ||
+        n.contains('password') || n.contains('passwd') || n.contains('passcode') ||
+        n.contains('cookie') || n.contains('authorization') ||
+        n.contains('credential') || n.contains('apikey') ||
+        n.contains('proxy') || n.contains('privatekey') ||
+        n.contains('session') || n.contains('bearer') ||
+        n == 'key' || n == 'auth' || n == 'pwd' || n == 'otp' || n == 'pin' || n == 'cvv';
+  }
+
+  static Object? _stripSecrets(Object? v, {bool top = true}) => switch (v) {
+        Map m => {
+            for (final e in m.entries)
+              if (!_isSecretKey('${e.key}', top: top)) '${e.key}': _stripSecrets(e.value, top: false),
+          },
+        List l => [for (final e in l) _stripSecrets(e, top: false)],
+        _ => v,
+      };
+
+  /// 已知合法条目判定(单源):畸形类型/负数时间戳/未知 authSource/
+  /// 非整数额度一律隔离不供数,不砖整店、不降级冒充。
+  static bool _knownEntry(Map<String, dynamic> e) {
+    bool validId(Object? v) => v is String && isValidAccountId(v);
+    bool optStr(String k, int max) => e[k] == null || (e[k] is String && (e[k] as String).length <= max);
+    bool optBool(String k) => e[k] == null || e[k] is bool;
+    bool optNonNegInt(String k) => e[k] == null || (e[k] is int && (e[k] as int) >= 0);
+    bool optQuota(String k) =>
+        e[k] == null || (e[k] is num && (e[k] as num).isFinite && (e[k] as num) == (e[k] as num).truncate());
+    final channel = AccountChannel.values.where((c) => c.name == e['channel']).firstOrNull;
+    return channel != null &&
+        validId(e['id']) &&
+        validId(e['profileId']) &&
+        e['label'] is String &&
+        (e['label'] as String).length <= 512 &&
+        optStr('timezone', 64) &&
+        optStr('userAgent', 512) &&
+        optBool('hasProxy') &&
+        optBool('enabled') &&
+        optBool('authenticated') &&
+        optBool('needsAuth') &&
+        optBool('authCookieExact') &&
+        (e['proxyUrl'] == null || e['proxyUrl'] is String) &&
+        (e['authSource'] == null ||
+            (e['authSource'] is String && AuthSource.values.any((x) => x.name == e['authSource']))) &&
+        optNonNegInt('busyUntilMs') &&
+        optNonNegInt('quotaUpdatedMs') &&
+        optStr('quotaSource', 16) &&
+        optNonNegInt('cooldownUntilMs') &&
+        optNonNegInt('lastUsedMs') &&
+        optNonNegInt('riskAcknowledgedMs') &&
+        optNonNegInt('authEpoch') &&
+        optNonNegInt('createdMs') &&
+        optQuota('quotaUsedPercent') &&
+        optQuota('quotaPercent') &&
+        (channel == AccountChannel.custom
+            ? (e['customSiteOrigin'] is String && validCustomOrigin(e['customSiteOrigin'] as String))
+            : e['customSiteOrigin'] == null);
+  }
+
   Future<List<AccountRecord>> _list() async {
     final prefs = await _prefs;
     final raw = prefs.getString(_key);
@@ -273,36 +346,10 @@ final class AccountStore {
       entries.add(e.cast<String, dynamic>());
     }
     bool validId(Object? v) => v is String && isValidAccountId(v);
-    bool known(Map<String, dynamic> e) {
-      bool optStr(String k, int max) => e[k] == null || (e[k] is String && (e[k] as String).length <= max);
-      bool optBool(String k) => e[k] == null || e[k] is bool;
-      bool optInt(String k) => e[k] == null || e[k] is int;
-      final channel = AccountChannel.values.where((c) => c.name == e['channel']).firstOrNull;
-      return channel != null &&
-          validId(e['id']) &&
-          validId(e['profileId']) &&
-          e['label'] is String &&
-          (e['label'] as String).length <= 512 &&
-          optStr('timezone', 64) &&
-          optStr('userAgent', 512) &&
-          optBool('hasProxy') &&
-          optBool('enabled') &&
-          optBool('authenticated') &&
-          optBool('needsAuth') &&
-          optBool('authCookieExact') &&
-          optInt('busyUntilMs') &&
-          optInt('quotaUpdatedMs') &&
-          optStr('quotaSource', 16) &&
-          optInt('cooldownUntilMs') &&
-          optInt('lastUsedMs') &&
-          optInt('riskAcknowledgedMs') &&
-          optInt('authEpoch') &&
-          optInt('createdMs') &&
-          (e['quotaUsedPercent'] == null || e['quotaUsedPercent'] is num) &&
-          (channel == AccountChannel.custom
-              ? validCustomOrigin(e['customSiteOrigin'] as String?)
-              : e['customSiteOrigin'] == null);
-    }
+    bool known(Map<String, dynamic> e) => _knownEntry(e);
+    // 隔离判定以入场形态为准:畸形 proxyUrl 被迁移抹除后
+    // 条目不得变合法复活供数。
+    final knownBefore = {for (final e in entries) if (known(e)) e};
 
     // 隔离项进全部碰撞检查:未知/畸形条目的 id/profile 与已知碰撞也拒绝。
     final ids = [
@@ -318,9 +365,18 @@ final class AccountStore {
     }
     // 迁移只校验已知合法条目;未知/畸形条目的明文代理直接抹除不进 vault。
     var migrated = sanitized;
+    // schema 外秘密字段(access_token/ProxyUrl/嵌套 refreshToken 等)
+    // 在供数前抹除并落盘,不等下次保存才清。
+    for (var i = 0; i < entries.length; i++) {
+      final stripped = _stripSecrets(entries[i]) as Map<String, Object?>;
+      if (jsonEncode(stripped) != jsonEncode(entries[i])) {
+        entries[i] = stripped.cast<String, dynamic>();
+        migrated = true;
+      }
+    }
     for (final e in entries) {
       if (!e.containsKey('proxyUrl')) continue;
-      final legacy = e['proxyUrl'] as String?;
+      final legacy = e['proxyUrl'] is String ? e['proxyUrl'] as String : null;
       if (known(e) && legacy != null && legacy.isNotEmpty) {
         final existing = await _vault.get(e['id'] as String, proxyKind);
         if (existing != null && existing.isNotEmpty) {
@@ -343,7 +399,7 @@ final class AccountStore {
     if (migrated) await _saveRaw(prefs, entries);
     return [
       for (final e in entries)
-        if (known(e)) AccountRecord.fromJson(e),
+        if (knownBefore.contains(e)) AccountRecord.fromJson(e),
     ];
   }
 
@@ -361,15 +417,16 @@ final class AccountStore {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
+          final savedIds = {for (final a in all) a.id};
           for (final e in decoded) {
             if (e is! Map) continue;
             final m = e.cast<String, dynamic>();
-            if (!AccountChannel.values.any((c) => c.name == m['channel'])) {
-              // 隔离项重存前抹秘密字段,防明文代理原样落盘。
-              m.removeWhere(
-                (k, _) => const {'proxyUrl', 'cookie', 'token', 'password', 'secret', 'apiKey'}.contains(k),
-              );
-              unknown.add(m);
+            // 未知渠道/畸形隔离项保留不静默删除(与保存集 id 碰撞
+            // 的除外),重存前递归抹秘密字段变体。
+            if (!_knownEntry(m) && !savedIds.contains(m['id'])) {
+              final stripped = (_stripSecrets(m) as Map<String, Object?>).cast<String, dynamic>();
+              stripped.remove('proxyUrl');
+              unknown.add(stripped);
             }
           }
         }
@@ -416,9 +473,16 @@ final class AccountStore {
   Future<AccountRecord> _upsert(AccountRecord record, {bool trustedTransition = false}) async {
     if (!isValidAccountId(record.id) ||
         !isValidAccountId(record.profileId) ||
+        record.label.isEmpty ||
         record.label.length > 512 ||
+        record.label.contains('\u0000') ||
         (record.timezone?.length ?? 0) > 64 ||
+        (record.timezone?.contains('\u0000') ?? false) ||
         (record.userAgent?.length ?? 0) > 512 ||
+        (record.userAgent?.contains('\u0000') ?? false) ||
+        (record.proxyUrl?.length ?? 0) > 4096 ||
+        (record.proxyUrl?.contains('\u0000') ?? false) ||
+        record.createdMs < 0 ||
         (record.channel == AccountChannel.custom
             ? !validCustomOrigin(record.customSiteOrigin)
             : record.customSiteOrigin != null)) {
@@ -446,6 +510,11 @@ final class AccountStore {
               record.authenticated ||
               record.authSource != AuthSource.none ||
               record.riskAcknowledgedMs > 0)) {
+        throw StateError('ACCOUNT_TRANSITION_GUARD');
+      }
+      // enabled 翻转只能走 setEnabled 生产者(门/custom origin 全查),
+      // 通用 upsert 不得绕门启用或静默停用。
+      if (old != null && record.enabled != old.enabled) {
         throw StateError('ACCOUNT_TRANSITION_GUARD');
       }
       if (old != null &&
@@ -689,6 +758,7 @@ final class AccountStore {
     int busyMs = 660000,
     required String reservationToken,
   }) => _serialized(() async {
+    if (busyMs <= 0 || busyMs > 3600000) throw StateError('MARK_USED_BUSY_INVALID');
     _requireNotDeleting(record.id);
     final stored = await _bound(record);
     // 忙所有权:须持本账号预留 token,任意调用方不得占忙。
@@ -829,6 +899,7 @@ final class AccountStore {
   /// 落地时 epoch 已变则拒绝,旧捕获不得复活 verified。
   Future<void> writeCaptureMarker(AccountRecord record, String marker, int expectedEpoch) =>
       _serialized(() async {
+        _requireNotDeleting(record.id);
         final stored = await _bound(record);
         if (stored.authEpoch != expectedEpoch) throw StateError('CAPTURE_MARKER_EPOCH_STALE');
         final d = descriptorForAccount(stored);
@@ -953,6 +1024,14 @@ final class AccountStore {
       if (!isValidAccountId(r.id) || !isValidAccountId(r.profileId)) {
         throw StateError('IMPORT_ID_INVALID');
       }
+      if (_deleting.containsKey(r.id)) throw StateError('ACCOUNT_DELETION_IN_PROGRESS');
+      if (r.label.isEmpty || r.label.length > 512 || r.label.contains('\u0000') ||
+          (r.timezone?.length ?? 0) > 64 || (r.timezone?.contains('\u0000') ?? false) ||
+          (r.userAgent?.length ?? 0) > 512 || (r.userAgent?.contains('\u0000') ?? false) ||
+          (r.proxyUrl != null && r.proxyUrl!.isNotEmpty) ||
+          r.authEpoch != 0 || r.createdMs < 0) {
+        throw StateError('IMPORT_FIELD_INVALID');
+      }
       if (!ids.add(r.id) || !profiles.add(r.profileId)) throw StateError('IMPORT_COLLISION');
       if (r.channel == AccountChannel.custom ? !validCustomOrigin(r.customSiteOrigin) : r.customSiteOrigin != null) {
         throw StateError('IMPORT_CUSTOM_SITE_INVALID');
@@ -965,6 +1044,9 @@ final class AccountStore {
 
   /// 删除停用生产者(删除互斥内唯一允许的写)。
   Future<AccountRecord> disableForDeletion(AccountRecord record) => _serialized(() async {
+    // 仅删除服务持许可期间可为:外部调用清 busy+停用再重启用
+    // 不得绕单账号并发。
+    if (!_deleting.containsKey(record.id)) throw StateError('DISABLE_REQUIRES_DELETION_SERVICE');
     final stored = await _bound(record);
     return _upsert(
       stored.copyWith(enabled: false, busyUntilMs: 0, proxyUrl: null, hasProxy: stored.hasProxy),

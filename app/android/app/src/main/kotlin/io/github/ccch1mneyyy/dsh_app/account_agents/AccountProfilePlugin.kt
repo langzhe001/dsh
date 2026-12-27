@@ -203,7 +203,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
             h.endsWith(".internal") || h.endsWith(".lan") || h.endsWith(".home") ||
             h.endsWith(".corp") || h.endsWith(".invalid") || h.endsWith(".test") ||
-            h.endsWith(".home.arpa") || h.endsWith(".onion") || h.endsWith(".alt") || h.contains("xn--")
+            h.endsWith(".home.arpa") || h.endsWith(".onion") || h.endsWith(".alt")
         ) return true
         val labels = h.split(".")
         // 数字/八进制/十六进制标签全组=IP 伪装(含 127.1、0177.0.0.1)
@@ -296,7 +296,10 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             if (bound == null && cookie == null) "absent" else "unboundOrMismatch",
                         )
                         "deleteProfile" -> {
-                            if (bound != null && bound.accountId != accountId) {
+                            if (bound == null && cookie != null) {
+                                // 无绑定 cookie 残留不得盲删(账号无从核实)。
+                                result.error("PROFILE_UNBOUND_DELETE_REJECTED", name, null)
+                            } else if (bound != null && bound.accountId != accountId) {
                                 result.error("PROFILE_BINDING_MISMATCH", bound.channel, null)
                             } else {
                                 val ok = bindings().edit().remove(name).commit() &&
@@ -343,7 +346,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val bound = decodeBinding(bindings().getString(name, null))
                             if (bound != null) {
                                 if (bound != want) return result.error("PROFILE_BINDING_MISMATCH", bound.channel, null)
-                                if (store.getProfile(name) == null) store.getOrCreateProfile(name)
+                                if (store.getProfile(name) == null) {
+                                    // profile 已消失重建:旧 cookie 残留一并清,
+                                    // 不让已删 profile 的会话凭绑定复活。
+                                    if (!cookieVault().edit().remove(name).commit() ||
+                                        cookieVault().getString(name, null) != null) {
+                                        return result.error("DELETE_COMMIT_VERIFY_FAILED", name, null)
+                                    }
+                                    store.getOrCreateProfile(name)
+                                }
                                 return result.success(true)
                             }
                             // 收养拒绝:profile 已存在但无绑定,可能是他人残留 cookie。
@@ -367,7 +378,8 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             if (!validId(name) || !validId(accountId)) return result.error("BAD_ARG", null, null)
                             val bound = decodeBinding(bindings().getString(name, null))
                             // 删除门控:有绑定须账号一致;无绑定且 profile 存在拒绝盲删。
-                            if (bound == null && store.getProfile(name) != null) {
+                            if (bound == null && (store.getProfile(name) != null ||
+                                    cookieVault().getString(name, null) != null)) {
                                 return result.error("PROFILE_UNBOUND_DELETE_REJECTED", name, null)
                             }
                             if (bound != null && bound.accountId != accountId) {
@@ -462,13 +474,19 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 } catch (e: Exception) {
                                     return result.error("PRE_GATE_CLOSED", channel, null)
                                 }
+                                val previousCookie = cookieVault().getString(name, null)
                                 val mask = storeCookieEncrypted(name, cookieHeader(cookie))
                                 try {
                                     requireGate(false, captureGate)
                                 } catch (e: Exception) {
-                                    // 落盘后门翻转:回滚 vault,不留已撤销
-                                    // 代际捕获的 cookie。
-                                    cookieVault().edit().remove(name).commit()
+                                    // 落盘后门翻转:只回滚本次值,恢复此前
+                                    // 有效 cookie,不连带删除旧会话。
+                                    val edit = cookieVault().edit()
+                                    if (previousCookie == null) edit.remove(name)
+                                    else edit.putString(name, previousCookie)
+                                    if (!edit.commit()) {
+                                        cookieVault().edit().remove(name).commit()
+                                    }
                                     return result.error("PRE_GATE_CLOSED", channel, null)
                                 }
                                 result.success(mask)
@@ -1295,6 +1313,87 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (body.length > 4 * 1024 * 1024) return "PRE_${prefix}_PROTOCOL"
         // denied/expired 不良性(权限拒/会话过期须停);loading/ack 良性。
         val benign = setOf("ok","success","successful","succeeded","active","assigned","pending","running","processing","generating","thinking","streaming","in progress","queued","waiting","waiting approval","waiting for approval","created","initialized","not started","completed","complete","done","finished","finish","ended","stopped","ready","idle","none","null","true","1","0","200","201","202","204","open","closed","resolved","approved","dismissed","cancelled","canceled","terminated","aborted","authenticated","enabled","available","provisioning","starting","waking","creating","accepted","sent","delivered","read","archived","loading","loaded","ack","acknowledged","heartbeat","connected","connecting","reconnecting","syncing","fetching","typing","received","seen","unread","draft","online","normal","default","alive","ping","pong","subscribed","trial","")
+        // 混淆折叠(与 Dart foldConfusables 同表):全角 ASCII、
+        // 零宽/格式字符、同形字(西里尔/希腊)、带音标拉丁、
+        // HTML 实体、字面 \uXXXX/\xXX、'+' 归一普通 ASCII,
+        // ｃａｐｔｃｈａ/cap[ZW]tcha/cаptcha/&#99;aptcha/
+        // \u0063aptcha 不绕停号词表。中文不动。
+        val homoglyphs = mapOf(
+            0x0430 to "a", 0x0435 to "e", 0x043E to "o", 0x0440 to "p",
+            0x0441 to "c", 0x0445 to "x", 0x0443 to "y", 0x0456 to "i",
+            0x0458 to "j", 0x0455 to "s", 0x04BB to "h", 0x0501 to "d",
+            0x0410 to "A", 0x0412 to "B", 0x0415 to "E", 0x041A to "K",
+            0x041C to "M", 0x041D to "H", 0x041E to "O", 0x0420 to "P",
+            0x0421 to "C", 0x0422 to "T", 0x0425 to "X", 0x0406 to "I",
+            0x0408 to "J", 0x0405 to "S", 0x03B1 to "a", 0x03BF to "o",
+            0x03C1 to "p", 0x03B5 to "e", 0x03C4 to "t", 0x03C5 to "u",
+            0x03C7 to "x", 0x03B9 to "i", 0x03BA to "k", 0x03BD to "v",
+            0x0391 to "A", 0x0392 to "B", 0x0395 to "E", 0x0397 to "H",
+            0x0399 to "I", 0x039A to "K", 0x039C to "M", 0x039D to "N",
+            0x039F to "O", 0x03A1 to "P", 0x03A4 to "T", 0x03A7 to "X",
+            0x0396 to "Z", 0x00E0 to "a", 0x00E1 to "a", 0x00E2 to "a",
+            0x00E3 to "a", 0x00E4 to "a", 0x00E5 to "a", 0x00E8 to "e",
+            0x00E9 to "e", 0x00EA to "e", 0x00EB to "e", 0x00EC to "i",
+            0x00ED to "i", 0x00EE to "i", 0x00EF to "i", 0x00F2 to "o",
+            0x00F3 to "o", 0x00F4 to "o", 0x00F5 to "o", 0x00F6 to "o",
+            0x00F8 to "o", 0x00F9 to "u", 0x00FA to "u", 0x00FB to "u",
+            0x00FC to "u", 0x00FD to "y", 0x00FF to "y", 0x00F1 to "n",
+            0x00E7 to "c", 0x0111 to "d", 0x0142 to "l", 0x0131 to "i",
+            0x017F to "s", 0x00DF to "ss", 0x00E6 to "ae", 0x0153 to "oe",
+            0x00C0 to "A", 0x00C1 to "A", 0x00C4 to "A", 0x00C8 to "E",
+            0x00C9 to "E", 0x00CC to "I", 0x00CD to "I", 0x00D2 to "O",
+            0x00D3 to "O", 0x00D6 to "O", 0x00D9 to "U", 0x00DA to "U",
+            0x00DC to "U", 0x00D1 to "N", 0x00C7 to "C",
+        )
+        fun foldConfusables(input: String): String {
+            var t = input
+            for (round in 0 until 2) {
+                if (!t.contains('&')) break
+                val next = t
+                    .replace(Regex("&#(\\d{1,7});")) { m ->
+                        val n = m.groupValues[1].toIntOrNull()
+                        if (n != null && n > 0 && n < 0x110000) {
+                            String(Character.toChars(n))
+                        } else m.value
+                    }
+                    .replace(Regex("&#[xX]([0-9a-fA-F]{1,6});")) { m ->
+                        val n = m.groupValues[1].toIntOrNull(16)
+                        if (n != null && n > 0 && n < 0x110000) {
+                            String(Character.toChars(n))
+                        } else m.value
+                    }
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&nbsp;", " ")
+                    .replace("&amp;", "&")
+                if (next == t) break
+                t = next
+            }
+            if (t.contains('\\')) {
+                t = t
+                    .replace(Regex("\\\\u([0-9a-fA-F]{4})")) { m ->
+                        m.groupValues[1].toInt(16).toChar().toString()
+                    }
+                    .replace(Regex("\\\\x([0-9a-fA-F]{2})")) { m ->
+                        m.groupValues[1].toInt(16).toChar().toString()
+                    }
+            }
+            val out = StringBuilder(t.length)
+            for (c in t) {
+                val r = c.code
+                when {
+                    r in 0x200B..0x200F || r in 0x202A..0x202E ||
+                        r in 0x2060..0x2064 || r == 0xFEFF ||
+                        r == 0x00AD || r == 0x180E || r == 0x061C -> {}
+                    r in 0xFF01..0xFF5E -> out.append((r - 0xFEE0).toChar())
+                    r == 0x3000 || r == 0x2B -> out.append(' ')
+                    else -> out.append(homoglyphs[r] ?: c.toString())
+                }
+            }
+            return out.toString()
+        }
         // norm 单遍归一:camelCase 拆词(captchaSolvedFailed ->
         // captcha solved failed、quotaDone -> quota done、
         // cfRay -> cf ray),下划线/连字符/空白折叠为单空格。
@@ -1303,11 +1402,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 巨串归一头尾帽:键名/标量归一拷贝有界,头尾停号
             // 词不漏;全文扫描调用方显式传大 cap(已限 256K)。
             val full = v.toString()
-            val raw = if (full.length > cap) {
+            val capped = if (full.length > cap) {
                 full.take(cap / 2) + " " + full.takeLast(cap / 2)
             } else {
                 full
             }
+            // camelSplit/normBenign 接入混淆折叠(与 Dart 同表)。
+            val raw = foldConfusables(capped)
             val sb = StringBuilder(raw.length + 8)
             var prev: Char? = null
             for (i in raw.indices) {
@@ -1447,6 +1548,122 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             if (!decodedAny) return null
             return bytes.toString(Charsets.UTF_8.name())
         }
+        // percent 多轮解码(与 Dart 同表):双重/三重编码
+        // %2563aptcha 同判,每轮严格变短至多 3 轮;巨串头尾帽。
+        fun percentDecodeLoose(input: String): String {
+            var t = input
+            if (t.length > 65536) {
+                t = t.take(32768) + " " + t.takeLast(32768)
+            }
+            for (i in 0 until 3) {
+                val d = percentDecode(t) ?: break
+                if (d == t) break
+                t = d
+            }
+            return t
+        }
+        // 结构键规范化(与 Dart canonKey 同表):percent 多轮+
+        // 混淆折叠+camel 拆词+分隔符归一,STATUS/error-code/
+        // err.code/ｃｏｄｅ/%63ode/co[ZW]de 与 code 同判。
+        fun canonKey(key: String): String {
+            val folded = foldConfusables(percentDecodeLoose(key))
+            val sb = StringBuilder(folded.length + 4)
+            var prev: Char? = null
+            for (i in folded.indices) {
+                val c = folded[i]
+                val next = folded.getOrNull(i + 1)
+                if (prev != null && c.isUpperCase() &&
+                    (prev.isLowerCase() || prev.isDigit() ||
+                        (prev.isUpperCase() && next != null && next.isLowerCase()))
+                ) sb.append(' ')
+                sb.append(c.lowercaseChar())
+                prev = c
+            }
+            return sb.toString()
+                .replace(Regex("[\\s\\-./\\\\:;|]+"), "_")
+                .replace(Regex("_+"), "_")
+                .trim('_')
+        }
+        // 键规范化视图(与 Dart canonMap 同表):无变化原样;
+        // 碰撞键(code:429+CODE:200)合并列表双判,良性值
+        // 不覆盖停号值。
+        fun canonMap(v: org.json.JSONObject): org.json.JSONObject {
+            var changed = false
+            val probe = v.keys()
+            while (probe.hasNext()) {
+                val k = probe.next()
+                if (canonKey(k) != k) { changed = true; break }
+            }
+            if (!changed) return v
+            val out = org.json.JSONObject()
+            val keys = v.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val ck = canonKey(k)
+                val child = v.opt(k)
+                if (!out.has(ck)) {
+                    out.put(ck, child ?: org.json.JSONObject.NULL)
+                } else {
+                    val old = out.opt(ck)
+                    val merged = org.json.JSONArray()
+                    if (old is org.json.JSONArray) {
+                        for (i in 0 until old.length()) merged.put(old.opt(i))
+                    } else {
+                        merged.put(old ?: org.json.JSONObject.NULL)
+                    }
+                    merged.put(child ?: org.json.JSONObject.NULL)
+                    out.put(ck, merged)
+                }
+            }
+            return out
+        }
+        // base64/base64url/hex 重编码令牌解码(与 Dart
+        // _decodedTokenHint 同门):严格 UTF-8 可打印且内层
+        // JSON 形/令牌形/中文才认;普通英文词误解码回 null,
+        // 良性 ok/done 内层由调用方良性门放行不误停。
+        fun decodedTokenText(tr: String): String? {
+            if (tr.length < 4 || tr.length > 65536) return null
+            fun strictUtf8(bytes: ByteArray): String? = try {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            } catch (_: Exception) { null }
+            val isHex = tr.length >= 8 && tr.length % 2 == 0 &&
+                Regex("^[0-9a-fA-F]+$").matches(tr) &&
+                Regex("[a-fA-F]").containsMatchIn(tr)
+            val decoded: String = if (isHex) {
+                val bytes = ByteArray(tr.length / 2) { i ->
+                    tr.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                }
+                strictUtf8(bytes) ?: return null
+            } else if ((tr.contains('=') || tr.length >= 8) &&
+                tr.length % 4 != 1 &&
+                Regex("^[A-Za-z0-9+/=_-]+$").matches(tr)
+            ) {
+                var normB64 = tr.replace('-', '+').replace('_', '/')
+                while (normB64.length % 4 != 0) normB64 += "="
+                val bytes = try {
+                    java.util.Base64.getDecoder().decode(normB64)
+                } catch (_: Exception) { return null }
+                strictUtf8(bytes) ?: return null
+            } else {
+                return null
+            }
+            val inner = decoded.trim()
+            if (inner.isEmpty() || inner == tr) return null
+            if (inner.any { c ->
+                    (c.code < 0x20 && c !in setOf('\t', '\n', '\r')) ||
+                        c.code == 0xFFFD
+                }
+            ) return null
+            val jsonShape = inner.startsWith("{") || inner.startsWith("[")
+            if (!jsonShape &&
+                !Regex("^[A-Za-z0-9_.\\- :/]+$").matches(inner) &&
+                !Regex("^[\\u4e00-\\u9fff]+$").matches(inner)
+            ) return null
+            return inner
+        }
         // 弱 WAF 全文分块扫描与 Dart 同表:中长 body 弱 WAF
         // 嵌中段/跨头尾界形不靠头尾截断放行,分块重叠防跨界。
         fun weakWafScan(text: String): Boolean {
@@ -1459,7 +1676,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             var start = 0
             while (start < text.length) {
                 val end = minOf(text.length, start + 16384 + 256)
-                val low = norm(text.substring(start, end), Int.MAX_VALUE)
+                val low = norm(percentDecodeLoose(text.substring(start, end)), Int.MAX_VALUE)
                 if (phrases.any { low.contains(it) } ||
                     Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
                     (low.contains("cloudflare") &&
@@ -1517,6 +1734,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             if (depth > 12 || !spend()) return true
             return when (v) {
                 is org.json.JSONObject -> {
+                    // innerMessage 键规范化:MESSAGE/error-msg/
+                    // 全角/percent 键与 message 同判。
+                    val v = canonMap(v)
                     val keys = v.keys()
                     var bad = false
                     while (keys.hasNext() && !bad) {
@@ -1555,7 +1775,21 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (!spendText(x.toString())) return false
                     val pctType = percentDecode(x.toString().trim())
                     if (pctType != null) return typePure(pctType, depth + 1)
-                    val raw = x.toString().trim()
+                    // base64/hex type 令牌按内层判,良性 ok 不误停。
+                    val tokenType = decodedTokenText(x.toString().trim())
+                    if (tokenType != null) {
+                        val parsedToken: Any? = try {
+                            when {
+                                tokenType.startsWith("{") ->
+                                    org.json.JSONObject(tokenType)
+                                tokenType.startsWith("[") ->
+                                    org.json.JSONArray(tokenType)
+                                else -> tokenType
+                            }
+                        } catch (_: Exception) { tokenType }
+                        return typePure(parsedToken, depth + 1)
+                    }
+                    val raw = foldConfusables(x.toString().trim())
                     val dv = raw.toDoubleOrNull()
                     if (dv != null) benignNumber(dv)
                     else {
@@ -1613,6 +1847,21 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     if (pctSuccess != null) {
                         return successBenignPure(pctSuccess, depth + 1)
                     }
+                    // base64/hex success 令牌按内层判:
+                    // success:'b2s='(ok) 良性不误停,captcha 内层停。
+                    val tokenSuccess = decodedTokenText(v.toString().trim())
+                    if (tokenSuccess != null) {
+                        val parsedToken: Any? = try {
+                            when {
+                                tokenSuccess.startsWith("{") ->
+                                    org.json.JSONObject(tokenSuccess)
+                                tokenSuccess.startsWith("[") ->
+                                    org.json.JSONArray(tokenSuccess)
+                                else -> tokenSuccess
+                            }
+                        } catch (_: Exception) { tokenSuccess }
+                        return successBenignPure(parsedToken, depth + 1)
+                    }
                     val t = norm(v)
                     val d = t.toDoubleOrNull()
                     if (d != null && d == Math.floor(d)) d == 1.0 || (d >= 200.0 && d < 300.0)
@@ -1634,6 +1883,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         } else benignValue(child, depth + 1)
                     }
                 is org.json.JSONObject -> {
+                    val v = canonMap(v)
                     val codeKeysPure = setOf(
                         "code", "error_code", "errorCode", "err_code", "ret_code",
                         "retcode", "errno", "status_code", "statusCode", "http_status",
@@ -1699,6 +1949,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             val wrapperKeys = listOf("error", "errors", "data", "result", "payload", "response", "body", "detail", "details", "cause", "credits", "freeQuota", "free_quota", "err", "exception", "error_info", "errorInfo", "error_detail", "errorDetail", "fault", "failure", "problem", "meta", "items", "list", "value", "records", "info", "extra", "nested", "inner")
             val errorishKeys = setOf("error", "errors", "cause", "err", "exception", "error_info", "errorInfo", "error_detail", "errorDetail", "fault", "failure", "problem")
             val codeKeys = listOf("code", "error_code", "errorCode", "err_code", "ret_code", "retcode", "errno", "status_code", "statusCode", "http_status", "http_code", "status", "state", "result_code", "resultCode", "biz_code", "sub_code", "return_code", "resp_code", "response_code", "errmsg", "error_message", "errorMessage", "error_description", "error_msg", "errorMsg", "err_msg", "errMsg")
+            // 重编码/标量提示函数变量预声明:typeErr/add 前引
+            // 调用,定义在 add 之后赋值。
+            var reencodedHint: (Any?) -> String? = { null }
+            var scalarHintFn: (Any?) -> String? = { null }
+            var decodedTokenHint: (String) -> String? = { null }
             fun typeErr(x: Any?, d: Int = 0): Boolean {
                 if (d > 12 || !spend()) return true
                 if (x == null || x == org.json.JSONObject.NULL || x == false) return false
@@ -1709,6 +1964,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     return false
                 }
                 if (x is org.json.JSONObject) {
+                    val x = canonMap(x)
                     if (x.length() == 0) return false
                     return listOf("code", "error_code", "errorCode", "err_code", "errno", "status_code", "statusCode", "result_code", "resultCode", "biz_code", "sub_code", "return_code", "resp_code", "response_code")
                         .any { x.has(it) && !benignValue(x.opt(it), d + 1) } ||
@@ -1724,9 +1980,13 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     return !benignNumber(dv)
                 }
                 if (!spendText(x.toString().take(4096))) return true
+                // 重编码 type 按内层判(type:'{"captcha":true}'/
+                // base64 令牌),与 Dart typeErr 同表。
+                val reTypeErr = reencodedHint(x)
+                if (reTypeErr != null) return reTypeErr.isNotEmpty()
                 val pctTypeErr = percentDecode(x.toString().trim())
                 if (pctTypeErr != null) return typeErr(pctTypeErr, d + 1)
-                val raw = x.toString().trim()
+                val raw = foldConfusables(x.toString().trim())
                 val dv = raw.toDoubleOrNull()
                 if (dv != null) {
                     if (dv != Math.floor(dv)) return true
@@ -1753,10 +2013,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 按内层结构同判(良性已解决不误停、内层验证码/
             // WAF 不绕过);回 ""=已解析良性,null=非重编码。
             // 每层按全文扣预算,嵌套层数受预算封顶不栈溢。
-            var reencodedHint: (Any?) -> String? = { null }
-            // unknownScalarHint 定义在 add 之后,预声明函数变量
-            // 供 add 标量 percent 路径调用(局部函数不可前引)。
-            var scalarHintFn: (Any?) -> String? = { null }
             // msgOnly 第二遍:已有结构错误时才收 message 类字段定类;
             // 同级错误证据(siblingErr)第一遍即放行 message 扫描。
             fun add(v: Any?, errCtx: Boolean, depth: Int, statusField: Boolean = false, msgOnly: Boolean = false, typeField: Boolean = false) {
@@ -1774,7 +2030,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             if (!typeErr(v, depth)) return
                             // 非整数数值/数字串只判协议,不冒充 429 定类。
-                            val dv = (v as? Number)?.toDouble() ?: v.toString().trim().toDoubleOrNull()
+                            val dv = (v as? Number)?.toDouble() ?: foldConfusables(percentDecodeLoose(v.toString().trim())).trim().toDoubleOrNull()
                             if (dv != null && dv != Math.floor(dv)) { mark("protocol numeric"); return }
                             add(v, true, depth + 1); return
                         }
@@ -1783,6 +2039,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 when (v) {
                     null, org.json.JSONObject.NULL -> {}
                     is org.json.JSONObject -> {
+                        // 结构字段分发/siblingErr/message 补收键
+                        // 规范化:变体键与 snake 同分发,碰撞双判。
+                        val v = canonMap(v)
                         // 同级错误证据使 message/detail 进错误上下文;
                         // error_detail:null 良性不触发(与 Dart 同表)。
                         val siblingErr = errCtx ||
@@ -1823,7 +2082,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             for (k in listOf("kind", "category")) {
                                 if (!v.has(k)) continue
                                 val kv = v.opt(k)
-                                val kvNum = (kv as? Number)?.toDouble() ?: kv?.toString()?.trim()?.toDoubleOrNull()
+                                val kvNum = (kv as? Number)?.toDouble() ?: kv?.toString()?.trim()?.let { foldConfusables(percentDecodeLoose(it)).trim().toDoubleOrNull() }
                                 if (!typeErr(kv, depth) && (benignValue(kv, depth) || kvNum == null)) continue
                                 add(kv, true, depth + 1, typeField = true)
                             }
@@ -1879,11 +2138,15 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         if (!b) {
                             // 非整数数值/数字串(code:429.5)只判协议,
                             // 不经 429 子串冒充限流定类(与 Dart 同表)。
-                            val dv = (v as? Number)?.toDouble() ?: norm(v.toString().take(64)).toDoubleOrNull()
+                            val dv = (v as? Number)?.toDouble() ?: foldConfusables(
+                                percentDecodeLoose(v.toString().trim().take(64)),
+                            ).trim().toDoubleOrNull()
                             mark(
                                 when {
                                     budget < 0 -> "protocol budget"
                                     dv != null && dv != Math.floor(dv) -> "protocol numeric"
+                                    // percent/全角数字码按明文码定类。
+                                    dv != null -> dv.toLong().toString()
                                     else -> norm(v.toString().take(4096))
                                 },
                             )
@@ -1908,6 +2171,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         }
                     }
                     is org.json.JSONObject -> {
+                        val v = canonMap(v)
                         if (v.length() == 0) { mark("success empty"); false }
                         else if (successBenignPure(v, depth)) true
                         else {
@@ -1920,6 +2184,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 if (d > 12 || !spend()) return
                                 when (x) {
                                     is org.json.JSONObject -> {
+                                        val x = canonMap(x)
                                         val keys = x.keys()
                                         while (keys.hasNext()) {
                                             val k = keys.next()
@@ -1958,12 +2223,14 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         else {
                             // 非整数数值不冒充具体码定类;预算耗尽
                             // 标量判协议,不拿残余文本冒充定类。
-                            val dv = (v as? Number)?.toDouble() ?:
-                                norm(v.toString().take(64)).toDoubleOrNull()
+                            val dv = (v as? Number)?.toDouble() ?: foldConfusables(
+                                percentDecodeLoose(v.toString().trim().take(64)),
+                            ).trim().toDoubleOrNull()
                             mark(
                                 when {
                                     budget < 0 -> "protocol budget"
                                     dv != null && dv != Math.floor(dv) -> "protocol numeric"
+                                    dv != null -> dv.toLong().toString()
                                     else -> norm(v.toString().take(4096))
                                 },
                             )
@@ -1990,11 +2257,12 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 预算,条目封顶防巨表。
             val reencodedCache = mutableMapOf<String, String?>()
             val scalarHintCache = mutableMapOf<String, String?>()
+            var unknownScalarHintUncachedFn: (String) -> String? = { null }
             fun unknownScalarHint(v: Any?): String? {
                 if (v !is String) return null
                 if (!spendText(v)) return "protocol budget"
                 if (scalarHintCache.containsKey(v)) return scalarHintCache[v]
-                val result = unknownScalarHintUncached(v)
+                val result = unknownScalarHintUncachedFn(v)
                 if (scalarHintCache.size < 2048 && v.length <= 262144) {
                     scalarHintCache[v] = result
                 }
@@ -2056,13 +2324,90 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     else -> null
                 }
             }
+            unknownScalarHintUncachedFn = { unknownScalarHintUncached(it) }
+            // base64/base64url/hex 令牌内层提示(与 Dart
+            // _decodedTokenHint 同表):JSON 内层走 reencodedHint,
+            // 标量走 unknownScalarHint,良性 ok/done 回 "" 不误停,
+            // 其余按 classify 等价词表定类,无停号词回 null。
+            decodedTokenHint = { tr ->
+                val inner = decodedTokenText(tr)
+                if (inner == null) {
+                    null
+                } else if (inner.startsWith("{") || inner.startsWith("[")) {
+                    reencodedHint(inner)
+                } else {
+                    val scalar = unknownScalarHint(inner)
+                    if (scalar != null) {
+                        scalar
+                    } else {
+                        val t = norm(inner)
+                        when {
+                            t in benign ||
+                                (negatedResolvedHint(t) == null &&
+                                    exactResolvedSubjectHint(t) != null) -> ""
+                            t.contains("account disabled") ||
+                                t.contains("banned") ||
+                                t.contains("deactivated") ||
+                                inner.contains("封禁") -> "banned"
+                            t.contains("captcha") ||
+                                t.contains("verification failed") ||
+                                t.contains("human not verified") ||
+                                t.contains("verify you are human") ||
+                                t.contains("need verify") ||
+                                t.contains("verification required") ||
+                                t.contains("human verification") ||
+                                inner.contains("验证码") ||
+                                inner.contains("人机验证") -> "captcha"
+                            t.contains("rate limit") ||
+                                t.contains("too many requests") ||
+                                inner.contains("限流") -> "rate limit"
+                            t.contains("just a moment") ||
+                                t.contains("attention required") ||
+                                t.contains("request blocked") ||
+                                t.contains("security check") ||
+                                t.contains("suspended") ||
+                                t.contains("risk") ||
+                                inner.contains("风控") ||
+                                inner.contains("安全验证") -> "risk control"
+                            t == "quota" || t.contains("quota exceeded") ||
+                                t.contains("insufficient quota") ||
+                                t.contains("quota exhausted") ||
+                                inner.contains("额度不足") ||
+                                inner.contains("额度已用尽") -> "quota exceeded"
+                            t.contains("unauthorized") ||
+                                t.contains("session expired") ||
+                                t.contains("login required") ||
+                                t.contains("needs auth") ||
+                                t.contains("sign in required") ||
+                                t.contains("forbidden") ||
+                                inner.contains("未登录") ||
+                                inner.contains("登录失效") -> "login required"
+                            else -> null
+                        }
+                    }
+                }
+            }
             scalarHintFn = { unknownScalarHint(it) }
             reencodedHint = { v ->
                 if (v !is String) null else {
                     val tr = v.trim()
                     val jsonShape = tr.startsWith("{") || tr.startsWith("[")
                     if (!jsonShape && !tr.startsWith("\"")) {
-                        null
+                        // base64/hex 重编码标量按内层判,不被
+                        // 外层形态放行/误停(良性 ok/done 回 "")。
+                        if (!spendText(v)) {
+                            "protocol budget"
+                        } else if (reencodedCache.containsKey(v)) {
+                            reencodedCache[v]
+                        } else {
+                            val token = decodedTokenHint(tr)
+                            if (reencodedCache.size < 2048 &&
+                                v.length <= 262144
+                            ) {
+                                reencodedCache[v] = token
+                            }
+                            token
+                        }
                     } else if (!spendText(v)) {
                         "protocol budget"
                     } else if (reencodedCache.containsKey(v)) {
@@ -2078,8 +2423,11 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 is org.json.JSONObject, is org.json.JSONArray ->
                                     hintOf(parsed)
                                 is String -> {
-                                    // 引号数字码('"429"')按码定类。
-                                    val n = parsed.trim().toDoubleOrNull()
+                                    // 引号数字码('"429"'/全角/percent)
+                                    // 按码定类。
+                                    val n = foldConfusables(
+                                        percentDecodeLoose(parsed.trim()),
+                                    ).trim().toDoubleOrNull()
                                     if (n != null && n == Math.floor(n) &&
                                         !benignValue(parsed)
                                     ) {
@@ -2172,6 +2520,18 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                 }
             }
+            // 假值判定(与 Dart unknownKeyHint 同表):percent/
+            // 全角/复合形态(%66alse/ｆａｌｓｅ/not_solved 值)
+            // 同判假,不因编码形态当真值停/放。
+            fun falsyValue(child: Any?): Boolean = when (child) {
+                null, org.json.JSONObject.NULL, false -> true
+                is Number -> child.toDouble() == 0.0
+                is org.json.JSONObject -> child.length() == 0
+                is org.json.JSONArray -> child.length() == 0
+                else -> norm(percentDecodeLoose(child.toString())) in setOf(
+                    "", "false", "0", "0.0", "no", "none", "null", "off",
+                )
+            }
             fun scanUnknownKeys(key: String, v: Any?, depth: Int, suppressWeakRay: Boolean = false) {
                 if (key in contentKeys) return
                 // 深层/预算耗尽不静默放行:未知键深嵌列表或
@@ -2179,6 +2539,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (depth > 12 || !spend()) { mark("protocol depth"); return }
                 when (v) {
                     is org.json.JSONObject -> {
+                        val v = canonMap(v)
                         // 已解决真值证据收窄假值 ray 过停:同对象或
                         // 祖先有 captcha_solved:true 等精确已解决
                         // 真值时 cf_ray:null 不误停;无证据仍停。
@@ -2189,16 +2550,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                 val k2 = rk.next()
                                 if (!spendText(k2)) { mark("protocol budget"); break }
                                 val child2 = v.opt(k2)
-                                val truthy2 = when (child2) {
-                                    null, org.json.JSONObject.NULL, false -> false
-                                    is Number -> child2.toDouble() != 0.0
-                                    is org.json.JSONObject -> child2.length() > 0
-                                    is org.json.JSONArray -> child2.length() > 0
-                                    else -> child2.toString().trim().length > 16 ||
-                                        norm(child2) !in setOf(
-                                            "", "false", "0", "0.0", "no", "none", "null", "off",
-                                        )
-                                }
+                                val truthy2 = !falsyValue(child2)
                                 val nk2 = norm(k2)
                                 ownResolved = truthy2 &&
                                     negatedResolvedHint(nk2) == null &&
@@ -2231,16 +2583,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             val child = v.opt(k)
                             if (k !in known) {
                                 val nk = norm(k)
-                                val truthy = when (child) {
-                                    null, org.json.JSONObject.NULL, false -> false
-                                    is Number -> child.toDouble() != 0.0
-                                    is org.json.JSONObject -> child.length() > 0
-                                    is org.json.JSONArray -> child.length() > 0
-                                    else -> child.toString().trim().length > 16 ||
-                                        norm(child) !in setOf(
-                                            "", "false", "0", "0.0", "no", "none", "null", "off",
-                                        )
-                                }
+                                val truthy = !falsyValue(child)
                                 // WAF 字段本身即证据:cf_ray/ray_id/
                                 // challenge_platform 值 null/false 亦停;
                                 // 仅同对象/祖先有已解决真值证据时假值
@@ -2258,14 +2601,26 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                         // 已解决键值本身是否定词
                                         // (captcha_solved:"failed")
                                         // 同假值停,不因真值放行。
+                                        val valueNorm = if (child is String) {
+                                            norm(percentDecodeLoose(child))
+                                        } else ""
                                         val valueNegated = child is String &&
-                                            norm(child) in setOf(
+                                            (valueNorm in setOf(
                                                 "not", "never", "failed",
                                                 "failure", "failing",
                                                 "unsolved", "unverified",
                                                 "unpassed", "incomplete",
                                                 "unfinished", "unmet",
-                                            )
+                                            ) ||
+                                                negatedResolvedHint(valueNorm) != null ||
+                                                valueNorm.split(" ").any {
+                                                    it in setOf(
+                                                        "not", "never", "failed",
+                                                        "unsolved", "unverified",
+                                                        "incomplete", "unfinished",
+                                                        "unmet",
+                                                    )
+                                                })
                                         if ((!truthy || valueNegated) &&
                                             exactSubject.isNotEmpty()
                                         ) mark(exactSubject)
@@ -2380,7 +2735,30 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         } else {
             ""
         }
-        val low = hint + " " + norm(scanBody, Int.MAX_VALUE)
+        // classify 等价入口 percent 多轮先行:%63aptcha/
+        // %2563aptcha/HTTP_%34%32%39 与明文同判;整串
+        // base64/hex 令牌按内层判,裸墙令牌(ｗａｆ/%77af/
+        // d2Fm)归一同判。norm 已含混淆折叠。
+        val tokenInner = decodedTokenText(percentDecodeLoose(trimmed))
+        val tokenHintText = when {
+            tokenInner == null -> ""
+            tokenInner.startsWith("{") || tokenInner.startsWith("[") ->
+                try {
+                    hintOf(
+                        if (tokenInner.startsWith("{")) {
+                            org.json.JSONObject(tokenInner)
+                        } else {
+                            org.json.JSONArray(tokenInner)
+                        },
+                    )
+                } catch (_: Throwable) {
+                    norm(tokenInner)
+                }
+            else -> norm(tokenInner)
+        }
+        val low = hint + " " +
+            norm(percentDecodeLoose(scanBody), Int.MAX_VALUE) +
+            " " + tokenHintText
         val num = Regex("(^|[^0-9])(401|403|426|429)([^0-9]|$)").find(low)?.groupValues?.get(2)?.toIntOrNull()
         val waf = weakWafScan(scanBody) ||
             Regex("(^|[^a-z])waf([^a-z]|$)").containsMatchIn(low) ||
@@ -3501,8 +3879,9 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     fun quotaNum(o: org.json.JSONObject, keys: List<String>): Double? {
                         for (k in keys) {
                             when (val v = o.opt(k)) {
-                                is Number -> return v.toDouble()
-                                is String -> v.trim().replace(",", "").toDoubleOrNull()?.let { return it }
+                                is Number -> v.toDouble().takeIf { it.isFinite() }?.let { return it }
+                                is String -> v.trim().replace(",", "").toDoubleOrNull()
+                                    ?.takeIf { it.isFinite() }?.let { return it }
                             }
                         }
                         return null
@@ -4444,7 +4823,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                   var compEl=first(comp);
                   var texts=[],items=[],truncated=false;
                   for(var i=0;i<asst.length;i++){var els=allShown([asst[i]]);
-                    for(var j=0;j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){var itr=t.length>24000;if(itr)truncated=true;var tt=t.slice(0,24000);texts.push(tt);items.push({id:domId(els[j]),text:tt,trunc:itr});}}if(texts.length)break;}
+                    for(var j=Math.max(0,els.length-60);j<els.length;j++){var t=(els[j].innerText||'').trim();if(t){var itr=t.length>24000;if(itr)truncated=true;var tt=t.slice(0,24000);texts.push(tt);items.push({id:domId(els[j]),text:tt,trunc:itr});}}if(texts.length)break;}
                   var body=(document.body?document.body.innerText:'')||'';
                   var alerts=allShown(['[role="alert"]','[role="banner"]']);
                   var alertText=alerts.map(function(e){return e.innerText||'';}).join(' ');
@@ -4528,6 +4907,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         json.optBoolean("banned") -> "banned"
                         json.optBoolean("rateLimited") -> "rate"
                         json.optBoolean("guestWall") -> "guest"
+                        json.optBoolean("loginWall") -> "login"
                         else -> ""
                     }
                     if (wall.isNotEmpty()) {
@@ -4545,9 +4925,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                     wallKind = ""; wallStable = 0
                     if (phase == 0) {
-                        if (json.optBoolean("loginWall")) {
-                            finish(null, "DOM_NEEDS_AUTH"); return@evaluateJavascript
-                        }
                         if (!json.optBoolean("composer")) {
                             handler.postDelayed({ tick() }, 900); return@evaluateJavascript
                         }
@@ -4577,7 +4954,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         try { requireGate(false, gate) } catch (e: Exception) { finish(null, "PRE_GATE_CLOSED"); return@evaluateJavascript }
                         wv.evaluateJavascript(fillJs) { fillRaw ->
                             if (done.get()) return@evaluateJavascript
-                            val how = fillRaw?.trim('"') ?: ""
+                            val how = fillRaw?.trim()?.trim('"')?.trim()?.lowercase() ?: ""
                             if (how == "captcha") {
                                 finish(null, "PRE_RISK_CAPTCHA")
                             } else if (how == "guest-wall" || how == "login-modal") {
@@ -4591,7 +4968,6 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                         }
                     } else {
-                        if (json.optBoolean("loginWall")) { finish(null, "POST_DOM_NEEDS_AUTH"); return@evaluateJavascript }
                         val arr = json.optJSONArray("texts")
                         val texts = buildList {
                             if (arr != null) for (i in 0 until arr.length()) add(arr.optString(i))
@@ -4777,12 +5153,34 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         if (status != "101" || !head.endsWith("\r\n\r\n")) {
             throw IllegalStateException("PRE_WS_HANDSHAKE_$status")
         }
-        val lower = head.lowercase()
         val digest = java.security.MessageDigest.getInstance("SHA-1")
             .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.UTF_8))
         val expect = Base64.encodeToString(digest, Base64.NO_WRAP)
-        if (!lower.contains("upgrade: websocket") || !lower.contains("connection:") ||
-            !lower.contains("upgrade") || !head.contains("Sec-WebSocket-Accept: $expect", ignoreCase = true)
+        // 逐行严格解析头名/token:子串检查可被 X-Foo 头值里
+        // 的 upgrade: websocket 之类伪装,重复关键头亦拒绝。
+        val headers = mutableMapOf<String, MutableList<String>>()
+        for (line in head.split("\r\n").drop(1)) {
+            if (line.isEmpty()) continue
+            if (line[0] == ' ' || line[0] == '\t') {
+                throw IllegalStateException("PRE_WS_HANDSHAKE_101")
+            }
+            val colon = line.indexOf(':')
+            if (colon <= 0) throw IllegalStateException("PRE_WS_HANDSHAKE_101")
+            val name = line.substring(0, colon).trim().lowercase()
+            if (!name.matches(Regex("^[!#$%&'*+\\-.^_`|~0-9a-z]+$"))) {
+                throw IllegalStateException("PRE_WS_HANDSHAKE_101")
+            }
+            headers.getOrPut(name) { mutableListOf() }
+                .add(line.substring(colon + 1).trim())
+        }
+        fun tokens(name: String): List<String> =
+            (headers[name] ?: emptyList()).flatMap { v ->
+                v.split(",").map { it.trim().lowercase() }
+            }
+        val accept = headers["sec-websocket-accept"] ?: emptyList()
+        if (tokens("upgrade") != listOf("websocket") ||
+            "upgrade" !in tokens("connection") ||
+            accept.size != 1 || accept[0] != expect
         ) {
             throw IllegalStateException("PRE_WS_HANDSHAKE_101")
         }
@@ -4850,13 +5248,58 @@ private object WebViewScopeRegistry {
     private fun effectiveOrigin(channel: String, origin: String?): String =
         origin ?: canonicalOrigin(channel) ?: ""
 
+    // 键组件转义:account/profile/origin 含 :/|/# 时不与他账号
+    // 同 base 串号(误毁/误结算),解析 epoch/group 仍靠末段。
+    private fun escKey(v: String): String = v
+        .replace("%", "%25").replace(":", "%3A")
+        .replace("|", "%7C").replace("#", "%23")
+
     private fun baseKey(kind: String, channel: String, accountId: String, profileId: String, epoch: Long) =
-        "$kind:$channel:$accountId:$profileId:$epoch"
+        "${escKey(kind)}:${escKey(channel)}:${escKey(accountId)}:${escKey(profileId)}:$epoch"
 
     private fun baseKey(e: Entry) = baseKey(e.kind, e.channel, e.accountId, e.profileId, e.epoch)
 
     private fun tombKey(base: String, channel: String, origin: String?) =
-        base + "|" + effectiveOrigin(channel, origin)
+        base + "|" + escKey(effectiveOrigin(channel, origin))
+
+    // origin 精确匹配:custom 与双非空 origin 必须有效 origin
+    // 相等;非 custom 任一缺省按渠道 canonical 通配(防 null
+    // 口径差死锁),双非空异 origin 永不互毁/互结算。
+    // 外部销毁/墓碑入参强校验:任意字符串不得污染 pending/
+    // tombstone 体系(内存洪泛/串号),非法直接拒绝不记待结算。
+    private fun validScopeArgs(
+        kind: String, channel: String, accountId: String,
+        profileId: String, epoch: Long, origin: String?,
+    ): Boolean {
+        if (kind !in setOf("dom", "login")) return false
+        if (channel !in setOf(
+                "muse", "hark", "cue", "xiaodou", "dot",
+                "custom", "instinct", "grok", "gemini",
+            )
+        ) return false
+        val idOk = { v: String ->
+            v.length in 1..128 && v.none { it.code < 0x20 || it.code == 0x7F }
+        }
+        if (!idOk(accountId) || !idOk(profileId) || epoch < 0) return false
+        if (origin != null) {
+            if (origin.length > 512 || origin.any { it.code <= 0x20 || it.code == 0x7F }) {
+                return false
+            }
+            val uri = try { URI(origin) } catch (_: Exception) { return false }
+            if (uri.scheme != "https" || uri.host.isNullOrEmpty() ||
+                uri.userInfo != null || uri.rawPath.orEmpty().isNotEmpty() ||
+                uri.rawQuery != null || uri.rawFragment != null ||
+                (uri.port != -1 && uri.port !in 1..65535)
+            ) return false
+        }
+        return true
+    }
+
+    private fun originMatches(channel: String, entryOrigin: String?, origin: String?): Boolean {
+        if (channel != "custom" && (entryOrigin == null || origin == null)) return true
+        return effectiveOrigin(channel, entryOrigin) ==
+            effectiveOrigin(channel, origin)
+    }
 
     // 墓碑键分组:同 kind:channel:account:profile+origin 为一组,
     // epoch 为变体。上限逐出只逐同组已被更新 epoch 变体取代的
@@ -4969,16 +5412,16 @@ private object WebViewScopeRegistry {
         synchronized(entries) {
             val holder = Holder(baseKey(entry) + "#" + (++seq), entry)
             entries[holder.id] = holder
-            // 活孤儿只使同 base 精确 origin 墓碑失效(不得凭
-            // 墓碑假结算跳过真毁,亦不整组清异 origin 墓碑);
-            // 待结算清同 base 全 origin:活句柄在场,销毁请求
-            // 经 destroyMatching 真毁结算,不留异 origin 待永久。
+            // 活孤儿只使同 base 精确 origin 墓碑/待结算失效
+            // (不得凭墓碑假结算跳过真毁,亦不清异 origin
+            // 墓碑/待结算:异 origin 销毁请求仍须其创建被拒
+            // 条件墓碑结算,清掉会放行晚到异 origin 面)。
             destroyedKeys.remove(
                 tombKey(baseKey(entry), entry.channel, entry.origin),
             )
-            pendingDestroys.keys.removeAll {
-                it.substringBefore("|") == baseKey(entry)
-            }
+            pendingDestroys.remove(
+                tombKey(baseKey(entry), entry.channel, entry.origin),
+            )
             return holder.id
         }
     }
@@ -5009,9 +5452,7 @@ private object WebViewScopeRegistry {
             val liveSameBase = synchronized(entries) {
                 entries.values.any {
                     baseKey(it.entry) == base &&
-                        (channel != "custom" ||
-                            effectiveOrigin(channel, it.entry.origin) ==
-                                effectiveOrigin(channel, origin))
+                        originMatches(channel, it.entry.origin, origin)
                 }
             }
             if (!liveSameBase) addTombstoneKey(tombKey(base, channel, origin))
@@ -5026,18 +5467,14 @@ private object WebViewScopeRegistry {
         kind: String, channel: String, accountId: String,
         profileId: String, epoch: Long, origin: String? = null,
     ) {
-        if (kind.isEmpty() || channel.isEmpty() || accountId.isEmpty() ||
-            profileId.isEmpty() || epoch < 0
-        ) return
+        if (!validScopeArgs(kind, channel, accountId, profileId, epoch, origin)) return
         val base = baseKey(kind, channel, accountId, profileId, epoch)
         synchronized(entries) {
-            // custom 只认精确 origin 活面堵墓碑:异 origin 活面
+            // 只认 origin 精确匹配活面堵墓碑:异 origin 活面
             // (含假孤)不堵本 origin 条件墓碑结算待永久。
             if (entries.values.any {
                     baseKey(it.entry) == base &&
-                        (channel != "custom" ||
-                            effectiveOrigin(channel, it.entry.origin) ==
-                                effectiveOrigin(channel, origin))
+                        originMatches(channel, it.entry.origin, origin)
                 }
             ) return
         }
@@ -5048,28 +5485,33 @@ private object WebViewScopeRegistry {
         kind: String, channel: String, accountId: String,
         profileId: String, epoch: Long, origin: String? = null,
     ): Boolean {
+        if (!validScopeArgs(kind, channel, accountId, profileId, epoch, origin)) {
+            return false
+        }
         val wantBase = baseKey(kind, channel, accountId, profileId, epoch)
         val wantKey = tombKey(wantBase, channel, origin)
         var toDestroy: List<Holder> = emptyList()
         synchronized(entries) {
-            // 销毁只拆面不扩大 origin:同 kind/渠道/账号/profile
-            // 精确代际活面不论登记 origin 与请求 origin 是否
-            // 一致都真毁(custom 换 origin 后旧面不因精确匹配
-            // 待永久);新代际活面永不误毁。
+            // 销毁 origin 精确:只毁同 kind/渠道/账号/profile/
+            // 代际且 origin 精确匹配的活面,异 origin 活面
+            // (含孤儿并存)不连带误毁;新代际永不误毁。
             toDestroy = entries.values.filter {
                 it.entry.kind == kind && it.entry.channel == channel &&
                     it.entry.accountId == accountId && it.entry.profileId == profileId &&
-                    it.entry.epoch == epoch
+                    it.entry.epoch == epoch &&
+                    originMatches(channel, it.entry.origin, origin)
             }
             if (toDestroy.isEmpty()) {
-                // 同组旧代际活孤儿优先真毁(异 origin 同毁):
+                // 同组旧代际活孤儿优先真毁(origin 精确):
                 // 精确墓碑不得掩盖旧孤儿回 true 假结算,销毁
-                // 失败保留登记重试。
+                // 失败保留登记重试;异 origin 旧孤儿归其
+                // 自身 scope 销毁,不连带误毁。
                 val olderLive = entries.values.filter {
                     it.entry.kind == kind && it.entry.channel == channel &&
                         it.entry.accountId == accountId &&
                         it.entry.profileId == profileId &&
-                        it.entry.epoch < epoch
+                        it.entry.epoch < epoch &&
+                        originMatches(channel, it.entry.origin, origin)
                 }
                 if (olderLive.isNotEmpty()) {
                     toDestroy = olderLive
@@ -5087,9 +5529,7 @@ private object WebViewScopeRegistry {
                             it.entry.accountId == accountId &&
                             it.entry.profileId == profileId &&
                             it.entry.epoch == epoch &&
-                            (channel != "custom" ||
-                                effectiveOrigin(channel, it.entry.origin) ==
-                                    effectiveOrigin(channel, origin))
+                            originMatches(channel, it.entry.origin, origin)
                     }
                     if (!sameEpochLive) pendingDestroys.remove(wantKey)
                     return !sameEpochLive
@@ -5099,19 +5539,33 @@ private object WebViewScopeRegistry {
                     // 旧面真毁墓碑在场时,新面已开不堵旧请求
                     // 结算待永久;墓碑只在真销毁确认后记。
                     val wantGroup = tombGroup(wantKey)
-                    if (destroyedKeys.any { tombGroup(it) == wantGroup }) {
+                    val wantPrefix = wantBase.substringBeforeLast(":")
+                    if (destroyedKeys.any {
+                            tombGroup(it) == wantGroup ||
+                                (channel != "custom" &&
+                                    it.substringBefore("|")
+                                        .substringBeforeLast(":") == wantPrefix)
+                        }
+                    ) {
                         // 显式跨 epoch 认账只清本请求待结算,
                         // 不连带清他 epoch 待结算。
                         pendingDestroys.remove(wantKey)
                         return true
                     }
-                    // 更新代际活面不得冒充已销毁。
+                    // 更新代际/异 origin 活面不得冒充已销毁;
+                    // 记待结算挡晚到本 origin 创建(否则异
+                    // origin 活面挡结算期间本面迟到加载成孤儿)。
                     if (entries.values.any {
                             it.entry.kind == kind && it.entry.channel == channel &&
                                 it.entry.accountId == accountId &&
                                 it.entry.profileId == profileId
                         }
-                    ) return false
+                    ) {
+                        pendingDestroys.getOrPut(wantKey) {
+                            System.currentTimeMillis()
+                        }
+                        return false
+                    }
                     // 无活面无墓碑:记待结算回 false(fail-closed
                     // 防登记竞态),永不靠过期回 true;条件墓碑
                     // (markDestroyedBase/teardown 确认)才结算。
@@ -6138,7 +6592,7 @@ private fun trafficGuardJs(
                 });
                 mo.observe(root,{
                   childList:true,subtree:true,attributes:true,
-                  attributeFilter:['src','srcdoc','href','action','formaction','data','ping','srcset','poster','background','xlink:href']
+                  attributeFilter:['src','srcdoc','href','action','formaction','data','ping','srcset','poster','background','xlink:href','content','http-equiv','rel']
                 });
               }catch(e){}
             }
@@ -6414,7 +6868,9 @@ private fun trafficGuardJs(
                 ['HTMLTrackElement','src','sub'],
                 ['HTMLVideoElement','poster','sub'],
                 ['HTMLBaseElement','href','nav'],
-                ['HTMLAnchorElement','ping','connect']
+                ['HTMLAnchorElement','ping','connect'],
+                ['HTMLAnchorElement','href','nav'],
+                ['HTMLAreaElement','href','nav']
               ];
               urlProps.forEach(function(spec){
                 var ctor=win[spec[0]];
@@ -6490,13 +6946,39 @@ private fun trafficGuardJs(
               }
               if(win.Element&&win.Element.prototype){
                 var EP=win.Element.prototype;
-                function attrAllowed(tag,n,v){
+                function attrAllowed(tag,n,v,el){
                   if(tag==='iframe'||tag==='frame'){
                     if(n==='srcdoc')return false;
                     if(n==='src')return v===''||!!checked(v,'frame');
                   }
                   if(tag==='script'&&n==='src')return v===''||!!checked(v,'script');
-                  if(tag==='link'&&n==='href')return v===''||!!checked(v,'sub');
+                  if(tag==='link'&&n==='href'){
+                    if(v===''||!checked(v,'sub'))return v==='';
+                    var rel2=((el&&el.getAttribute&&el.getAttribute('rel'))||'').toLowerCase();
+                    if((rel2.indexOf('stylesheet')>=0||rel2.indexOf('preload')>=0||
+                        rel2.indexOf('modulepreload')>=0)&&/^data:/i.test(v.trim()))return false;
+                    return true;
+                  }
+                  if(tag==='link'&&n==='rel'){
+                    var href2=(el&&el.getAttribute&&el.getAttribute('href'))||'';
+                    var rel3=v.toLowerCase();
+                    if((rel3.indexOf('stylesheet')>=0||rel3.indexOf('preload')>=0||
+                        rel3.indexOf('modulepreload')>=0)&&/^data:/i.test(href2.trim()))return false;
+                    return true;
+                  }
+                  if((tag==='a'||tag==='area')&&n==='href'){
+                    return v===''||v.charAt(0)==='#'||!!checked(v,'nav');
+                  }
+                  if(tag==='meta'&&(n==='content'||n==='http-equiv')){
+                    var he2=(n==='http-equiv'?v:((el&&el.getAttribute&&el.getAttribute('http-equiv'))||'')).toLowerCase();
+                    if(he2!=='refresh')return true;
+                    var content2=n==='content'?v:((el&&el.getAttribute&&el.getAttribute('content'))||'');
+                    var mm=content2.match(/url\s*=\s*(.+)/i);
+                    if(!mm)return true;
+                    var target2=mm[1].trim();
+                    if(target2.length>1&&(target2.charAt(0)==="'"||target2.charAt(0)==='"')&&target2.charAt(target2.length-1)===target2.charAt(0))target2=target2.slice(1,-1);
+                    return !!checked(target2,'nav');
+                  }
                   if((tag==='img'||tag==='input'||tag==='source'||tag==='video'||
                       tag==='audio'||tag==='track')&&n==='src'){
                     return v===''||!!checked(v,'sub');
@@ -6532,7 +7014,7 @@ private fun trafficGuardJs(
                     var n=String(name).toLowerCase();
                     var v=String(value);
                     var tag=this&&this.tagName?this.tagName.toLowerCase():'';
-                    if(!attrAllowed(tag,n,v))return;
+                    if(!attrAllowed(tag,n,v,this))return;
                     var r=nativeSetAttr.call(this,n,v);
                     if(tag==='iframe'&&n==='src')installFrame(this);
                     return r;
@@ -6545,7 +7027,7 @@ private fun trafficGuardJs(
                     var local=q.indexOf(':')>=0?q.split(':').pop().toLowerCase():q.toLowerCase();
                     var v=String(value);
                     var tag=this&&this.tagName?this.tagName.toLowerCase():'';
-                    if(!attrAllowed(tag,local,v))return;
+                    if(!attrAllowed(tag,local,v,this))return;
                     var r=nativeSetAttrNS.call(this,ns,q,v);
                     if(tag==='iframe'&&local==='src')installFrame(this);
                     return r;
@@ -6559,13 +7041,34 @@ private fun trafficGuardJs(
                       var local=String(attr.localName||attr.name||'').toLowerCase();
                       var v=String(attr.value);
                       var tag=this&&this.tagName?this.tagName.toLowerCase():'';
-                      if(!attrAllowed(tag,local,v))return null;
+                      if(!attrAllowed(tag,local,v,this))return null;
                     }catch(e){return null;}
                     var r=nativeM.apply(this,arguments);
                     if(this&&this.tagName&&this.tagName.toLowerCase()==='iframe')installFrame(this);
                     return r;
                   });
                 });
+                if(win.NamedNodeMap&&win.NamedNodeMap.prototype){
+                  var NMP=win.NamedNodeMap.prototype;
+                  ['setNamedItem','setNamedItemNS'].forEach(function(m){
+                    if(!NMP[m])return;
+                    var nativeNM=NMP[m];
+                    lock(NMP,m,function(attr){
+                      try{
+                        var owner=this&&this.ownerElement;
+                        var local2=String(attr.localName||attr.name||'').toLowerCase();
+                        var tag2=owner&&owner.tagName?owner.tagName.toLowerCase():'';
+                        if(!attrAllowed(tag2,local2,String(attr.value),owner))return null;
+                      }catch(e){return null;}
+                      var r=nativeNM.apply(this,arguments);
+                      try{
+                        var ow=this&&this.ownerElement;
+                        if(ow&&ow.tagName&&ow.tagName.toLowerCase()==='iframe')installFrame(ow);
+                      }catch(e){}
+                      return r;
+                    });
+                  });
+                }
                 wrapHtmlSetter(EP,'innerHTML');
                 wrapHtmlSetter(EP,'outerHTML');
                 if(EP.insertAdjacentHTML){
@@ -7063,6 +7566,12 @@ private class AccountLoginView(
             }
         }
         teardownPending = !loginDestroyed
+        // 交接自带:任一调用方(destroyMatching/dispose/init/
+        // watchdog)teardown 未确认都续排 watchdog 重试,
+        // 不靠调用方补 post——destroyForGate 路径曾移除
+        // watchdog 后无人续排,孤儿永久待结算。
+        handler.removeCallbacks(gateWatchdog)
+        if (teardownPending) handler.postDelayed(gateWatchdog, 500)
         return loginDestroyed
     }
 

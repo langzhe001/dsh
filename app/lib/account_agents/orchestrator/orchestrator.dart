@@ -92,6 +92,13 @@ class ApprovalRequest {
       'õ': 'o', 'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u', 'ý': 'y',
       'ÿ': 'y', 'ñ': 'n', 'ç': 'c', 'ß': 'ss', 'æ': 'ae', 'œ': 'oe',
       'Ａ': 'A', 'ａ': 'a',
+      'ā': 'a', 'ē': 'e', 'ī': 'i', 'ō': 'o', 'ū': 'u',
+      'ă': 'a', 'ĕ': 'e', 'ĭ': 'i', 'ŏ': 'o', 'ŭ': 'u',
+      'ą': 'a', 'ę': 'e', 'ć': 'c', 'ń': 'n', 'ś': 's', 'ź': 'z', 'ż': 'z',
+      'č': 'c', 'š': 's', 'ž': 'z', 'ő': 'o', 'ű': 'u', 'ğ': 'g', 'ş': 's',
+      'ı': 'i', 'ſ': 's', 'ø': 'o', 'ł': 'l', 'đ': 'd', 'ħ': 'h', 'ŋ': 'n',
+      'ƒ': 'f', 'ɑ': 'a', 'ɡ': 'g', 'ɩ': 'i', 'ʃ': 's', 'ʒ': 'z', 'ʋ': 'v',
+      'Ā': 'A', 'Ē': 'E', 'Ī': 'I', 'Ō': 'O', 'Ū': 'U', 'Ø': 'O', 'Ł': 'L',
     };
     final out = StringBuffer();
     for (final rune in raw.runes) {
@@ -100,7 +107,11 @@ class ApprovalRequest {
           rune == 0x00AD || rune == 0x061C || rune == 0x180E ||
           (rune >= 0x200B && rune <= 0x200F) ||
           (rune >= 0x202A && rune <= 0x202E) ||
-          (rune >= 0x2060 && rune <= 0x2064) ||
+          (rune >= 0x2060 && rune <= 0x206F) ||
+          (rune >= 0xFE00 && rune <= 0xFE0F) ||
+          (rune >= 0xFFF9 && rune <= 0xFFFB) ||
+          (rune >= 0xE0000 && rune <= 0xE007F) ||
+          rune <= 0x001F || (rune >= 0x007F && rune <= 0x009F) ||
           rune == 0xFEFF) {
         continue;
       }
@@ -130,9 +141,21 @@ class ApprovalRequest {
   static String canonicalToolId(String raw) {
     // 同形/零宽/全角伪装先折叠:pay\u200bment/ｐａｙ/pаyment
     // 不绕永不自动批。
-    final cleaned = _foldConfusables(raw).trim();
+    // percent 编码解码(有界三轮):pay%6dent/%70ayment 不绕。
+    var decoded = raw;
+    for (var i = 0; i < 3; i++) {
+      final next = decoded.replaceAllMapped(RegExp(r'%([0-9a-fA-F]{2})'), (m) {
+        final code = int.parse(m.group(1)!, radix: 16);
+        return code < 128 ? String.fromCharCode(code) : m.group(0)!;
+      });
+      if (next == decoded) break;
+      decoded = next;
+    }
+    final cleaned = _foldConfusables(decoded).trim();
     // 中文别名子串归一:支付/汇款/删文件/运行命令/发邮件/输密码
-    // 等复合名同样归危险类,不靠精确整串命中。
+    // 等复合名同样归危险类,不靠精确整串命中。去空白形态同判
+    // (付 款),繁体与同义(轉帳/充值/购买)同归。
+    final compact = cleaned.replaceAll(RegExp(r'\s+'), '');
     for (final e in const {
       '付款': 'payment', '支付': 'payment', '转账': 'payment',
       '汇款': 'payment', '打款': 'payment', '提现': 'payment',
@@ -145,8 +168,18 @@ class ApprovalRequest {
       '填写密码': 'credential_fill', '输入密码': 'credential_fill',
       '填写验证码': 'credential_fill', '输入验证码': 'credential_fill',
       '自动填充': 'credential_fill',
+      '轉帳': 'payment', '匯款': 'payment', '提現': 'payment',
+      '充值': 'payment', '购买': 'payment', '購買': 'payment',
+      '下单': 'payment', '下單': 'payment', '出金': 'payment',
+      '刪除': 'file_delete', '删档': 'file_delete',
+      '執行命令': 'command_exec', '運行命令': 'command_exec',
+      '執行代碼': 'command_exec', '終端': 'command_exec',
+      '發送消息': 'send_to_recipient', '發送郵件': 'send_to_recipient',
+      '發短信': 'send_to_recipient',
+      '填寫密碼': 'credential_fill', '輸入密碼': 'credential_fill',
+      '輸入驗證碼': 'credential_fill', '自動填充': 'credential_fill',
     }.entries) {
-      if (cleaned.contains(e.key)) return e.value;
+      if (cleaned.contains(e.key) || compact.contains(e.key)) return e.value;
     }
     // camelCase 先拆(sendMessage/deleteFile),再小写归一。
     final camel = cleaned.replaceAllMapped(
@@ -220,8 +253,8 @@ class ApprovalRequest {
         .replaceAll('7', 't')
         .split('_')
         .toSet();
-    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge', 'refund', 'withdraw', 'deposit', 'remit', 'remittance', 'checkout'}).isNotEmpty) return 'payment';
-    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy', 'wipe', 'shred'}).isNotEmpty) return 'file_delete';
+    if (seg.intersection({'payment', 'pay', 'transfer', 'wire', 'payout', 'charge', 'refund', 'withdraw', 'deposit', 'remit', 'remittance', 'checkout', 'buy', 'purchase'}).isNotEmpty) return 'payment';
+    if (seg.intersection({'delete', 'remove', 'rm', 'unlink', 'erase', 'destroy', 'wipe', 'shred', 'purge'}).isNotEmpty) return 'file_delete';
     if (seg.intersection({'exec', 'execute', 'shell', 'bash', 'command', 'terminal', 'run', 'spawn', 'eval', 'subprocess', 'popen'}).isNotEmpty) {
       return 'command_exec';
     }
@@ -237,6 +270,29 @@ class ApprovalRequest {
   bool get neverAutoApprove =>
       const {'payment', 'send_to_recipient', 'file_delete', 'command_exec', 'credential_fill'}.contains(toolId);
 
+  // 深嵌套/巨型 args 构造即拒,不在冻结/哈希递归里栈溢砖死。
+  static void _checkArgsBound(Object? v) {
+    var nodes = 0;
+    final stack = <(Object?, int)>[(v, 0)];
+    while (stack.isNotEmpty) {
+      final (cur, depth) = stack.removeLast();
+      if (depth > 32 || ++nodes > 10000) throw ArgumentError('APPROVAL_ARGS_TOO_DEEP');
+      if (cur is Map) {
+        for (final e in cur.entries) {
+          stack.add((e.value, depth + 1));
+        }
+      } else if (cur is List) {
+        for (final e in cur) {
+          stack.add((e, depth + 1));
+        }
+      } else if (cur is Set) {
+        for (final e in cur) {
+          stack.add((e, depth + 1));
+        }
+      }
+    }
+  }
+
   static Object? _freeze(Object? v) => switch (v) {
     Map m => Map<String, Object?>.unmodifiable({for (final e in m.entries) '${e.key}': _freeze(e.value)}),
     List l => List<Object?>.unmodifiable([for (final e in l) _freeze(e)]),
@@ -244,8 +300,10 @@ class ApprovalRequest {
     _ => v,
   };
 
-  static Map<String, Object?> _deepFreeze(Map<String, Object?> args) =>
-      Map<String, Object?>.unmodifiable({for (final e in args.entries) e.key: _freeze(e.value)});
+  static Map<String, Object?> _deepFreeze(Map<String, Object?> args) {
+    _checkArgsBound(args);
+    return Map<String, Object?>.unmodifiable({for (final e in args.entries) e.key: _freeze(e.value)});
+  }
 
   static String _canonicalKey(String k) =>
       const {
@@ -272,8 +330,10 @@ class ApprovalRequest {
     _ => v,
   };
 
-  static String computeArgsHash(Map<String, Object?> args) =>
-      sha256.convert(utf8.encode(jsonEncode(_canonical(args)))).toString();
+  static String computeArgsHash(Map<String, Object?> args) {
+    _checkArgsBound(args);
+    return sha256.convert(utf8.encode(jsonEncode(_canonical(args)))).toString();
+  }
 }
 
 final class ApprovalQueue {
@@ -418,7 +478,7 @@ final class ApprovalQueue {
       final draw = prefs.getString(_decidedKey);
       if (draw != null && draw.isNotEmpty) {
         final dm = jsonDecode(draw);
-        if (dm is! Map) throw const FormatException('DECIDED_SCHEMA_INVALID');
+        if (dm is! Map || dm.length > 10000) throw const FormatException('DECIDED_SCHEMA_INVALID');
         // 逐条 salvage:有效墓碑照载;损坏条目只墓碑该 id 为
         // invalid,不整键隔离连带丢全部已决。冲突条目保持
         // unknown 待用户:不选内存/磁盘任一终态,原文保留。
@@ -622,7 +682,7 @@ final class ApprovalQueue {
     final pendingRaw = prefs.getString(_pendingKey);
     if (pendingRaw == null || pendingRaw.isEmpty) return;
     final decoded = jsonDecode(pendingRaw);
-    if (decoded is! List) throw const FormatException('PENDING_SCHEMA_INVALID');
+    if (decoded is! List || decoded.length > 1000) throw const FormatException('PENDING_SCHEMA_INVALID');
     // 逐条 salvage:有效待审批照载;损坏记录只墓碑该 id 为
     // invalid 不重放,不整键隔离连带丢全部待审批;已决 id
     // 一律不复活。顶层不可解析才整键隔离(调用方 catch)。
@@ -644,8 +704,10 @@ final class ApprovalQueue {
           while (stack.isNotEmpty) {
             final (cur, depth) = stack.removeLast();
             if (depth > 32 || ++nodes > 10000) return false;
+            if (cur is String && cur.length > 65536) return false;
             if (cur is Map) {
               for (final e in cur.entries) {
+                if ('${e.key}'.length > 256) return false;
                 stack.add((e.value, depth + 1));
               }
             } else if (cur is List) {
@@ -658,11 +720,11 @@ final class ApprovalQueue {
         }
         if (storedHash is String && storedHash.isNotEmpty &&
             argsBounded(m['args']) &&
-            rawId != null &&
-            m['accountId'] is String && (m['accountId'] as String).isNotEmpty &&
-            m['toolId'] is String && (m['toolId'] as String).isNotEmpty &&
+            rawId != null && rawId.length <= 512 &&
+            m['accountId'] is String && (m['accountId'] as String).isNotEmpty && (m['accountId'] as String).length <= 512 &&
+            m['toolId'] is String && (m['toolId'] as String).isNotEmpty && (m['toolId'] as String).length <= 128 &&
             m['args'] is Map &&
-            m['summary'] is String &&
+            m['summary'] is String && (m['summary'] as String).length <= 4096 &&
             m['expiryMs'] is int && (m['expiryMs'] as int) > 0 &&
             (m['autoApproveAllowed'] == null || m['autoApproveAllowed'] is bool) &&
             (m['source'] == null || (m['source'] is String && (m['source'] as String).trim().isNotEmpty))) {
@@ -731,7 +793,7 @@ final class ApprovalQueue {
     final raw = prefs.getString(_auditKey);
     if (raw == null || raw.isEmpty) return;
     final decoded = jsonDecode(raw);
-    if (decoded is! List) throw const FormatException('AUDIT_SCHEMA_INVALID');
+    if (decoded is! List || decoded.length > 10000) throw const FormatException('AUDIT_SCHEMA_INVALID');
     // 逐条 salvage:有效审计/墓碑照载;损坏条目只墓碑该 id,
     // 不整键隔离连带丢全部审计与已决。冲突条目保持 unknown
     // 待用户:不选既有/新到任一终态,原文保留重启再检出。
@@ -792,7 +854,7 @@ final class ApprovalQueue {
 
   static Object? _redactValue(String key, Object? v) {
     final k = key.toLowerCase();
-    if (RegExp(r'password|passwd|pwd|token|cookie|secret|apikey|api_key|credential|authorization|auth|session|otp|pin|private_?key|mnemonic|seed_?phrase|密码|口令|令牌|密钥|凭证|验证码|私钥|助记词').hasMatch(k)) {
+    if (RegExp(r'password|passwd|pwd|passcode|passphrase|token|cookie|secret|apikey|api_key|access_?key|credential|authorization|bearer|auth|session|otp|pin|private|mnemonic|seed_?phrase|verification|one_?time|card|cvv|iban|ssn|^code$|密码|口令|令牌|密钥|凭证|验证码|私钥|助记词').hasMatch(k)) {
       return '***redacted***';
     }
     if (v is Map) return {for (final e in v.entries) '${e.key}': _redactValue('${e.key}', e.value)};
@@ -814,6 +876,7 @@ final class ApprovalQueue {
           '***',
         )
         .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***')
+        .replaceAll(RegExp(r'\b(?:\d[ -]?){12,18}\d\b'), '***')
         .replaceAll(RegExp(r'\b[A-Za-z0-9_\-]{48,}\b'), '***');
   }
 
@@ -835,7 +898,7 @@ final class ApprovalQueue {
           'summary': _redactString(r.summary),
           'expiryMs': r.expiryMs,
           'autoApproveAllowed': r.autoApproveAllowed,
-          'source': r.source,
+          'source': _redactString(r.source),
         },
     ]);
     if (!await prefs.setString(_pendingKey, encoded) || prefs.getString(_pendingKey) != encoded) {
@@ -924,8 +987,15 @@ final class ApprovalQueue {
       // 过期终态写墓碑:同 id 不得重入队重放。
       _decided[id] = ApprovalOutcome.invalid;
       _pending.remove(id);
-      await _persistDecided();
-      await _persistPending();
+      try {
+        await _persistDecided();
+        await _persistPending();
+      } catch (_) {
+        _corruptBlocked = true;
+        _salvageIncomplete = true;
+        try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {}
+        rethrow;
+      }
       return ApprovalOutcome.invalid;
     }
     // 来源标签须显式同值;省略(source='')只许旧 local 队列,
@@ -965,8 +1035,15 @@ final class ApprovalQueue {
     if (r.expiryMs <= nowMs) {
       _decided[id] = ApprovalOutcome.invalid;
       _pending.remove(id);
-      await _persistDecided();
-      await _persistPending();
+      try {
+        await _persistDecided();
+        await _persistPending();
+      } catch (_) {
+        _corruptBlocked = true;
+        _salvageIncomplete = true;
+        try { await (_prefsOverride ?? await SharedPreferences.getInstance()).setBool(_corruptKey, true); } catch (_) {}
+        rethrow;
+      }
       return ApprovalOutcome.invalid;
     }
     if (!(source.isEmpty ? r.source == 'local' : r.source == source) ||
@@ -1110,8 +1187,9 @@ abstract final class Orchestrator {
       if (picked == null) continue;
       out.add(ResolvedTarget(entry.value.firstWhere((m) => m.id == picked.$1.id), picked.$2, channel: entry.key, gateEpoch: AccountChannelGate.epoch));
     }
-    // externalApi/dshBackend:执行器就绪即可选,无抗封预留;同 id 去重。
-    final seenExternal = <String>{};
+    // externalApi/dshBackend:执行器就绪即可选,无抗封预留;
+    // 同 id 跨 kind/账号目标只派一份,不重复投递同一成员。
+    final seenExternal = {for (final t in out) t.id};
     for (final m in members) {
       if ((m.kind == MemberKind.externalApi || m.kind == MemberKind.dshBackend) &&
           m.selectable(nowMs) &&
@@ -1131,8 +1209,15 @@ abstract final class Orchestrator {
     String prompt, {
     GroupMode mode = GroupMode.parallel,
   }) async {
+    final failedChannels = <AccountChannel>{};
     Future<({String id, String? text, Object? error, String partialText, bool needsApproval, String? approvalId, String? outcome, String? kind, bool cvmFallback})> one(ResolvedTarget t) async {
       try {
+        // 同渠道停轮:本轮同渠道已有目标失败(风控/未知等),
+        // 后续兄账号目标不再发送,不轮换续打。
+        final stopCh = t.member.kind == MemberKind.accountChannel ? t.effectiveChannel : null;
+        if (stopCh != null && failedChannels.contains(stopCh)) {
+          throw StateError('DISPATCH_STOP_ROUND:${stopCh.name}');
+        }
         // 每目标 requireEpoch:resolve 后门翻转/关闭,该目标拒发
         // (顺序模式下前一目标发送期间翻转同样拦后一目标)。
         final ch = t.effectiveChannel;
@@ -1167,6 +1252,8 @@ abstract final class Orchestrator {
         );
         return (id: t.id, text: text, error: null, partialText: '', needsApproval: false, approvalId: null, outcome: 'submitted', kind: null, cvmFallback: false);
       } catch (e) {
+        final failCh = t.member.kind == MemberKind.accountChannel ? t.effectiveChannel : null;
+        if (failCh != null) failedChannels.add(failCh);
         // 部分文本随结果回 UI 展示,不随异常吞掉。
         var partial = '';
         var needsApproval = false;
@@ -1188,13 +1275,13 @@ abstract final class Orchestrator {
       }
     }
 
-    // 目标去重:同 kind:id 重复只派一份,防 external 双发;
+    // 目标去重:同 id 重复只派一份(跨 kind 同 id 亦然),防双发;
     // 被去重目标的预留必须 release(与保留目标同 token 时不误放)。
     final seen = <String>{};
     final kept = <ResolvedTarget>[];
     final droppedTargets = <ResolvedTarget>[];
     for (final t in targets) {
-      (seen.add('${t.member.kind.name}:${t.id}') ? kept : droppedTargets).add(t);
+      (seen.add(t.id) ? kept : droppedTargets).add(t);
     }
     final keptTokens = {for (final t in kept) if (t.reservation != null) t.reservation!.token};
     for (final t in droppedTargets) {
