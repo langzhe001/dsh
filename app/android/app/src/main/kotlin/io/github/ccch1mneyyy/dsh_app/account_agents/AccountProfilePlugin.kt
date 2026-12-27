@@ -5965,6 +5965,7 @@ private object WebViewScopeRegistry {
 private fun trafficGuardJs(
     allowedHosts: List<String>, exactOrigin: String?,
     includeIdp: Boolean = false, includeCaptcha: Boolean = false,
+    loginMode: Boolean = false,
 ): String {
     val hosts = allowedHosts.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
     val exact = AUTH_EXACT_HOSTS.joinToString(",", "[", "]") { org.json.JSONObject.quote(it) }
@@ -5973,7 +5974,7 @@ private fun trafficGuardJs(
     val exactOriginJs = if (exactOrigin == null) "null" else org.json.JSONObject.quote(exactOrigin)
     return """
         (function(){
-          var HOSTS=$hosts,EXACT=$exact,IDP=$idp,CAPTCHA=$captcha,EXACTORIGIN=$exactOriginJs,INCLUDEIDP=$includeIdp,INCLUDECAPTCHA=$includeCaptcha;
+          var HOSTS=$hosts,EXACT=$exact,IDP=$idp,CAPTCHA=$captcha,EXACTORIGIN=$exactOriginJs,INCLUDEIDP=$includeIdp,INCLUDECAPTCHA=$includeCaptcha,LOGINMODE=$loginMode;
           var installedWins=null;
           try{installedWins=new WeakSet();}catch(e){}
           function emergency(win){
@@ -6156,19 +6157,23 @@ private fun trafficGuardJs(
               var doc=win.document;
               if(!doc||!doc.documentElement)throw new Error('guard csp no document');
               var https=cspSources(false),wss=cspSources(true);
-              var csp="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: "+https+
-                "; style-src 'unsafe-inline' data: blob: "+https+
-                "; img-src data: blob: "+https+
-                "; font-src data: blob: "+https+
-                "; media-src data: blob: "+https+
+              // 登录面:站点 JS/CSS 在 CDN 域,只放白名单必白屏;
+              // 子资源放 https:,帧/表单仍白名单,connect 仍白名单
+              // (fetch 守卫同查),DOM 面不变。
+              var sub=LOGINMODE?'https:':https;
+              var csp="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: "+sub+
+                "; style-src 'unsafe-inline' data: blob: "+sub+
+                "; img-src data: blob: "+sub+
+                "; font-src data: blob: "+sub+
+                "; media-src data: blob: "+sub+
                 "; connect-src data: blob: "+https+" "+wss+
                 "; frame-src 'self' "+https+
                 "; child-src 'self' "+https+
                 "; worker-src 'none'; object-src 'none'"+
                 "; form-action 'self' "+https+
                 "; base-uri 'self' "+https+
-                "; manifest-src data: blob: "+https+
-                "; prefetch-src "+https;
+                "; manifest-src data: blob: "+sub+
+                "; prefetch-src "+sub;
               var meta=doc.createElement('meta');
               meta.setAttribute('http-equiv','Content-Security-Policy');
               meta.setAttribute('content',csp);
@@ -7890,6 +7895,24 @@ private class AccountLoginView(
     // 不记墓碑假结算。
     private val orphanedWebViews = mutableListOf<WebView>()
     private var gateMessageShown = false
+    private var statusView: TextView? = null
+    private fun showStatus(text: String, retry: Boolean = false) {
+        handler.post {
+            val tv = statusView ?: TextView(context).apply {
+                setPadding(48, 48, 48, 48); textSize = 16f
+                setBackgroundColor(0xFFFFFFFF.toInt())
+                container.addView(this, FrameLayout.LayoutParams(-1, -2))
+                statusView = this
+            }
+            tv.text = text
+            tv.setOnClickListener(if (retry) {
+                { webView?.reload(); showStatus("正在加载登录页…") }
+            } else null)
+            tv.visibility = View.VISIBLE
+            container.bringChildToFront(tv)
+        }
+    }
+    private fun hideStatus() { handler.post { statusView?.visibility = View.GONE } }
 
     // 销毁可重试:任一步失败保留 WebView/子窗/SW 句柄与登记,
     // 不 unregister 丢弃;销毁前关活 WS/EventSource/XHR/fetch。
@@ -8012,6 +8035,24 @@ private class AccountLoginView(
 
     private fun destroyForGate(fromWatchdog: Boolean = false): Boolean =
         teardownLogin(true, fromWatchdog = fromWatchdog)
+
+    private fun isPublicHttps(url: String): Boolean {
+        val uri = try { URI(url) } catch (e: Exception) { return false }
+        if (uri.scheme != "https" || uri.userInfo != null) return false
+        if (uri.port != -1 && uri.port != 443) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host == "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return false
+        // IPv4 字面量:只放公网段,私网/回环/链路本地拒。
+        val parts = host.split(".")
+        if (parts.size == 4 && parts.all { it.toIntOrNull() != null }) {
+            val a = parts[0].toInt(); val b = parts[1].toInt()
+            if (a == 10 || a == 127 || a == 0 || (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) || (a == 169 && b == 254) || a >= 224
+            ) return false
+        }
+        if (host.contains(":")) return false
+        return host.contains(".")
+    }
 
     private fun allowedUrl(
         url: String?, allowedHosts: List<String>, isMainFrame: Boolean = false,
@@ -8232,6 +8273,7 @@ private class AccountLoginView(
             if (gateChannel == "custom") gateOrigin else null,
             includeIdp = gateChannel != "custom",
             includeCaptcha = gateChannel != "custom",
+            loginMode = true,
         )
         try {
             // 必须在任何加载前绑定 profile,否则落默认 profile 串号。
@@ -8256,6 +8298,10 @@ private class AccountLoginView(
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = false
             safeBrowsingEnabled = true
+            // 去掉 "; wv" 标记:部分站点对 WebView UA 直接白屏/拒登。
+            userAgentString = userAgentString.replace("; wv", "")
+            loadWithOverviewMode = true
+            useWideViewPort = true
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
         wv.setDownloadListener { _, _, _, _, _ -> /* 下载一律拒绝 */ }
@@ -8274,12 +8320,30 @@ private class AccountLoginView(
                     "text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)),
                 )
                 if (!gateOpenNow()) return empty
-                if (!allowed(request.url.toString(), request.isForMainFrame)) return empty
-                return null
+                if (allowed(request.url.toString(), request.isForMainFrame)) return null
+                // 登录面子资源:站点 JS/CSS/字体在 CDN 域,全拦必白屏。
+                // 只放 https GET/HEAD 公网主机(私网/localhost 拒);
+                // 主帧导航与非 GET(fetch POST 等)仍严格白名单,
+                // 第三方 cookie 已关,隔离不放开。
+                if (!request.isForMainFrame &&
+                    (request.method == "GET" || request.method == "HEAD") &&
+                    isPublicHttps(request.url.toString())
+                ) return null
+                return empty
             }
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 if (!gateOpenNow() || !allowed(url, true)) { view.stopLoading(); return }
+                showStatus("正在加载登录页…")
                 view.evaluateJavascript(guardJs, null)
+            }
+            override fun onPageFinished(view: WebView, url: String) { hideStatus() }
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest,
+                error: android.webkit.WebResourceError,
+            ) {
+                if (request.isForMainFrame) {
+                    showStatus("登录页加载失败(网络或站点拒绝)。点此重试。", retry = true)
+                }
             }
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
