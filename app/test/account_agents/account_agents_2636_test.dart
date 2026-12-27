@@ -96,7 +96,7 @@ void main() {
     expect(kt.contains('NW.prototype=OW.prototype;'), isFalse);
     expect(kt.contains('WebTransport'), isTrue);
     expect(kt.contains('fetchLater'), isTrue);
-    expect(kt.contains("redirect='error'"), isTrue);
+    expect(kt.contains("LOGINMODE?'follow':'error'"), isTrue); // 登录面跟随重定向,DOM 面 error
     expect(kt.contains('accounts.google.com'), isTrue);
     expect(kt.contains('POST_DOM_TRUNCATED'), isTrue);
     // Dart/Kotlin IdP 集一致。

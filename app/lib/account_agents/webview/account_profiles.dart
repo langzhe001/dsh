@@ -422,6 +422,14 @@ abstract final class AccountProfileStoreBridge {
     };
   }
 
+  static Future<bool> loginGoBack() async {
+    try {
+      return await _channel.invokeMethod<bool>('loginGoBack') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<bool> isSupported() async {
     final ok = await _channel.invokeMethod<bool>('isSupported') ?? false;
     _supportedCache = ok;

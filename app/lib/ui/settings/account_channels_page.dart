@@ -796,7 +796,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
         await _store.confirmFirstAuth(fresh, loginConfirmed: true, source: source);
       }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录已确认,回列表打开开关即可启用')));
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('登录已确认。回列表:打开账号开关启用,再到额度板点「确认额度」(填已用%,没用过填0),然后测试发送')));
         Navigator.of(context).pop();
       }
     } catch (e) {
@@ -816,7 +816,16 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
       _params = null;
       unawaited(AccountProfileStoreBridge.destroyLoginView(widget.account));
     }
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        // 返回键先退网页历史(OAuth 多步),无历史才离页。
+        if (!await AccountProfileStoreBridge.loginGoBack() && context.mounted) {
+          Navigator.of(context).pop();
+        }
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: Text('登录 · ${widget.account.label}'),
         actions: [
@@ -867,6 +876,7 @@ class _AccountLoginPageState extends ConsumerState<AccountLoginPage> {
                 ),
               ],
             ),
+      ),
     );
   }
 }

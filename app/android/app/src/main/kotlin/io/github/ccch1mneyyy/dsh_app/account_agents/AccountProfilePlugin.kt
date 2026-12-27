@@ -276,6 +276,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "isSupported" -> result.success(supported)
+            "loginGoBack" -> result.success(AccountLoginView.goBackActive())
             "harkRequest" -> harkRequest(call, result)
             "cueSend" -> cueSend(call, result)
             "xiaodouSend" -> xiaodouSend(call, result)
@@ -482,7 +483,18 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             }
                             val profile = store.getProfile(name)
                                 ?: return result.error("PROFILE_MISSING", name, null)
-                            val cookie = profile.cookieManager.getCookie(url)
+                            try { profile.cookieManager.flush() } catch (_: Exception) { }
+                            // 会话 cookie 可能 Path=/app 等子路径,只查
+                            // 根路径会漏捕获致确认恒失败:多路径合并。
+                            val cookieParts = linkedMapOf<String, String>()
+                            for (u in listOf(url, url.trimEnd('/') + "/app", url.trimEnd('/') + "/chat", url.trimEnd('/') + "/login")) {
+                                val c = try { profile.cookieManager.getCookie(u) } catch (_: Exception) { null }
+                                if (!c.isNullOrEmpty()) for (part in c.split(";")) {
+                                    val kv = part.trim().split("=", limit = 2)
+                                    if (kv.size == 2) cookieParts[kv[0].trim()] = kv[1].trim()
+                                }
+                            }
+                            val cookie = cookieParts.entries.joinToString("; ") { "${it.key}=${it.value}" }
                             // verified 会话 cookie 名核实:任意 cookie
                             // (统计/访客/cf)不算登录。已知渠道认会话名,
                             // 其余认 session/auth/token 名形态且值非空。
@@ -573,7 +585,7 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "cue" -> setOf("cue_session_id")
             "grok" -> setOf("auth_token", "sso", "sso-rw")
             "hark" -> setOf("better-auth.session_token", "__secure-better-auth.session_token")
-            "muse" -> setOf("session", "session_id", "sessionid", "auth_session", "muse_session", "__secure-session", "__host-session")
+            "muse" -> setOf("session", "session_id", "sessionid", "auth_session", "muse_session", "__secure-session", "__host-session", "hatch_sess", "__host-sess", "sess")
             "instinct" -> setOf("session", "session_id", "sessionid", "auth_session", "__secure-session", "__host-session")
             // custom 站点会话名未知:认常见框架精确名(仍精确匹配+
             // 值核实),否则多数自建站捕获恒空成死路。
@@ -586,7 +598,16 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             )
             else -> emptySet()
         }
-        return names.any { it in exact }
+        if (names.any { it in exact }) return true
+        // 通用兜底:站点会话名改版不该让确认恒失败成死路。
+        // 名含 sess/auth/token 且非提示/计数/访客类,值已核实。
+        return names.any { name ->
+            val n = name.lowercase()
+            (n.contains("sess") || n.contains("auth") || n.contains("token")) &&
+                !n.contains("hint") && !n.contains("count") &&
+                !n.contains("guest") && !n.contains("csrf") &&
+                !n.contains("xsrf") && n.length <= 64
+        }
     }
 
     private fun decryptCookie(profileId: String): String? {
@@ -6093,6 +6114,16 @@ private fun trafficGuardJs(
                   var e=new U(EXACTORIGIN);
                   return x.hostname===e.hostname&&((x.port||'443')===(e.port||'443'));
                 }
+                if(LOGINMODE){
+                  var lh=x.hostname.toLowerCase();
+                  if(lh==='localhost'||lh.endsWith('.local')||lh.endsWith('.internal'))return false;
+                  var lp=lh.split('.');
+                  if(lp.length===4&&lp.every(function(q){return /^\d+$/.test(q);})){
+                    var la=+lp[0],lb=+lp[1];
+                    if(la===10||la===127||la===0||(la===172&&lb>=16&&lb<=31)||(la===192&&lb===168)||(la===169&&lb===254)||la>=224)return false;
+                  }
+                  return lh.indexOf('.')>0;
+                }
                 if(x.port&&x.port!=='443')return false;
                 var kind=hostKind(x.hostname.toLowerCase());
                 if(purposeOk(kind,purpose))return true;
@@ -6161,17 +6192,19 @@ private fun trafficGuardJs(
               // 子资源放 https:,帧/表单仍白名单,connect 仍白名单
               // (fetch 守卫同查),DOM 面不变。
               var sub=LOGINMODE?'https:':https;
+              var conn=LOGINMODE?('https: wss:'):https;
+              var frm=LOGINMODE?'https:':https;
               var csp="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: "+sub+
                 "; style-src 'unsafe-inline' data: blob: "+sub+
                 "; img-src data: blob: "+sub+
                 "; font-src data: blob: "+sub+
                 "; media-src data: blob: "+sub+
-                "; connect-src data: blob: "+https+" "+wss+
-                "; frame-src 'self' "+https+
-                "; child-src 'self' "+https+
-                "; worker-src 'none'; object-src 'none'"+
-                "; form-action 'self' "+https+
-                "; base-uri 'self' "+https+
+                "; connect-src data: blob: "+conn+" "+wss+
+                "; frame-src 'self' "+frm+
+                "; child-src 'self' "+frm+
+                "; worker-src "+(LOGINMODE?"blob: https:":"'none'")+"; object-src 'none'"+
+                "; form-action 'self' "+frm+
+                "; base-uri 'self' "+frm+
                 "; manifest-src data: blob: "+sub+
                 "; prefetch-src "+sub;
               var meta=doc.createElement('meta');
@@ -6234,7 +6267,7 @@ private fun trafficGuardJs(
                 if(init){for(k in init)merged[k]=init[k];}
               }catch(e){return P.reject(e);}
               if(merged.mode==='no-cors')return rejected();
-              merged.redirect='error';
+              merged.redirect=LOGINMODE?'follow':'error';
               var controller=null,origSignal=merged.signal||null;
               try{
                 if(win.AbortController){
@@ -8227,7 +8260,10 @@ private class AccountLoginView(
                 var swOk = true
                 try {
                     uninstallSw = ServiceWorkerGuard.install { url, isMainFrame ->
-                        gateOpenNow() && allowedUrl(url, allowedHosts, isMainFrame)
+                        gateOpenNow() && (allowedUrl(url, allowedHosts, isMainFrame) ||
+                            isPublicHttps(url) ||
+                            url.startsWith("data:") || url.startsWith("blob:") ||
+                            url == "about:blank")
                     }
                 } catch (e: Exception) {
                     swOk = false
@@ -8246,6 +8282,7 @@ private class AccountLoginView(
                     try {
                         val wv = makeWebView(profileId!!, allowedHosts)
                         webView = wv
+                        active = this
                         container.addView(wv, FrameLayout.LayoutParams(-1, -1))
                         wv.loadUrl(loginUrl!!)
                         handler.postDelayed(gateWatchdog, 250)
@@ -8296,20 +8333,36 @@ private class AccountLoginView(
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             setSupportMultipleWindows(true)
-            javaScriptCanOpenWindowsAutomatically = false
+            javaScriptCanOpenWindowsAutomatically = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
             safeBrowsingEnabled = true
             // 去掉 "; wv" 标记:部分站点对 WebView UA 直接白屏/拒登。
             userAgentString = userAgentString.replace("; wv", "")
             loadWithOverviewMode = true
             useWideViewPort = true
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
-        wv.setDownloadListener { _, _, _, _, _ -> /* 下载一律拒绝 */ }
+        CookieManager.getInstance().setAcceptCookie(true)
+        // 登录面第三方 cookie 开:OAuth/验证码跨站帧必需;
+        // 隔离靠每账号独占 profile,不靠关第三方 cookie。
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        wv.setDownloadListener { _, _, _, _, _ ->
+            showStatus("下载已拦截。登录不需要下载,请继续在页面登录。")
+        }
         wv.webViewClient = object : WebViewClient() {
             private fun allowed(url: String?, isMainFrame: Boolean = false): Boolean =
                 allowedUrl(url, allowedHosts, isMainFrame)
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                !gateOpenNow() || !allowed(request.url.toString(), request.isForMainFrame)
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (!gateOpenNow()) return true
+                val u = request.url.toString()
+                // 登录导航放公网 https:OAuth 跳转域繁多
+                // (GitHub/Facebook/微软/苹果等),白名单必死路;
+                // 私网/非 https 仍拦,cookie 捕获仍只认绑定域。
+                return !(allowed(u, request.isForMainFrame) || isPublicHttps(u))
+            }
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest,
@@ -8325,14 +8378,13 @@ private class AccountLoginView(
                 // 只放 https GET/HEAD 公网主机(私网/localhost 拒);
                 // 主帧导航与非 GET(fetch POST 等)仍严格白名单,
                 // 第三方 cookie 已关,隔离不放开。
-                if (!request.isForMainFrame &&
-                    (request.method == "GET" || request.method == "HEAD") &&
-                    isPublicHttps(request.url.toString())
-                ) return null
+                // 登录面全公网 https 放行(含 fetch POST 到 API 域/
+                // 验证码域);私网/localhost/非 https 仍拦。
+                if (isPublicHttps(request.url.toString())) return null
                 return empty
             }
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                if (!gateOpenNow() || !allowed(url, true)) { view.stopLoading(); return }
+                if (!gateOpenNow() || !(allowed(url, true) || isPublicHttps(url))) { view.stopLoading(); return }
                 showStatus("正在加载登录页…")
                 view.evaluateJavascript(guardJs, null)
             }
@@ -8347,13 +8399,22 @@ private class AccountLoginView(
             }
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
+                showStatus("证书校验失败,已拦截。检查网络/代理后点此重试。", retry = true)
+            }
+            override fun onReceivedHttpError(
+                view: WebView, request: WebResourceRequest,
+                errorResponse: android.webkit.WebResourceResponse,
+            ) {
+                if (request.isForMainFrame && errorResponse.statusCode >= 400) {
+                    showStatus("登录页返回 ${errorResponse.statusCode}。点此重试,或换网络再试。", retry = true)
+                }
             }
         }
         wv.webChromeClient = object : WebChromeClient() {
             override fun onCreateWindow(
                 view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message,
             ): Boolean {
-                if (!isUserGesture || !gateOpenNow()) return false
+                if (!gateOpenNow()) return false // OAuth 弹窗常非手势触发
                 // 弹窗同 profile:子 WebView 绑同一 profileId,同白名单。
                 // 建面失败孤儿已保留句柄,不抛穿 ChromeClient。
                 val child = try {
@@ -8391,7 +8452,20 @@ private class AccountLoginView(
 
     override fun getView(): View = container
 
+    companion object {
+        @Volatile var active: AccountLoginView? = null
+        fun goBackActive(): Boolean {
+            val v = active ?: return false
+            val child = v.children.lastOrNull()
+            if (child != null && child.canGoBack()) { child.goBack(); return true }
+            val wv = v.webView ?: return false
+            if (wv.canGoBack()) { wv.goBack(); return true }
+            return false
+        }
+    }
+
     override fun dispose() {
+        if (active === this) active = null
         // dispose 后 teardown 未确认由 teardownLogin 退避
         // 续排续重试(A3 去重),不丢句柄永久待结算;帽后
         // dispose 属人工重试重置窗口。
