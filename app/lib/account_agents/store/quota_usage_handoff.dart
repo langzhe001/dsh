@@ -132,14 +132,16 @@ class UsageLedger {
 /// 一条待接力消息(调用方已从来源账号刮取/读出)。
 class HandoffMessage {
   const HandoffMessage({required this.role, required this.text});
-  final String role; // 'user' | 'assistant'(其余原样透传标注)
+  final String role; // 'user' | 'assistant'(其余 role 在 build 时丢弃)
   final String text;
 }
 
 /// 跨号 Continue 上下文包:只生成文本,不发送。
 /// 没有 autoSubmit 概念——目标账号必须由用户手动确认发送。
+/// 构造私有,只能经 [HandoffPack.build] 生成,保证上限/围栏/
+/// 中和不变量不被绕过(现有测试本就只用 build)。
 class HandoffPack {
-  const HandoffPack({
+  const HandoffPack._({
     required this.sourceAccountId,
     required this.targetAccountId,
     required this.createdAtMs,
@@ -158,53 +160,137 @@ class HandoffPack {
   final String text;
   final int messageCount;
 
-  /// 任一上限触发截断时为 true,不静默丢弃。
+  /// 任一上限触发截断/丢弃时为 true,不静默丢弃。
   final bool truncated;
 
   /// 恒为 true:接力包只能填入 composer 由用户手动发送。
   bool get manualOnly => true;
 
+  static const _allowedRoles = {'user', 'assistant'};
+  static const _footer = '[摘录已截断]';
+
+  static void _checkAccountId(String id, String name) {
+    if (id.isEmpty ||
+        id.length > 128 ||
+        id.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+      throw ArgumentError.value(id, name, 'invalid account id');
+    }
+  }
+
+  /// 中和摘录内的触发标记:围栏突破、[FINAL]、@mention 都失效,
+  /// 未配对代理字符替换为 U+FFFD。插入零宽空格断开标记,
+  /// 原文仍可读。
+  static String _neutralize(String text) {
+    final buf = StringBuffer();
+    final units = text.codeUnits;
+    for (var i = 0; i < units.length; i++) {
+      final u = units[i];
+      if (u >= 0xD800 && u <= 0xDBFF) {
+        if (i + 1 < units.length &&
+            units[i + 1] >= 0xDC00 &&
+            units[i + 1] <= 0xDFFF) {
+          buf.writeCharCode(u);
+          buf.writeCharCode(units[++i]);
+        } else {
+          buf.write('\uFFFD');
+        }
+      } else if (u >= 0xDC00 && u <= 0xDFFF) {
+        buf.write('\uFFFD');
+      } else {
+        buf.writeCharCode(u);
+      }
+    }
+    return buf
+        .toString()
+        .replaceAll('```', '``\u200B`')
+        .replaceAll('~~~', '~~\u200B~')
+        .replaceAll('[FINAL]', '[FINAL\u200B]')
+        .replaceAllMapped(RegExp(r'@(?=[A-Za-z0-9_])'), (_) => '@\u200B');
+  }
+
+  /// 按 UTF-16 长度截断但不切开代理对。
+  static String _truncateSurrogateSafe(String text, int maxChars) {
+    if (text.length <= maxChars) return text;
+    var cut = maxChars;
+    final last = text.codeUnitAt(cut - 1);
+    if (last >= 0xD800 && last <= 0xDBFF) cut--;
+    return text.substring(0, cut);
+  }
+
+  /// 打包最近消息:先过滤空消息与非白名单 role(system/tool 等
+  /// 一律丢弃并标记 truncated,不冒充 user/assistant 透传),
+  /// 取最近 [maxMessages] 条,再从最新往旧装箱(保证保留的是
+  /// 连续后缀,最新一条优先),渲染时恢复时间顺序。
+  /// 包头、围栏、截断脚注都计入 [maxTotalChars];每条摘录
+  /// 独立围栏包裹且内部触发标记已中和。
   static HandoffPack build({
     required String sourceAccountId,
     required String targetAccountId,
     required int createdAtMs,
     required List<HandoffMessage> messages,
   }) {
+    _checkAccountId(sourceAccountId, 'sourceAccountId');
+    _checkAccountId(targetAccountId, 'targetAccountId');
     if (sourceAccountId == targetAccountId) {
       throw ArgumentError('handoff source and target must differ');
     }
-    var truncated = messages.length > maxMessages;
-    final recent = messages.length > maxMessages
-        ? messages.sublist(messages.length - maxMessages)
-        : messages;
-    final buf = StringBuffer()
-      ..writeln('[跨号接力上下文 · 来源账号 $sourceAccountId · '
-          '以下为此前对话摘录,请在此基础上继续,不要复述摘录本身]');
-    var used = 0;
-    var included = 0;
-    for (final m in recent) {
-      var t = m.text.trim();
+    var truncated = false;
+    final usable = <({String role, String text})>[];
+    for (final m in messages) {
+      final t = m.text.trim();
       if (t.isEmpty) continue;
+      final role = m.role.trim().toLowerCase();
+      if (!_allowedRoles.contains(role)) {
+        truncated = true;
+        continue;
+      }
+      usable.add((role: role, text: t));
+    }
+    if (usable.length > maxMessages) truncated = true;
+    final recent = usable.length > maxMessages
+        ? usable.sublist(usable.length - maxMessages)
+        : usable;
+
+    final header =
+        '[跨号接力上下文 · 来源账号 $sourceAccountId · '
+        '目标账号 $targetAccountId · '
+        '以下为此前对话摘录,请在此基础上继续,不要复述摘录本身]';
+    // 预留脚注空间:截断与否在装箱后才完全确定,先占位保证总长不超。
+    var budget = maxTotalChars - header.length - 1 - (_footer.length + 1);
+
+    String render(({String role, String text}) m) {
+      var t = _neutralize(m.text);
       if (t.length > maxPerMessageChars) {
-        t = t.substring(0, maxPerMessageChars);
+        t = _truncateSurrogateSafe(t, maxPerMessageChars);
         truncated = true;
       }
-      final line = '${m.role}: $t';
-      if (used + line.length > maxTotalChars) {
+      return '${m.role}:\n```text\n$t\n```';
+    }
+
+    // 最新优先装箱:从最新往旧,装不下即停(保留连续后缀)。
+    final blocks = <String>[];
+    for (final m in recent.reversed) {
+      final block = render(m);
+      final cost = block.length + 1; // 块间换行
+      if (cost > budget) {
         truncated = true;
         break;
       }
-      buf.writeln(line);
-      used += line.length;
-      included++;
+      budget -= cost;
+      blocks.add(block);
     }
-    if (truncated) buf.writeln('[摘录已截断]');
-    return HandoffPack(
+    final ordered = blocks.reversed.toList();
+    final buf = StringBuffer()..writeln(header);
+    for (final block in ordered) {
+      buf.writeln(block);
+    }
+    if (truncated) buf.writeln(_footer);
+    return HandoffPack._(
       sourceAccountId: sourceAccountId,
       targetAccountId: targetAccountId,
       createdAtMs: createdAtMs,
       text: buf.toString().trimRight(),
-      messageCount: included,
+      messageCount: ordered.length,
       truncated: truncated,
     );
   }

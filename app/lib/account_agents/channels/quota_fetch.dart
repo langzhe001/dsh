@@ -2,7 +2,8 @@
 // 借方法不抄代码):Cue GetAvailableCredits/GetFreeQuota,
 // 小豆 subscription/quota/summary。原版 quota_percent 为剩余百分比,
 // 本仓 quotaUsedPercent 为已用百分比,边界转换 used=100-remaining
-// 或直接按已用口径计算,钳制 0..100。
+// 或直接按已用口径计算,钳制 0..100。百分比一律向上取整
+// (ceil):宁可高估已用提前停号,不低估放行撞额度上限。
 // cookie 只在原生解密注入(AccountProfileStoreBridge.quotaFetch),
 // Dart 只收额度 JSON。抗风控:门开+verified+配代理拒绝直连,
 // 抓取间隔下限防高频撞风控,失败不改缓存、不轮换账号。
@@ -80,7 +81,7 @@ abstract final class QuotaFetch {
     final total = _num(fq, ['totalQuota', 'total_quota', 'maxQuota', 'max_quota']);
     if (total != null) {
       if (!total.isFinite || total <= 0 || left > total) return null;
-      return (((total - left) / total) * 100).round().clamp(0, 100);
+      return (((total - left) / total) * 100).ceil().clamp(0, 100);
     }
     return AntiBanPolicy.quotaWarnPercent;
   }
@@ -96,7 +97,7 @@ abstract final class QuotaFetch {
       // 换算守卫:剩余缺失/为负/超过上限=口径不明,返回未知
       // 不冒充已用 0%(假额度会放行撞风控)。
       if (remRaw == null || !remRaw.isFinite || remRaw < 0 || remRaw > capDaily) return null;
-      return (((capDaily - remRaw) / capDaily) * 100).round().clamp(0, 100);
+      return (((capDaily - remRaw) / capDaily) * 100).ceil().clamp(0, 100);
     }
     final periodic = _num(credits, [
       'periodicCredits',
@@ -108,7 +109,7 @@ abstract final class QuotaFetch {
     if ((periodic != null && !periodic.isFinite) || (total != null && !total.isFinite)) return null;
     if (periodic != null && periodic > 0 && total != null) {
       if (total < 0 || total > periodic) return null;
-      return (((periodic - total) / periodic) * 100).round().clamp(0, 100);
+      return (((periodic - total) / periodic) * 100).ceil().clamp(0, 100);
     }
     return _freeQuotaUsedPercent(payload);
   }
@@ -144,12 +145,12 @@ abstract final class QuotaFetch {
           final rawPct = _num(m, ['used_percent']);
           primaryPct = (rawPct == null || !rawPct.isFinite || rawPct < 0 || rawPct > 100)
               ? null
-              : rawPct.toInt();
+              : rawPct.ceil();
         }
       }
       if (totalSum > 0) {
         if (usedSum > totalSum) return null;
-        return (usedSum * 100 / totalSum).floor().clamp(0, 100);
+        return (usedSum * 100 / totalSum).ceil().clamp(0, 100);
       }
       if (primaryPct != null) return primaryPct;
     }

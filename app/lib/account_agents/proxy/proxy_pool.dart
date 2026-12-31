@@ -43,6 +43,7 @@ enum ProxyPoolError {
   manualPinMissing, // 手动钉定模式下账号无钉
   manualPinUnknownNode, // 手动钉指向清单外节点
   duplicateAccount, // 同账号重复分配,违反 1:1
+  duplicateEgress, // 同出口分配给多账号,assignAll 拒绝
   invalidAccount, // 账号 id 不合法
   invalidConfig, // 来源配置畸形(引用形/容量等)
   tlsDowngradeForbidden, // 试图降级 TLS/跳过校验
@@ -120,6 +121,7 @@ class ProxyPoolAssignment {
     required this.sourceKind,
     required this.pinning,
     this.nodeId,
+    this.endpointRef,
     this.template,
     this.provider,
     this.stickyUsername,
@@ -131,6 +133,7 @@ class ProxyPoolAssignment {
   final ProxyPoolSourceKind sourceKind;
   final ProxyNodePinning? pinning; // nodeList 才有;粘性为 null
   final String? nodeId; // nodeList
+  final String? endpointRef; // nodeList 节点端点引用(出口身份一部分)
   final ProxyStickyTemplate? template; // stickyTemplate
   final String? provider; // stickyTemplate 渲染用
   final String? stickyUsername; // {account}/{provider} 渲染结果
@@ -160,7 +163,12 @@ class ProxyPoolAssignment {
     ),
   };
 
-  String get egressKey => bindingAt(0).egressKey;
+  /// 出口身份含 endpointRef:同 nodeId 换端点/异 nodeId 同端点
+  /// 不得同键或异键冒充不同出口。粘性键已含模板 endpointRef。
+  String get egressKey => switch (sourceKind) {
+    ProxyPoolSourceKind.nodeList => 'pool:$poolId/$nodeId@$endpointRef',
+    ProxyPoolSourceKind.stickyTemplate => bindingAt(0).egressKey,
+  };
   String get availabilityKey => bindingAt(0).availabilityKey;
 
   Map<String, Object?> toJson() => {
@@ -169,6 +177,7 @@ class ProxyPoolAssignment {
     'sourceKind': sourceKind.name,
     if (pinning != null) 'pinning': pinning!.name,
     if (nodeId != null) 'nodeId': nodeId,
+    if (endpointRef != null) 'endpointRef': endpointRef,
     if (template != null) ...{
       'templateId': template!.templateId,
       'templateEndpointRef': template!.endpointRef,
@@ -325,6 +334,7 @@ class NodeListPoolSource implements ProxyPoolSource {
         sourceKind: kind,
         pinning: pinning,
         nodeId: node.nodeId,
+        endpointRef: node.endpointRef,
         observedEgressIp: node.observedEgressIp,
       );
 
@@ -371,7 +381,9 @@ class ProxyPool {
       source.resolve(accountId, provider: provider);
 
   /// 批量分配:同账号重复即抛(1:1),任一账号失败整批抛错,
-  /// 不产出「部分账号有出口、其余直连」的半成品。
+  /// 不产出「部分账号有出口、其余直连」的半成品。同出口
+  /// (同 egressKey,或 nodeList 同 endpointRef)分给多账号
+  /// 直接拒绝,不只告警后照常供数。
   List<ProxyPoolAssignment> assignAll(
     List<String> accountIds, {
     String? provider,
@@ -382,10 +394,20 @@ class ProxyPool {
       if (!seen.add(id))
         throw ProxyPoolException(ProxyPoolError.duplicateAccount, id);
     }
-    return [
+    final assignments = [
       for (final id in accountIds)
         assign(id, provider: providerOf?.call(id) ?? provider),
     ];
+    final egressSeen = <String>{};
+    for (final a in assignments) {
+      final dupKey = !egressSeen.add(a.egressKey);
+      final dupEndpoint = a.sourceKind == ProxyPoolSourceKind.nodeList &&
+          !egressSeen.add('endpoint:${a.endpointRef}');
+      if (dupKey || dupEndpoint) {
+        throw ProxyPoolException(ProxyPoolError.duplicateEgress, a.accountId);
+      }
+    }
+    return assignments;
   }
 
   /// 超额+撞出口告警(分配期):账号数>容量必然撞节点/会话;

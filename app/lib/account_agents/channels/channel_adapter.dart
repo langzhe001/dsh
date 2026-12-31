@@ -149,14 +149,61 @@ ChannelDescriptor? descriptorForAccount(AccountRecord account) {
   );
 }
 
+/// 渠道层类型化发送异常:带提交三态与错误分类,调用方据此
+/// 落盘停号/判回退,不再靠 StateError 裸串猜三态。
+class ChannelSendException implements Exception {
+  ChannelSendException(this.message, {required this.outcome, this.kind = ChannelErrorKind.unknown});
+  final String message;
+  final TurnOutcome outcome;
+  final ChannelErrorKind kind;
+  @override
+  String toString() => 'ChannelSendException($outcome,$kind): $message';
+}
+
 abstract final class ChannelFlow {
   /// 发送精确 cookie 门:sendOnce/桥层直调也须 verified+精确标记,
   /// 自证/needsAuth/未认证不得绕 sendWithAntiBan 发送。
+  /// 抛类型化渠道异常(kind=auth,未提交),不再抛裸 StateError。
   static void requireVerifiedSend(AccountRecord a) {
     if (!a.authenticated || a.needsAuth ||
         a.authSource != AuthSource.verified || !a.authCookieExact) {
-      throw StateError('SEND_VERIFIED_COOKIE_REQUIRED');
+      throw ChannelSendException('SEND_VERIFIED_COOKIE_REQUIRED',
+          outcome: TurnOutcome.notSubmitted, kind: ChannelErrorKind.auth);
     }
+  }
+
+  /// sendOnce 直调共享守卫(muse/hark/cue/小豆共用,防绕
+  /// sendWithAntiBan 选号):needsAuth/未认证、未启用、未确认
+  /// 风险、冷却中、额度未知/过期/来源不符、额度 >=100 一律
+  /// 未提交拒发;muse 额度 >=85 加严拒发保号。返回 null 才可发;
+  /// 调用方以本渠道异常类型(notSubmitted)抛出返回的 kind/文案。
+  static ({ChannelErrorKind kind, String message})? sendOnceGuardBlock(
+      AccountRecord a, int nowMs) {
+    if (a.needsAuth || !a.authenticated) {
+      return (kind: ChannelErrorKind.auth, message: '账号登录已失效(NeedsAuth),须人工重新登录,未提交拒发');
+    }
+    if (!a.enabled) {
+      return (kind: ChannelErrorKind.unknown, message: '账号未启用,未提交拒发');
+    }
+    if (a.riskAcknowledgedMs <= 0) {
+      return (kind: ChannelErrorKind.unknown, message: '账号未确认封号风险,未提交拒发');
+    }
+    if (a.cooldownUntilMs > nowMs) {
+      return (kind: ChannelErrorKind.rateLimited, message: '账号冷却中,未提交拒发');
+    }
+    if (a.quotaUsedPercent == null ||
+        a.quotaStale(nowMs) ||
+        !AntiBanPolicy.validQuotaSource(a)) {
+      return (kind: ChannelErrorKind.unknown, message: '额度未知/过期/来源不符,未提交拒发(先确认额度)');
+    }
+    if (a.quotaUsedPercent! >= AntiBanPolicy.quotaStopPercent) {
+      return (kind: ChannelErrorKind.quotaExhausted, message: '额度已耗尽(>=100%),未提交拒发');
+    }
+    if (a.channel == AccountChannel.muse &&
+        a.quotaUsedPercent! >= AntiBanPolicy.quotaWarnPercent) {
+      return (kind: ChannelErrorKind.quotaExhausted, message: 'Muse 额度已用 >=85%,加严拒发保号');
+    }
+    return null;
   }
 
   /// 账号进入自动化流程前的全项检查:门/渠道匹配/启用/风险确认/
@@ -560,6 +607,14 @@ abstract final class ChannelFlow {
     return false;
   }
 
+  /// 否定封号/风控形态豁免:unbanned/not banned/risk-free
+  /// (折叠后 risk free)/no risk 等先剥除再判 banned/risk,
+  /// 同串其余停号词(captcha 等)不受影响仍停。输入须为
+  /// 小写空格分隔的折叠形态。
+  static String _stripNegatedBanRisk(String t) => t.replaceAll(
+      RegExp(r'\b(unbanned|not banned|never banned|no longer banned|risk free|no risk|without risk|not at risk)\b'),
+      ' ');
+
   // B8 预算作用域:classify 顶层入口统一重置预算/缓存,
   // 耗尽不跨调用污染后续 benign;结构分类/递归内层不重置
   // (预算仍封顶指数重入)。classifyResponse 自带预算域。
@@ -614,7 +669,10 @@ abstract final class ChannelFlow {
     }
     // 优先级:封号 > 验证码 > 429 > 风控 > auth。403 带验证码/
     // 风控文案不得抢先判 auth 清认证后重试撞风控。
-    if (hint.contains('banned') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁') || hint.contains('账号已禁用') || hint.contains('账户已停用')) {
+    // banned/risk 只认词界 token(brisk/risky 子串不算),且否定
+    // 形态(unbanned/not banned/risk-free/no risk)豁免不误停。
+    final effHint = _stripNegatedBanRisk(hint);
+    if (effHint.contains(' banned ') || hint.contains('account disabled') || hint.contains('deactivated') || hint.contains('封禁') || hint.contains('账号已禁用') || hint.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
     // 否定之否定按主体定类:quotaSolvedFailed/authNotVerified/
@@ -647,7 +705,7 @@ abstract final class ChannelFlow {
         RegExp(r'(^|[^a-z])waf([^a-z]|$)').hasMatch(hint) ||
         _weakWafScan(bodyHint) ||
         (hint.contains('cloudflare') && (hint.contains('challenge') || hint.contains('blocked') || hint.contains('ray id') || hint.contains('cf ray') || hint.contains('denied'))) ||
-        hint.contains('risk') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
+        effHint.contains(' risk ') || hint.contains('suspended') || hint.contains('风控') || hint.contains('风险控制') || hint.contains('安全验证') || hint.contains('异常访问')) {
       return ChannelErrorKind.riskControl;
     }
     if (hint.trim() == 'quota' || hint.contains('quota not done') || hint.contains('quota failed') || hint.contains('quota incomplete') || hint.contains('quota not met') || hint.contains('quota exceeded') || hint.contains('insufficient quota') || hint.contains('quota exhausted') ||
@@ -918,7 +976,7 @@ abstract final class ChannelFlow {
       'challenge', 'firewall', 'banned', 'security', 'unauthorized',
       'forbidden', 'expired', 'denied', '429', '401', '403',
     };
-    final toks = t.split(' ').toSet();
+    final toks = _stripNegatedBanRisk(t).split(' ').toSet();
     if (toks.intersection(stopWords).isEmpty &&
         !segment.contains('验证码') &&
         !segment.contains('风控') &&
@@ -974,8 +1032,8 @@ abstract final class ChannelFlow {
           tr.contains("'") || tr.contains(',') ||
           // B4:{quota} 无冒号畸形含停号词同样 fail-closed,
           // 与 Kotlin 畸形回退 quota 同表;{example} 无词放行。
-          RegExp(r'(quota|captcha|429|401|403|auth|login|risk|waf|blocked|challenge|firewall|banned|security|unauthorized|forbidden)')
-              .hasMatch(_foldPunct(_normBenign(tr))) ||
+          RegExp(r'(^| )(quota|captcha|429|401|403|auth|login|risk|waf|blocked|challenge|firewall|banned|security|unauthorized|forbidden)( |$)')
+              .hasMatch(' ${_stripNegatedBanRisk(_foldPunct(_normBenign(tr)))} ') ||
           tr.contains('验证码') || tr.contains('风控') ||
           tr.contains('限流') || tr.contains('封禁')) {
         final scan = tr.length > 8192
@@ -1299,7 +1357,7 @@ abstract final class ChannelFlow {
     return out;
   }
 
-  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting approval','waiting for approval','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','dismissed','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived','loading','loaded','ack','acknowledged','heartbeat','connected','connecting','reconnecting','syncing','fetching','typing','received','seen','unread','draft','online','normal','default','alive','ping','pong','subscribed','trial'};
+  static const _benign = {'ok','success','successful','succeeded','active','assigned','pending','running','processing','generating','thinking','streaming','in progress','queued','waiting','waiting for approval','unbanned','not banned','risk free','no risk','created','initialized','not started','completed','complete','done','finished','finish','ended','stopped','ready','idle','none','null','true','1','0','200','201','202','204','open','closed','resolved','approved','dismissed','cancelled','canceled','terminated','aborted','authenticated','enabled','available','provisioning','starting','waking','creating','accepted','sent','delivered','read','archived','loading','loaded','ack','acknowledged','heartbeat','connected','connecting','reconnecting','syncing','fetching','typing','received','seen','unread','draft','online','normal','default','alive','ping','pong','subscribed','trial'};
   static bool _benignValue(Object? v, [int depth = 0]) {
     if (depth > 12 || !_spendBudget()) return false;
     if (v == null) return true;
@@ -1532,7 +1590,7 @@ abstract final class ChannelFlow {
       final t = _normBenign(x).replaceAll(RegExp(r'[^a-z]+'), ' ');
       if (_negatedResolvedHint(t.trim()) != null) return true;
       if (_exactResolvedSubjectHint(t.trim()) != null) return false;
-      final toks = t.split(' ').toSet();
+      final toks = _stripNegatedBanRisk(t).split(' ').toSet();
       return toks.intersection(_typeErrTokens).isNotEmpty ||
           t.contains('rate limit') || t.contains('risk control') || t.contains('needs auth') || t.contains('login required') || t.contains('login wall') || t.contains('security check') || t.contains('invalid token') || t.contains('token expired') || t.contains('session expired');
     }
@@ -1603,6 +1661,8 @@ abstract final class ChannelFlow {
       // 只认裸键整名(quota_remaining/wafers 等正常键不误停)。
       if (k == 'waf') return 'security check';
       if (k == 'quota') return 'quota exceeded';
+      // 否定键(not_banned/risk_free)不误停;同键其余停号词仍停。
+      final effK = _stripNegatedBanRisk(k);
       for (final phrase in const [
         'captcha','need verify','needs verify','verification required',
         'challenge required','waf blocked','request blocked','account banned',
@@ -1615,7 +1675,7 @@ abstract final class ChannelFlow {
         'banned','风控','验证码','人机验证','滑块验证','安全验证','未登录',
         '登录失效','限流','封禁',
       ]) {
-        if (k.contains(phrase)) return phrase;
+        if (effK.contains(phrase)) return phrase;
       }
       return null;
     }
@@ -1976,7 +2036,10 @@ abstract final class ChannelFlow {
     }
     // 部分分类优先级:封号 > 验证码 > 429 > 风控 > auth > 协议。
     // NEEDS_AUTH 字样不得掩盖同串的封号/429(部分文本+错误终态)。
-    if (RegExp(r'(^| )BANNED( |$)').hasMatch(s) || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED') ||
+    // banned/risk 词界 + 否定豁免(UNBANNED/NOT BANNED/
+    // RISK FREE/NO RISK 不误停),同串其余停号词仍判。
+    final effS = _stripNegatedBanRisk(s.toLowerCase()).toUpperCase();
+    if (RegExp(r'(^| )BANNED( |$)').hasMatch(effS) || s.contains('ACCOUNT DISABLED') || s.contains('DEACTIVATED') ||
         raw.contains('封禁') || raw.contains('账号已禁用') || raw.contains('账户已停用')) {
       return ChannelErrorKind.banned;
     }
@@ -1991,7 +2054,7 @@ abstract final class ChannelFlow {
         raw.contains('稍后再试')) {
       return ChannelErrorKind.rateLimited;
     }
-    if (RegExp(r'(^| )RISK( |$)').hasMatch(s) || s.contains('SUSPENDED') ||
+    if (RegExp(r'(^| )RISK( |$)').hasMatch(effS) || s.contains('SUSPENDED') ||
         RegExp(r'(^|[^A-Z])WAF([^A-Z]|$)').hasMatch(s) || _weakWafScan(raw) ||
         s.contains('WEB APPLICATION FIREWALL') || s.contains('CHALLENGE PLATFORM') ||
         s.contains('ATTENTION REQUIRED') || s.contains('CF RAY') || s.contains('RAY ID') ||

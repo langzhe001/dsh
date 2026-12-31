@@ -170,6 +170,9 @@ class OpenAiCompatibleApiDescriptor {
         labels.any(
           (l) =>
               l.length > 63 ||
+              // punycode 标签(xn--)拒:IDN 同形混淆面不进
+              // baseUrl,须用户改用 ASCII 域名明示目的地。
+              l.startsWith('xn--') ||
               !RegExp(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?$').hasMatch(l),
         ) ||
         !RegExp(r'^[a-z]{2,}$').hasMatch(labels.last) ||
@@ -258,6 +261,10 @@ class OpenAiCompatibleApiDescriptor {
 /// 以 Authorization: Bearer 注入(OpenAI 兼容形态;不得把 key
 /// 放 query/URL);本层永不接触明文。返回 (status, body)。
 /// 宿主还须:不跟随跨 origin 重定向带凭据、限响应体积/超时。
+/// DNS-rebinding 合同(强制):出站前解析 host 并校验全部
+/// 解析 IP,任一落私网/回环/链路本地/保留段即拒绝连接;
+/// 连接须绑定已校验 IP(或等价的解析-连接一致性保证),
+/// 重定向逐跳重验,不得先验域名后任由二次解析换 IP。
 typedef ApiModelsTransport =
     Future<(int, String)> Function(
       OpenAiCompatibleApiDescriptor descriptor, {
@@ -349,8 +356,25 @@ class CliRootfsDescriptor {
       RegExp(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$').hasMatch(c);
 
   static final _envHijackKeyPattern = RegExp(
-    r'^(PATH|HOME|SHELL|TMPDIR|ENV|BASH_ENV|ZDOTDIR|PYTHONPATH|PYTHONHOME|NODE_OPTIONS|RUBYOPT|PERL5OPT|LD_.*|DYLD_.*|XDG_.*)$',
+    r'^(PATH|HOME|SHELL|TMPDIR|ENV|BASH_ENV|ZDOTDIR|PYTHONPATH|PYTHONHOME|NODE_OPTIONS|RUBYOPT|PERL5OPT|LD_.*|DYLD_.*|XDG_.*|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|GIT_.*|NPM_CONFIG_.*|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|BROWSER|EDITOR|PAGER)$',
   );
+
+  /// 解释器 eval 旗标:-c/-e/--eval/-Command/--command(含
+  /// =值形与大小写变体)即任意代码执行面,allowlist 命令的
+  /// fixedArgs 也不得带,prompt 只走 stdin 的不变量不被绕。
+  static bool _isEvalFlag(String a) {
+    final low = a.toLowerCase();
+    return a == '-c' ||
+        a == '-e' ||
+        low == '--eval' ||
+        low.startsWith('--eval=') ||
+        low == '-command' ||
+        low.startsWith('-command=') ||
+        low == '--command' ||
+        low.startsWith('--command=') ||
+        low.startsWith('-c=') ||
+        low.startsWith('-e=');
+  }
 
   static final _credentialKeyPattern = RegExp(
     r'(api[_-]?key|access[_-]?token|auth|bearer|cookie|credential|password|passwd|private[_-]?key|secret|session|token)',
@@ -376,6 +400,7 @@ class CliRootfsDescriptor {
           // 审批绕过旗标与审批不变量冲突,allowlist 命令也不得带。
           a.startsWith('--dangerously-') ||
           a == '--yolo' ||
+          _isEvalFlag(a) ||
           (prompt.isNotEmpty && a.contains(prompt))) {
         throw ArgumentError('CLI_ARG_REJECTED');
       }

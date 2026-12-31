@@ -696,7 +696,7 @@ abstract final class DomSender {
       if (account.authSource != AuthSource.verified || !account.authCookieExact) {
         throw DomSendException('登录未经 cookie 核实(用户自证),拒绝 DOM 发送', outcome: TurnOutcome.notSubmitted);
       }
-      if (account.hasProxy) {
+      if (account.proxyConfigured) {
         throw DomSendException('代理尚未接线:拒绝直连发送防出口泄漏', outcome: TurnOutcome.notSubmitted);
       }
       final block = ChannelFlow.startBlock(account, now);

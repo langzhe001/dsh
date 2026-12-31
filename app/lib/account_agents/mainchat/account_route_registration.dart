@@ -302,19 +302,54 @@ bool isAccountAgentId(String? agentId) {
 String? accountRoleIdOf(String? agentId) =>
     isAccountAgentId(agentId) ? accountAgentBaseId(agentId!.trim()).substring(accountAgentIdPrefix.length) : null;
 
+/// Whether [model] names an account-channel role, in any shape a seat or
+/// session may carry it: the bare role id (`account:muse:acct-1`), or a
+/// route-qualified id (`custom-account-channels/account:muse:acct-1`).
+/// A generic backend seat (e.g. `dsh`) whose model is an account role is
+/// an account seat for guard purposes even though its agent id is not.
+bool isAccountModelId(String? model) {
+  if (model == null) return false;
+  final m = model.trim();
+  if (m.startsWith(accountAgentIdPrefix)) {
+    return _roleIdPattern.hasMatch(m.substring(accountAgentIdPrefix.length));
+  }
+  final slash = m.indexOf('/');
+  if (slash <= 0) return false;
+  final route = m.substring(0, slash);
+  final tail = m.substring(slash + 1);
+  return isAccountRouteId(route) ||
+      (tail.startsWith(accountAgentIdPrefix) && _roleIdPattern.hasMatch(tail.substring(accountAgentIdPrefix.length)));
+}
+
+/// Whether [route] is the account-channels route (by id or display name).
+bool isAccountRouteId(String? route) {
+  if (route == null) return false;
+  final r = route.trim();
+  return r == accountRouteId || r == accountRouteName;
+}
+
+/// The one guard predicate: a seat is an account seat if ANY of its agent
+/// id, its model, or its route says so. Judging by agent id alone missed
+/// generic-backend seats seated on the account route/model.
+bool isAccountSeat({String? agentId, String? model, String? route}) =>
+    isAccountAgentId(agentId) || isAccountModelId(model) || isAccountRouteId(route);
+
 /// Global new-chat defaults (hive_state's keepDefaults: per-agent
 /// model/mode/effort picks) must skip account agents: their model is fixed
 /// by the seat's role and they have no permission mode or effort knob, so
 /// pushing defaults for them would at best be noise and at worst re-point
-/// the seat at a model the bridge does not serve.
-bool shouldSkipHiveDefaults(String agentId) => isAccountAgentId(agentId);
+/// the seat at a model the bridge does not serve. [model]/[route] cover
+/// generic-backend seats whose default model is an account role.
+bool shouldSkipHiveDefaults(String agentId, {String? model, String? route}) =>
+    isAccountSeat(agentId: agentId, model: model, route: route);
 
 /// [defaults] with every account-agent entry removed — the map the hive
 /// defaults provider should hand to keepDefaults. Non-account entries pass
-/// through untouched and in order.
-Map<String, T> filterHiveDefaults<T>(Map<String, T> defaults) => {
+/// through untouched and in order. When [modelOf] is given, entries whose
+/// picked model is an account role are removed too, whatever the agent id.
+Map<String, T> filterHiveDefaults<T>(Map<String, T> defaults, {String? Function(T value)? modelOf}) => {
   for (final entry in defaults.entries)
-    if (!shouldSkipHiveDefaults(entry.key)) entry.key: entry.value,
+    if (!shouldSkipHiveDefaults(entry.key, model: modelOf?.call(entry.value))) entry.key: entry.value,
 };
 
 /// Bypass permission modes (agent_settings_state.agentModeIsBypass's set).
@@ -327,21 +362,23 @@ bool isHiveBypassMode(String? mode) => mode != null && hiveBypassModes.contains(
 /// Bypass escalation must skip account agents entirely: there is no local
 /// tool-permission surface behind a web-account channel, and a synthetic
 /// host-side auto-approval for one would approve asks nobody reviewed.
-bool shouldSkipHiveBypass(String agentId) => isAccountAgentId(agentId);
+bool shouldSkipHiveBypass(String agentId, {String? model, String? route}) =>
+    isAccountSeat(agentId: agentId, model: model, route: route);
 
 /// The bypass mode to escalate [agentId] to, or null when escalation must
 /// not happen. For non-account agents this returns [fallbackMode] (what
 /// agentBypassModeFor computed); for account agents always null, whatever
-/// the fallback says.
-String? hiveBypassModeFor(String agentId, {required String fallbackMode}) =>
-    shouldSkipHiveBypass(agentId) ? null : fallbackMode;
+/// the fallback says. [model]/[route] catch generic-backend seats seated
+/// on an account role/route.
+String? hiveBypassModeFor(String agentId, {required String fallbackMode, String? model, String? route}) =>
+    shouldSkipHiveBypass(agentId, model: model, route: route) ? null : fallbackMode;
 
 /// The permission mode a seat may actually be given: account seats get no
 /// mode at all (null — the field is omitted from the spec), so neither a
 /// bypass mode nor a stored default mode can attach to them. Non-account
 /// seats keep [requestedMode] unchanged.
-String? guardedHiveSeatMode(String agentId, String? requestedMode) =>
-    isAccountAgentId(agentId) ? null : requestedMode;
+String? guardedHiveSeatMode(String agentId, String? requestedMode, {String? model, String? route}) =>
+    isAccountSeat(agentId: agentId, model: model, route: route) ? null : requestedMode;
 
 /// Why an account seat may not be built, or [eligible] when it may.
 enum HiveAccountIneligibility {

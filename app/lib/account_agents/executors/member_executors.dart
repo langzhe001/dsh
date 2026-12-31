@@ -10,6 +10,10 @@ import '../store/anti_ban_policy.dart' show AccountReservation;
 /// 一轮成员发送结果:文本或抛错;提交三态由渠道层判定。
 /// reservation 为编排器已预留的抗封占号:传入时渠道层不得
 /// 二次 pickAndReserve(双重预留必自撞忙碌),释放归派发方。
+/// transport 合同:凡执行器/transport 自行出站 HTTP,须防
+/// DNS-rebinding——解析后校验全部 IP,私网/回环/链路本地/
+/// 保留段解析结果一律拒绝,连接绑定已校验 IP,重定向逐跳
+/// 重验;只验域名形态不算满足合同。
 typedef MemberSend = Future<String> Function(String prompt, {AccountReservation? reservation});
 
 /// 平台已受理回调(期2 outbox 幂等):渠道确认平台受理的

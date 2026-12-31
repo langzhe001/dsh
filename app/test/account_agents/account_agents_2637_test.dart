@@ -28,7 +28,7 @@ AccountRecord _rec(AccountChannel c, {String id = 'a2637', String? origin}) => A
       authCookieExact: true,
       riskAcknowledgedMs: 1,
       quotaUsedPercent: 10,
-      quotaSource: 'manual',
+      quotaSource: c == AccountChannel.cue || c == AccountChannel.xiaodou ? 'fetched' : 'manual',
       quotaUpdatedMs: DateTime.now().millisecondsSinceEpoch,
       createdMs: 1,
     );

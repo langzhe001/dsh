@@ -314,8 +314,8 @@ void main() {
         prompt: 'p',
       );
       expect(r1.error, isA<StateError>());
-      expect(r1.state, OutboxState.pending);
-      expect(outbox.canSend('oa4'), isTrue);
+      expect(r1.state, OutboxState.noReply);
+      expect(outbox.canSend('oa4'), isFalse);
       expect(legacyCalls, 0); // 不降级无受理保证发送
       registerAccepted('ext-d7', (p, onAccepted) async {
         await onAccepted();
@@ -323,7 +323,7 @@ void main() {
       });
       final r2 = await Orchestrator.dispatchOnce(
         outbox: outbox,
-        idempotencyKey: 'oa4',
+        idempotencyKey: 'oa4b',
         target: _target('ext-d7'),
         prompt: 'p',
       );
@@ -434,7 +434,8 @@ void main() {
 
     test('正对照:显式注册的已知安全工具才可自动批', () async {
       final q = ApprovalQueue(prefs: prefs);
-      ApprovalQueue.registerAutoApproveTool('phase02d_read');
+      await ApprovalQueue.setAuditConsent(true);
+      await ApprovalQueue.registerAutoApproveTool('phase02d_read');
       addTearDown(
           () => ApprovalQueue.unregisterAutoApproveTool('phase02d_read'));
       final r = req('ap-d3', 'phase02d_read', auto: true);

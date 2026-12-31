@@ -17,7 +17,8 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../secrets/secure_storage.dart';
-import '../gate/account_channel_gate.dart' show isValidAccountId;
+import '../gate/account_channel_gate.dart'
+    show AccountChannel, AccountChannelGate, AccountGateClosedException, isValidAccountId;
 
 final class AccountVault {
   AccountVault({AppSecureStorage? storage, SharedPreferences? prefs})
@@ -227,10 +228,47 @@ final class AccountVault {
     await _saveRecords(records);
   }
 
-  Future<String?> get(String accountId, String kind) => _serialized(() => _get(accountId, kind));
+  /// 凭据 kind 判定(归一剥分隔/零宽):token/password/secret/
+  /// api-key/credential/session 等。proxyUrl 与 cookie: 捕获
+  /// 标记豁免——前者 store 设置/迁移路径门关也须读,后者只存
+  /// 掩码标记,原始 cookie 永不进 Dart vault。
+  static bool isCredentialKind(String kind) {
+    final n = kind
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]'), '');
+    if (n == 'proxyurl' || kind.startsWith('cookie:')) return false;
+    return RegExp(
+      r'token|password|passwd|secret|apikey|accesskey|credential|privatekey|session|cookie|bearer|authorization|otp|totp|passcode|mnemonic',
+    ).hasMatch(n);
+  }
 
-  Future<String?> _get(String accountId, String kind) async {
+  /// 读凭据须过门:给了 [channel] 查逐渠道门(custom 另查
+  /// [customOrigin]),凭据 kind 未给渠道至少查总门;门关抛
+  /// AccountGateClosedException,不供数。非凭据 kind 不查门。
+  Future<String?> get(
+    String accountId,
+    String kind, {
+    AccountChannel? channel,
+    String? customOrigin,
+  }) => _serialized(
+    () => _get(accountId, kind, channel: channel, customOrigin: customOrigin),
+  );
+
+  Future<String?> _get(
+    String accountId,
+    String kind, {
+    AccountChannel? channel,
+    String? customOrigin,
+  }) async {
     _checkId(accountId, kind);
+    if (channel != null) {
+      AccountChannelGate.require(channel);
+      if (channel == AccountChannel.custom) {
+        AccountChannelGate.requireCustomOrigin(customOrigin);
+      }
+    } else if (isCredentialKind(kind) && !AccountChannelGate.masterAllows) {
+      throw AccountGateClosedException(null);
+    }
     final encoded = (await _records())[_recordId(accountId, kind)];
     if (encoded == null) return null;
     final key = await _masterKey(); // VAULT_* 代码原样上抛

@@ -164,7 +164,7 @@ void main() {
         expect(a.nodeId, p1.assign(id).nodeId, reason: id); // 重复分配不变
         expect(a.nodeId, p2.assign(id).nodeId, reason: id); // 输入序无关
         expect(a.pinning, ProxyNodePinning.hash);
-        expect(a.egressKey, 'pool:pool1/${a.nodeId}');
+        expect(a.egressKey, 'pool:pool1/${a.nodeId}@ep-${a.nodeId}');
         hit.add(a.nodeId!);
       }
       expect(hit.length, greaterThan(1)); // 非全挤一节点
@@ -257,14 +257,12 @@ void main() {
         pinning: ProxyNodePinning.manual,
         manualPins: {'a1': 'n1', 'a2': 'n2', 'a3': 'n1'},
       );
-      final w = pool.warningsFor(pool.assignAll(['a1', 'a2', 'a3']));
-      final over = w.where(
-        (x) => x.kind == ProxyEgressWarningKind.poolOverSubscribed,
-      );
-      expect(over.single.detail, 'pool1:3>2');
-      expect(over.single.accountIds, ['a1', 'a2', 'a3']);
+      // 新语义:撞同出口 assignAll 直接抛 duplicateEgress,不再仅告警。
       expect(
-        w.any((x) => x.kind == ProxyEgressWarningKind.sameEgressKey),
+        _throwsPool(
+          () => pool.assignAll(['a1', 'a2', 'a3']),
+          ProxyPoolError.duplicateEgress,
+        ),
         isTrue,
       );
       final ok = pool.warningsFor(pool.assignAll(['a1', 'a2']));

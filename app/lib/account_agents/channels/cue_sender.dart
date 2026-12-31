@@ -1489,7 +1489,18 @@ abstract final class CueSender {
       throw CueSendException('代理尚未接线:拒绝直连发送防出口泄漏',
           outcome: TurnOutcome.notSubmitted);
     }
-    ChannelFlow.requireVerifiedSend(account);
+    final guardBlock = ChannelFlow.sendOnceGuardBlock(
+        account, DateTime.now().millisecondsSinceEpoch);
+    if (guardBlock != null) {
+      throw CueSendException(guardBlock.message,
+          outcome: TurnOutcome.notSubmitted, kind: guardBlock.kind);
+    }
+    try {
+      ChannelFlow.requireVerifiedSend(account);
+    } on ChannelSendException catch (e) {
+      throw CueSendException(e.message,
+          outcome: TurnOutcome.notSubmitted, kind: e.kind);
+    }
     // 门 epoch 复查:生产 transport 与 sendWithAntiBan 注入的
     // Zone epoch 两路都查(同 Hark);注入 transport 直调是
     // 测试缝。开关默认关:出站前 requireEpoch 零出站拒发。

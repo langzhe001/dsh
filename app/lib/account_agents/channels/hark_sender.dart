@@ -187,27 +187,23 @@ abstract final class HarkSender {
     if (account.channel != AccountChannel.hark) {
       throw refuse('Hark 渠道账号不匹配,拒绝发送', ChannelErrorKind.protocolChanged);
     }
-    if (account.needsAuth || !account.authenticated) {
-      throw refuse('Hark NeedsAuth:登录已失效,须人工重新登录', ChannelErrorKind.auth);
+    // 共享硬线:needsAuth/未启用/未确认风险/冷却/额度未知·
+    // 过期·来源不符/>=100 未提交拒发(NeedsAuth 单列 kind=auth)。
+    final guardBlock = ChannelFlow.sendOnceGuardBlock(
+        account, DateTime.now().millisecondsSinceEpoch);
+    if (guardBlock != null) {
+      throw refuse(guardBlock.message, guardBlock.kind);
     }
-    if (account.authSource != AuthSource.verified || !account.authCookieExact) {
-      throw refuse('Hark 登录未经 cookie 核实,拒绝协议发送', ChannelErrorKind.auth);
+    try {
+      ChannelFlow.requireVerifiedSend(account);
+    } on ChannelSendException catch (e) {
+      throw refuse('Hark 登录未经 cookie 核实,拒绝协议发送', e.kind);
     }
     if (account.proxyConfigured) {
       throw refuse('代理尚未接线:拒绝直连发送防出口泄漏', ChannelErrorKind.unknown);
     }
     if (prompt.trim().isEmpty || prompt.length > 65536) {
       throw refuse('Hark prompt 为空或超长,拒绝发送', ChannelErrorKind.unknown);
-    }
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (account.quotaUsedPercent == null ||
-        account.quotaStale(nowMs) ||
-        !AntiBanPolicy.validQuotaSource(account)) {
-      throw refuse('Hark 额度未知/过期/来源不符,拒发(先人工确认额度)',
-          ChannelErrorKind.unknown);
-    }
-    if (account.quotaUsedPercent! >= AntiBanPolicy.quotaStopPercent) {
-      throw refuse('Hark 额度已耗尽,拒发', ChannelErrorKind.quotaExhausted);
     }
     final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;
     // 门查出站:生产默认 transport(原生桥)与 sendWithAntiBan
@@ -721,10 +717,11 @@ abstract final class HarkSender {
   static String? _approvalRequestId(Object? node, [int depth = 0]) {
     if (depth > 8) return null;
     if (node is Map) {
-      final status = '${node['status'] ?? ''}'.trim().toLowerCase();
+      final status = _normJobStatus('${node['status'] ?? ''}');
       final terminal = const {
-        'completed', 'cancelled', 'failed', 'resolved', 'approved',
-        'denied',
+        'completed', 'cancelled', 'canceled', 'failed', 'error',
+        'errored', 'cost_capped', 'interrupted', 'resolved',
+        'approved', 'denied',
       }.contains(status);
       if (!terminal && node['userInputResolution'] == null) {
         final req = node['userInputRequest'];
@@ -756,11 +753,24 @@ abstract final class HarkSender {
     rec.approvalPending = true;
   }
 
+  /// jobStatus 归一:camelCase(waitingApproval/costCapped)、
+  /// 连字符/空格分隔(cost-capped/waiting approval)与下划线形
+  /// 同判,统一小写下划线形供终态/待授权集合匹配。
+  static String _normJobStatus(String raw) => raw
+      .trim()
+      .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'),
+          (m) => '${m[1]}_${m[2]}')
+      .replaceAllMapped(RegExp(r'([A-Z]+)([A-Z][a-z])'),
+          (m) => '${m[1]}_${m[2]}')
+      .toLowerCase()
+      .replaceAll(RegExp(r'[-\s]+'), '_')
+      .replaceAll(RegExp(r'_+'), '_');
+
   // jobStatus/error/待授权落到消息记录(原版 upsert/update 同步)。
   static void _applyJobFields(_Msg msg, Map<String, dynamic> m) {
     final js = m['jobStatus'];
     if (js is String && js.trim().isNotEmpty) {
-      msg.jobStatus = js.trim().toLowerCase();
+      msg.jobStatus = _normJobStatus(js);
     }
     final err = m['error'];
     if (err is String && err.trim().isNotEmpty) {
@@ -789,11 +799,19 @@ abstract final class HarkSender {
           'Hark 当前操作需要授权或交互确认,请切回网页端处理(已提交,不重发)'
         );
       }
-      if (const {'failed', 'error', 'cancelled'}.contains(js) ||
+      if (const {
+            'failed', 'error', 'errored', 'cancelled', 'canceled',
+            'interrupted', 'cost_capped',
+          }.contains(js) ||
           e.value.errorText.isNotEmpty) {
         final detail = e.value.errorText.isNotEmpty
             ? e.value.errorText
             : 'Hark 任务状态异常: $js';
+        // cost_capped=额度/费用封顶终态,定类 quotaExhausted
+        // 停号,不落 unknown/network 放行续发。
+        if (js == 'cost_capped') {
+          return (ChannelErrorKind.quotaExhausted, detail);
+        }
         var kind = ChannelFlow.classifyNativeError(detail);
         if (kind == ChannelErrorKind.network) {
           kind = ChannelErrorKind.unknown;
@@ -1081,10 +1099,12 @@ abstract final class HarkSender {
                   : patch;
               final resolved = fields['userInputResolution'] != null ||
                   patch['userInputResolution'] != null ||
-                  const {'resolved', 'approved', 'denied', 'cancelled',
-                      'completed'}.contains(
-                      '${fields['status'] ?? patch['status'] ?? ''}'
-                          .trim().toLowerCase());
+                  const {
+                    'resolved', 'approved', 'denied', 'cancelled',
+                    'canceled', 'completed', 'failed', 'error',
+                    'errored', 'cost_capped', 'interrupted',
+                  }.contains(_normJobStatus(
+                      '${fields['status'] ?? patch['status'] ?? ''}'));
               if (resolved) {
                 for (final rec in messages.values) {
                   if (rec.approvalPending) {

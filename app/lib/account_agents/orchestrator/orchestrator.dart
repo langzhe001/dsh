@@ -8,6 +8,12 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../channels/channel_adapter.dart';
+import '../channels/cue_sender.dart' show CueSendException;
+import '../channels/dom_sender.dart' show DomSendException;
+import '../channels/dot_sender.dart' show DotSendException;
+import '../channels/hark_sender.dart' show HarkSendException;
+import '../channels/muse_sender.dart' show MuseSendException;
+import '../channels/xiaodou_sender.dart' show XiaodouSendException;
 import '../executors/member_executors.dart';
 import '../gate/account_channel_gate.dart';
 import '../registry/account_registry.dart';
@@ -132,10 +138,42 @@ class ApprovalRequest {
     return out.toString();
   }
 
-  static bool isNeverAutoToolId(String raw) => const {
-        'payment', 'send_to_recipient', 'file_delete',
-        'command_exec', 'credential_fill',
-      }.contains(canonicalToolId(raw));
+  /// 自动批 allowlist(反转旧黑名单):只有已知只读动词工具可
+  /// 自动批,未知/变更类工具一律 never-auto。危险类规范化
+  /// (payment/send/delete/exec/credential)先行,allowlist 再兜底。
+  static bool isAutoApprovableToolId(String raw) {
+    final id = canonicalToolId(raw);
+    if (id.isEmpty ||
+        const {
+          'payment', 'send_to_recipient', 'file_delete',
+          'command_exec', 'credential_fill',
+        }.contains(id)) {
+      return false;
+    }
+    final segments = id.split('_').where((x) => x.isNotEmpty).toList();
+    const mutating = {
+      'create', 'update', 'write', 'edit', 'modify', 'set', 'add',
+      'insert', 'move', 'copy', 'rename', 'download', 'import',
+      'export', 'submit', 'approve', 'reject', 'grant', 'revoke',
+      'enable', 'disable', 'start', 'stop', 'restart', 'install',
+      'uninstall', 'deploy', 'merge', 'push', 'pull', 'commit',
+    };
+    if (segments.any(mutating.contains)) return false;
+    const readVerbs = {
+      'read', 'get', 'list', 'search', 'view', 'show', 'check',
+      'query', 'lookup', 'inspect', 'describe', 'count',
+      'find', 'preview', 'status', 'health',
+    };
+    // 动词段命中,或 read2634 形动词+数字后缀命中。
+    return segments.any((seg) =>
+        readVerbs.contains(seg) ||
+        readVerbs.any((v) =>
+            seg.startsWith(v) &&
+            seg.length > v.length &&
+            RegExp(r'^[0-9]+$').hasMatch(seg.substring(v.length))));
+  }
+
+  static bool isNeverAutoToolId(String raw) => !isAutoApprovableToolId(raw);
 
   /// 别名规范化:大小写/分隔符/同义名统一,防 payment 别名绕永不自动批。
   static String canonicalToolId(String raw) {
@@ -275,8 +313,7 @@ class ApprovalRequest {
     return n;
   }
 
-  bool get neverAutoApprove =>
-      const {'payment', 'send_to_recipient', 'file_delete', 'command_exec', 'credential_fill'}.contains(toolId);
+  bool get neverAutoApprove => !isAutoApprovableToolId(toolId);
 
   // 深嵌套/巨型 args 构造即拒,不在冻结/哈希递归里栈溢砖死。
   static void _checkArgsBound(Object? v) {
@@ -855,8 +892,12 @@ final class ApprovalQueue {
   }
 
   static Object? _redactValue(String key, Object? v) {
-    final k = key.toLowerCase();
-    if (RegExp(r'password|passwd|pwd|passcode|passphrase|token|cookie|secret|apikey|api_key|access_?key|credential|authorization|bearer|auth|session|otp|pin|private|mnemonic|seed_?phrase|verification|one_?time|card|cvv|iban|ssn|^code$|密码|口令|令牌|密钥|凭证|验证码|私钥|助记词').hasMatch(k)) {
+    // 键名归一:同形折叠+剥零宽/分隔符,api-key/api_key/
+    // api\u200bkey/pass-word/t.o.k.e.n 同判,不靠分隔形态绕脱敏。
+    final k = ApprovalRequest._foldConfusables(key)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]'), '');
+    if (RegExp(r'password|passwd|pwd|passcode|passphrase|token|cookie|secret|apikey|accesskey|credential|authorization|bearer|auth|session|otp|pin|private|mnemonic|seedphrase|verification|onetime|card|cvv|iban|ssn|^code$|密码|口令|令牌|密钥|凭证|验证码|私钥|助记词').hasMatch(k)) {
       return '***redacted***';
     }
     if (v is Map) return {for (final e in v.entries) '${e.key}': _redactValue('${e.key}', e.value)};
@@ -874,7 +915,7 @@ final class ApprovalQueue {
           '***',
         )
         .replaceAll(
-          RegExp(r'(password|passwd|pwd|token|cookie|secret|api[_-]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+', caseSensitive: false),
+          RegExp(r'(pass[\s\-_\u200B-\u200F\uFEFF]?word|passwd|pwd|token|cookie|secret|api[\s\-_\u200B-\u200F\uFEFF]?key|access[\s\-_\u200B-\u200F\uFEFF]?key|authorization|bearer|密码|口令|令牌|密钥|凭证|验证码)\s*[:=：]?\s*\S+', caseSensitive: false),
           '***',
         )
         .replaceAll(RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'), '***')
@@ -1041,8 +1082,9 @@ final class ApprovalQueue {
     final realNow = DateTime.now().millisecondsSinceEpoch;
     if (nowMs < realNow) nowMs = realNow;
     if (!_loaded) await _loadAuditLocked();
-    if (auditOptIn && !await _consentOk()) return ApprovalOutcome.invalid;
-    if (await _consentOk() && _corruptBlocked) return ApprovalOutcome.invalid;
+    // 自动批须持久同意在册(注册时查、执行时复查,撤销即停),
+    // 不因 auditOptIn=false 绕过同意面无审计自动批。
+    if (!await _consentOk()) return ApprovalOutcome.invalid;
     if (_corruptBlocked || _conflictedIds.contains(id)) return ApprovalOutcome.invalid;
     final r = _pending[id];
     if (r == null || _decided.containsKey(id)) return ApprovalOutcome.invalid;
@@ -1077,16 +1119,27 @@ final class ApprovalQueue {
   static final _autoApproveRegistry = <String, int>{};
 
   /// 自动批准 opt-in 注册表:设置页显式注册,24h 过期,
-  /// neverAutoApprove 工具注册直接拒绝。
-  static void registerAutoApproveTool(String toolId) {
+  /// neverAutoApprove(allowlist 外/未知)工具注册直接拒绝。
+  /// 注册须持久同意标志(_consentKey)已开启:无同意的调用方
+  /// 不得自授自动批;未知/never 同步抛,同意缺失异步抛。
+  static Future<void> registerAutoApproveTool(String toolId) {
     final id = ApprovalRequest.canonicalToolId(toolId);
-    // 未知/空工具 fail-closed:规范化为空者不得注册自动批,
-    // 未注册工具 tryAutoApprove 恒 invalid(见 _tryAutoLocked)。
     if (id.isEmpty) throw StateError('AUTO_APPROVE_TOOL_UNKNOWN');
-    if (const {'payment', 'send_to_recipient', 'file_delete', 'command_exec', 'credential_fill'}.contains(id)) {
+    if (!ApprovalRequest.isAutoApprovableToolId(id)) {
       throw StateError('NEVER_AUTO_APPROVE_TOOL');
     }
-    _autoApproveRegistry[id] = DateTime.now().millisecondsSinceEpoch + 86400000;
+    return () async {
+      bool consent;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        consent = prefs.get(_consentKey) == true;
+      } catch (_) {
+        consent = false;
+      }
+      if (!consent) throw StateError('AUTO_APPROVE_CONSENT_REQUIRED');
+      _autoApproveRegistry[id] =
+          DateTime.now().millisecondsSinceEpoch + 86400000;
+    }();
   }
 
   static void unregisterAutoApproveTool(String toolId) =>
@@ -1482,6 +1535,12 @@ class ResolvedTarget {
   bool release() => reservation == null || AntiBanPolicy.releaseReservation(reservation!.token);
 }
 
+/// 确知未发送的类型化派发前拒绝(extends StateError 保稳定码
+/// 文案映射):outbox 只认本类型与渠道三态类型,不认文案前缀。
+class DispatchNotSentException extends StateError {
+  DispatchNotSentException(super.message);
+}
+
 abstract final class Orchestrator {
   /// 轮次目标解析:账号成员按渠道经 AntiBanPolicy.pick 选号
   /// (渠道门关/同渠道冷却整轮停选、粘性 <85、五元排序),
@@ -1609,7 +1668,7 @@ abstract final class Orchestrator {
         // 后续兄账号目标不再发送,不轮换续打。
         final stopCh = t.member.kind == MemberKind.accountChannel ? t.effectiveChannel : null;
         if (stopCh != null && failedChannels.contains(stopCh)) {
-          throw StateError('DISPATCH_STOP_ROUND:${stopCh.name}');
+          throw DispatchNotSentException('DISPATCH_STOP_ROUND:${stopCh.name}');
         }
         // 每目标 requireEpoch:resolve 后门翻转/关闭,该目标拒发
         // (顺序模式下前一目标发送期间翻转同样拦后一目标)。
@@ -1618,12 +1677,13 @@ abstract final class Orchestrator {
           // epoch 变化额度快照失效:gateEpoch 与当前 epoch 不符
           // 即拒发;额度快照本身过期(>24h/未来戳)同样拒发,
           // 不沿用 resolve 时的旧额度判定。
-          AccountChannelGate.requireEpoch(ch, t.gateEpoch ?? -1);
+          AccountChannelGate.requireEpoch(ch, t.gateEpoch ?? -1,
+              targetOrigin: ch == AccountChannel.custom ? t.member.account?.customSiteOrigin : null);
           final acct = t.member.account;
           if (acct != null &&
               acct.quotaUsedPercent != null &&
               acct.quotaStale(DateTime.now().millisecondsSinceEpoch)) {
-            throw StateError('DISPATCH_QUOTA_SNAPSHOT_STALE:${ch.name}');
+            throw DispatchNotSentException('DISPATCH_QUOTA_SNAPSHOT_STALE:${ch.name}');
           }
           if (ch == AccountChannel.custom) {
             AccountChannelGate.requireCustomOrigin(t.member.account?.customSiteOrigin);
@@ -1633,7 +1693,7 @@ abstract final class Orchestrator {
           if (AntiBanPolicy.isQuotaBusyChannel(ch) ||
               AntiBanPolicy.hasUnresolvedSendPhase(ch) ||
               AntiBanPolicy.isQuarantined(ch)) {
-            throw StateError('DISPATCH_CHANNEL_PLACEHOLDER_BUSY:${ch.name}');
+            throw DispatchNotSentException('DISPATCH_CHANNEL_PLACEHOLDER_BUSY:${ch.name}');
           }
         }
         final text = outbox != null
@@ -1713,33 +1773,27 @@ abstract final class Orchestrator {
   /// 确知未发送的派发前拒绝:可回 pending 重试;其余错误
   /// 结局未知,一律按 no-reply 终态处理不重发(fail-closed)。
   static bool _knownNotSent(Object e) {
-    // 渠道三态确知未受理(notSubmitted:明确拒绝码/PRE_/
-    // 门关拒发等)回 pending 可重试;submitted/unknown 结局
-    // 不回退(accepted 不可逆,未知不重发)。
-    try {
-      if ((e as dynamic).outcome == TurnOutcome.notSubmitted) return true;
-    } catch (_) {}
-    if (e is! StateError) return false;
-    final m = e.message;
-    // 精确已知派发前拒绝码:泛前缀(DISPATCH_*)可被已发送的
-    // 执行器冒充确知未发送,回 pending 重发即双发。
-    const known = [
-      'EXECUTOR_NOT_REGISTERED',
-      'EXECUTOR_ON_ACCEPTED_UNSUPPORTED',
-      'EXECUTOR_CHANNEL_MISMATCH',
-      'EXECUTOR_PROMPT_INVALID',
-      'PROVIDER_ON_ACCEPTED_UNSUPPORTED',
-      'DISPATCH_CHANNEL_REQUIRED',
-      'DISPATCH_RESERVATION_KIND_MISMATCH',
-      'DISPATCH_DUPLICATE_IN_FLIGHT',
-      'DISPATCH_CHANNEL_IN_FLIGHT',
-      'DISPATCH_STOP_ROUND',
-      'DISPATCH_QUOTA_SNAPSHOT_STALE',
-      'DISPATCH_CHANNEL_PLACEHOLDER_BUSY',
-      'RESERVATION_ACCOUNT_MISMATCH',
-      'HIVE_SEAT_NO_EXECUTOR',
-    ];
-    return known.any(m.startsWith);
+    // 只认类型化三态/派发前拒绝:dynamic outcome 与文案前缀
+    // 均可被已发送执行器冒充,回 pending 重发即双发,一律不认。
+    // 执行器/注册表 StateError 码同理不认(结局未知转 noReply),
+    // 待其改抛 DispatchNotSentException 后才可重试。
+    return switch (e) {
+      DispatchNotSentException() => true,
+      AccountGateClosedException() => true,
+      HarkSendException(:final outcome) =>
+        outcome == TurnOutcome.notSubmitted,
+      CueSendException(:final outcome) =>
+        outcome == TurnOutcome.notSubmitted,
+      XiaodouSendException(:final outcome) =>
+        outcome == TurnOutcome.notSubmitted,
+      MuseSendException(:final outcome) =>
+        outcome == TurnOutcome.notSubmitted,
+      DomSendException(:final outcome) =>
+        outcome == TurnOutcome.notSubmitted,
+      DotSendException(:final outcome) =>
+        outcome == TurnOutcome.notSubmitted,
+      _ => false,
+    };
   }
 
   static Future<void> _bestEffort(Future<void> Function() f) async {
@@ -1764,7 +1818,8 @@ abstract final class Orchestrator {
     // 账号目标门 epoch 先查:门已翻转在登记前拒发,不烧幂等键。
     final ch = target.effectiveChannel;
     if (target.member.kind == MemberKind.accountChannel && ch != null) {
-      AccountChannelGate.requireEpoch(ch, target.gateEpoch ?? -1);
+      AccountChannelGate.requireEpoch(ch, target.gateEpoch ?? -1,
+          targetOrigin: ch == AccountChannel.custom ? target.member.account?.customSiteOrigin : null);
     }
     final entry = await outbox.enqueue(key: key, targetId: target.id, prompt: prompt);
     if (entry.state != OutboxState.pending || entry.dispatchStarted) {
@@ -1778,7 +1833,8 @@ abstract final class Orchestrator {
     // 确知未发送回 pending 可重试,不烧幂等键、不出站。
     if (target.member.kind == MemberKind.accountChannel && ch != null) {
       try {
-        AccountChannelGate.requireEpoch(ch, target.gateEpoch ?? -1);
+        AccountChannelGate.requireEpoch(ch, target.gateEpoch ?? -1,
+          targetOrigin: ch == AccountChannel.custom ? target.member.account?.customSiteOrigin : null);
       } catch (_) {
         await _bestEffort(() async {
           await outbox.markFailedBeforeAccepted(key);

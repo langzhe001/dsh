@@ -320,8 +320,8 @@ void main() {
       expect(response.statusCode, 200);
       expect(
         seenPrompt,
-        'system: be brief\n\nuser: first\n\nassistant: reply\n\n'
-        'user: second',
+        '[system]\nbe brief\n\n[user]\nfirst\n\n[assistant]\nreply\n\n'
+        '[user]\nsecond',
       );
     });
 

@@ -334,7 +334,8 @@ void main() {
   test('审批auto同源隔离', () async {
     SharedPreferences.setMockInitialValues({});
     final q = ApprovalQueue(prefs: await SharedPreferences.getInstance());
-    ApprovalQueue.registerAutoApproveTool('read2634');
+    await ApprovalQueue.setAuditConsent(true);
+    await ApprovalQueue.registerAutoApproveTool('read2634');
     final r = ApprovalRequest(id: 'ap2634', accountId: 'acc', toolId: 'read2634', args: const {},
         summary: 's', expiryMs: 9999999999999, autoApproveAllowed: true, source: 'host1/s1');
     expect(await q.enqueue(r), isTrue);

@@ -12,6 +12,31 @@
 // account-channel master gate is on. Every request re-checks the gate.
 // Hive seats pick the same route/model ids, so hive needs no special
 // case beyond the guards in account_route_registration.dart.
+//
+// Route lifecycle (no stale routes): start reuses an existing account
+// route (by id, else by name+loopback/account-models) via
+// ProviderActions.save(existing:) instead of minting `custom-...-2`,
+// `-3`, ... on every boot; stop deletes the route and its key via
+// ProviderActions.delete. Partial failures (profile written, key
+// failed; gate closed mid-start) clean up the half-registered route
+// and the loopback server. A non-local (remote-host) backend is
+// refused when detectable: the loopback token must never be written
+// into a remote engine's settings. Start/stop are serialised through
+// one queue with a generation counter, so overlapping calls cannot
+// interleave half-states.
+//
+// Idempotency: an engine-supplied per-request nonce (Idempotency-Key /
+// X-Request-Id header or body request id, extracted by the loopback
+// server) keys the outbox deterministically (role+nonce), so a retry
+// — even after an app restart — hits the same outbox tombstone and
+// never double-submits; the reply text is also cached in memory
+// (bounded) so an in-process replay returns the same answer. Without
+// a nonce each request gets a session+turn counter key: distinct
+// turns with identical text stay distinct (the old content-hash key
+// merged them), but a nonce-less engine retry cannot be told apart
+// from a new turn and may re-send — residual, owned by the engine
+// sending a request id. Outbox tombstone eviction is likewise a
+// residual owned by the orchestrator slice.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -31,28 +56,68 @@ import 'providers_state.dart';
 /// Returns the route id. Injected for tests.
 typedef AccountRouteRegister = Future<String> Function(ProviderDraft draft);
 typedef AccountRouteUnregister = Future<void> Function(String routeId);
+typedef AccountRouteSave = Future<String> Function(
+  ProviderDraft draft, {
+  CustomProvider? existing,
+});
+typedef AccountRouteDelete = Future<void> Function(CustomProvider route);
+typedef AccountRouteList = Future<List<CustomProvider>> Function();
+
+CustomProvider? pickExistingAccountRoute(List<CustomProvider> routes) {
+  for (final r in routes) {
+    if (r.id == accountRouteId) return r;
+  }
+  for (final r in routes) {
+    if (r.displayName != accountRouteName) continue;
+    if (isLoopbackBaseUrl(r.baseUrl) ||
+        r.models.any((m) => isAccountModelId(m.id))) {
+      return r;
+    }
+  }
+  return null;
+}
 
 class AccountMainChatBridge {
   AccountMainChatBridge({
-    required AccountRouteRegister registerRoute,
+    AccountRouteRegister? registerRoute,
     AccountRouteUnregister? unregisterRoute,
+    AccountRouteSave? saveRoute,
+    AccountRouteDelete? deleteRoute,
+    AccountRouteList? listRoutes,
+    bool Function()? backendIsLocal,
     MainChatAccountRoleAdapter? adapter,
     AccountStore? store,
     Outbox? outbox,
     String Function()? tokenFactory,
   }) : _registerRoute = registerRoute,
        _unregisterRoute = unregisterRoute,
+       _saveRoute = saveRoute,
+       _deleteRoute = deleteRoute,
+       _listRoutes = listRoutes,
+       _backendIsLocal = backendIsLocal,
        _adapter =
            adapter ??
            MainChatAccountRoleAdapter(
              store: store ?? AccountStore(),
              outbox: outbox,
            ),
-       _tokenFactory = tokenFactory ?? _newToken;
+       _tokenFactory = tokenFactory ?? _newToken,
+       _bootNonce = _newToken().substring(0, 16);
 
-  final AccountRouteRegister _registerRoute;
+  final AccountRouteRegister? _registerRoute;
   final AccountRouteUnregister? _unregisterRoute;
-  Future<String>? _starting;
+  final AccountRouteSave? _saveRoute;
+  final AccountRouteDelete? _deleteRoute;
+  final AccountRouteList? _listRoutes;
+  final bool Function()? _backendIsLocal;
+  final String _bootNonce;
+  bool _ownsRoute = false;
+  Future<void> _opChain = Future<void>.value();
+  int _generation = 0;
+  int _pendingStops = 0;
+  int _turnCounter = 0;
+  static const int _replyCacheMax = 128;
+  final Map<String, Future<String>> _replyCache = {};
   final MainChatAccountRoleAdapter _adapter;
   final String Function() _tokenFactory;
 
@@ -82,34 +147,32 @@ class AccountMainChatBridge {
     return [for (final r in roles) if (r.selectable) r];
   }
 
-  /// Starts the loopback bridge and registers the model route.
-  /// Refuses (fail-closed) when the master gate is off or no role is
-  /// selectable; nothing is registered in that case.
-  Future<String> start() {
-    if (_server != null) return Future.value(_routeId!);
-    return _starting ??= _start().whenComplete(() => _starting = null);
+  Future<T> _serialise<T>(Future<T> Function(int generation) op) {
+    final generation = ++_generation;
+    final result = _opChain.then((_) => op(generation));
+    _opChain = result.then((_) {}, onError: (Object _) {});
+    return result;
   }
 
-  Future<String> _start() async {
+  Future<String> start() => _serialise(_start);
+
+  Future<String> _start(int generation) async {
+    if (_server != null) return _routeId!;
     if (!AccountChannelGate.masterAllows) {
       throw const MainChatAccountRoleException('gate_closed');
+    }
+    if (_backendIsLocal?.call() == false) {
+      throw const MainChatAccountRoleException('non_local_backend');
     }
     final all = await catalogRoles();
     final roles = [for (final r in all) if (r.selectable) r];
     if (roles.isEmpty) {
-      // Fail-closed, but say exactly why: detail lists every role
-      // as id:reason (e.g. account:muse:m1:account_disabled,
-      // account:hark:h1:quota_unknown) so the deadlock step is
-      // visible instead of a bare no_selectable_roles.
       throw MainChatAccountRoleException(
         'no_selectable_roles',
         detail: all.isEmpty
             ? 'no_roles'
             : all
-                  .map(
-                    (r) =>
-                        '${r.id}:${r.unavailableReason ?? 'account_not_selectable'}',
-                  )
+                  .map((r) => '${r.id}:${r.unavailableReason ?? 'account_not_selectable'}')
                   .join(','),
       );
     }
@@ -118,102 +181,160 @@ class AccountMainChatBridge {
       bearerToken: token,
       gate: () => AccountChannelGate.masterAllows,
       catalog: () async => [
-        for (final r in await selectableRoles())
-          AccountLoopbackModel(id: r.id, ownedBy: 'account-agents'),
+        for (final r in await catalogRoles())
+          AccountLoopbackModel(
+            id: r.id,
+            ownedBy: 'account-agents',
+            selectable: r.selectable,
+            unavailableReason: r.unavailableReason,
+          ),
       ],
-      handler: (roleId, prompt) async {
-        // Content-hash idempotency for onAccepted channels (outbox key).
-        // Custom is explicitly non-idempotent: no outbox, engine retry
-        // may double-submit (surfaced in the settings subtitle).
-        final key = sha256
-            .convert(utf8.encode('$roleId\n$prompt'))
-            .toString();
-        try {
-          final reply = await _adapter.send(
-            roleId: roleId,
-            messages: [MainChatMessage.text(MainChatMessageRole.user, prompt)],
-            idempotencyKey: 'mainchat-$key',
-          );
-          return reply.text;
-        } on MainChatAccountRoleException catch (e) {
-          if (e.needsApproval) {
-            throw AccountLoopbackHandlerException(
-              'approval_required',
-              'Account channel needs approval'
-              '${e.approvalId == null ? '' : ' (approvalId: ${e.approvalId})'}'
-              ' in the account channels page; not auto-approved.',
-            );
-          }
-          rethrow;
-        }
-      },
+      requestHandler: _handleTurn,
     );
     final base = await server.start();
-    final port = base.port;
+    String? registeredId;
     try {
       final draft = buildAccountRouteDraft(
-        port: port,
+        port: base.port,
         localToken: token,
-        roles: [
-          for (final r in roles) AccountModelRole(id: r.id, label: r.label),
+        roles: [for (final r in roles) AccountModelRole(id: r.id, label: r.label)],
+      );
+      final providerDraft = ProviderDraft(
+        name: draft.name,
+        api: ProviderApi.openaiCompletions,
+        baseUrl: draft.baseUrl,
+        apiKey: draft.apiKey,
+        models: [
+          for (final m in draft.models)
+            ProviderModelSpec(id: m.id, name: m.name, input: const ['text']),
         ],
+        headers: draft.headers,
       );
-      _routeId = await _registerRoute(
-        ProviderDraft(
-          name: draft.name,
-          api: ProviderApi.openaiCompletions,
-          baseUrl: draft.baseUrl,
-          apiKey: draft.apiKey,
-          models: [
-            for (final m in draft.models)
-              ProviderModelSpec(id: m.id, name: m.name, input: const ['text']),
-          ],
-          headers: draft.headers,
-        ),
-      );
-    } catch (_) {
+      final save = _saveRoute;
+      if (save != null) {
+        registeredId = await save(providerDraft, existing: await _lookupExisting());
+      } else {
+        registeredId = await _registerRoute!(providerDraft);
+      }
+      if (!AccountChannelGate.masterAllows) {
+        throw const MainChatAccountRoleException('gate_closed');
+      }
+      if (_pendingStops > 0 && generation < _generation) {
+        throw const MainChatAccountRoleException('start_superseded');
+      }
+    } catch (e) {
       await server.stop(force: true);
+      final partialId = registeredId ?? (e is ProviderFailure ? e.savedId : null);
+      if (partialId != null) await _deleteRouteById(partialId);
       rethrow;
     }
     _server = server;
+    _routeId = registeredId;
+    _ownsRoute = true;
     return _routeId!;
   }
 
-  Future<void> stop() async {
+  Future<CustomProvider?> _lookupExisting() async {
+    final list = _listRoutes;
+    if (list == null) return null;
+    try {
+      return pickExistingAccountRoute(await list());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _deleteRouteById(String id) async {
+    final delete = _deleteRoute;
+    final list = _listRoutes;
+    if (delete != null && list != null) {
+      try {
+        final routes = await list();
+        final route = routes.where((r) => r.id == id).firstOrNull ??
+            pickExistingAccountRoute(routes);
+        if (route != null) await delete(route);
+        return;
+      } catch (_) {}
+    }
+    try {
+      await _unregisterRoute?.call(id);
+    } catch (_) {}
+  }
+
+  Future<String> _handleTurn(AccountLoopbackRequestContext context) {
+    final nonce = context.requestId;
+    if (nonce == null) {
+      final turn = ++_turnCounter;
+      final key = sha256
+          .convert(utf8.encode('${context.roleId}\n$_bootNonce\n$turn\n${context.prompt}'))
+          .toString();
+      return _dispatch(context.roleId, context.prompt, 'mainchat-$key');
+    }
+    final key = 'mainchat-${sha256.convert(utf8.encode('${context.roleId}\n$nonce')).toString()}';
+    final cached = _replyCache[key];
+    if (cached != null) return cached;
+    final pending = _dispatch(context.roleId, context.prompt, key);
+    _replyCache[key] = pending;
+    while (_replyCache.length > _replyCacheMax) {
+      _replyCache.remove(_replyCache.keys.first);
+    }
+    unawaited(pending.then((_) {}, onError: (Object _) {
+      if (identical(_replyCache[key], pending)) _replyCache.remove(key);
+    }));
+    return pending;
+  }
+
+  Future<String> _dispatch(String roleId, String prompt, String key) async {
+    try {
+      final reply = await _adapter.send(
+        roleId: roleId,
+        messages: [MainChatMessage.text(MainChatMessageRole.user, prompt)],
+        idempotencyKey: key,
+      );
+      return reply.text;
+    } on MainChatAccountRoleException catch (e) {
+      if (e.needsApproval) {
+        throw AccountLoopbackHandlerException(
+          'approval_required',
+          'Account channel needs approval'
+          '${e.approvalId == null ? '' : ' (approvalId: ${e.approvalId})'}'
+          ' in the account channels page; not auto-approved.',
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> stop() {
+    _pendingStops++;
+    return _serialise((_) async {
+      _pendingStops--;
+      await _stop();
+    });
+  }
+
+  Future<void> _stop() async {
     final server = _server;
     final routeId = _routeId;
+    final ownsRoute = _ownsRoute;
     _server = null;
     _routeId = null;
+    _ownsRoute = false;
     await server?.stop(force: true);
-    // Remove the engine route too: a stopped bridge must not leave a
-    // picker entry pointing at a dead loopback port.
-    if (routeId != null) await _unregisterRoute?.call(routeId);
+    if (ownsRoute && routeId != null) await _deleteRouteById(routeId);
   }
 }
 
 /// App-wide bridge; route registration goes through the same
 /// ProviderActions path as DeepSeek/OpenAI custom routes.
 final accountMainChatBridgeProvider = Provider<AccountMainChatBridge>((ref) {
-  CustomProvider? existingAccountRoute() {
-    final snap = ref.read(customProvidersProvider).value;
-    for (final p in snap?.providers ?? const <CustomProvider>[]) {
-      if (p.displayName == accountRouteName) return p;
-    }
-    return null;
-  }
-
   final bridge = AccountMainChatBridge(
-    // Reuse the existing Account Channels route on re-start instead of
-    // stacking a new dead route each toggle.
-    registerRoute: (draft) => ref
-        .read(providerActionsProvider)
-        .save(draft, existing: existingAccountRoute()),
-    unregisterRoute: (routeId) async {
-      final existing = existingAccountRoute();
-      if (existing != null && existing.id == routeId) {
-        await ref.read(providerActionsProvider).delete(existing);
-      }
-    },
+    saveRoute: (draft, {existing}) =>
+        ref.read(providerActionsProvider).save(draft, existing: existing),
+    deleteRoute: (route) => ref.read(providerActionsProvider).delete(route),
+    listRoutes: () async =>
+        ref.read(customProvidersProvider).value?.providers ?? const [],
+    backendIsLocal: () => ref.read(providerBackendProvider)?.isLocal ?? true,
   );
   ref.onDispose(() => unawaited(bridge.stop()));
   return bridge;

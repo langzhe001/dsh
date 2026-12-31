@@ -455,6 +455,14 @@ abstract final class AccountProfileStoreBridge {
     }
   }
 
+  /// 代理未接线:配代理账号一切桥出站/登录面一律 PRE 拒绝,
+  /// 绝不直连泄漏真实出口(与渠道 sender 同口径)。
+  static void _requireNoProxy(AccountRecord account) {
+    if (account.proxyConfigured) {
+      throw StateError('PRE_PROXY_EGRESS_UNSUPPORTED');
+    }
+  }
+
   static bool _hostAllowed(String host, List<String> allowedHosts) =>
       allowedHosts.any((h) => host == h || host.endsWith('.$h'));
 
@@ -488,6 +496,7 @@ abstract final class AccountProfileStoreBridge {
   /// 登录面创建参数;门关/gemini/无描述符直接抛,不产出可加载参数。
   static Map<String, Object?> loginViewParams(AccountRecord account) {
     _requireValidIds(account);
+    _requireNoProxy(account);
     if (_supportedCache == false) {
       throw StateError('MULTI_PROFILE_UNSUPPORTED');
     }
@@ -718,6 +727,7 @@ abstract final class AccountProfileStoreBridge {
       throw StateError('COOKIE_CAPTURE_NOT_IN_FLOW:${account.channel.name}');
     }
     _requireValidIds(account);
+    _requireNoProxy(account);
     AccountChannelGate.require(account.channel);
     if (account.channel == AccountChannel.custom) AccountChannelGate.requireCustomOrigin(account.customSiteOrigin);
     requireCaptureEpoch();
@@ -835,6 +845,7 @@ abstract final class AccountProfileStoreBridge {
     String? body,
   }) async {
     if (account.channel != AccountChannel.hark) throw StateError('HARK_ONLY');
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.hark);
     ChannelFlow.requireVerifiedSend(account);
@@ -885,6 +896,7 @@ abstract final class AccountProfileStoreBridge {
     required int sentAtMs,
   }) async {
     if (account.channel != AccountChannel.cue) throw StateError('CUE_ONLY');
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.cue);
     ChannelFlow.requireVerifiedSend(account);
@@ -927,6 +939,7 @@ abstract final class AccountProfileStoreBridge {
     required bool clearContext,
   }) async {
     if (account.channel != AccountChannel.xiaodou) throw StateError('XIAODOU_ONLY');
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
     ChannelFlow.requireVerifiedSend(account);
@@ -970,6 +983,7 @@ abstract final class AccountProfileStoreBridge {
     required String nodeId,
   }) async {
     if (account.channel != AccountChannel.muse) throw StateError('MUSE_ONLY');
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.muse);
     ChannelFlow.requireVerifiedSend(account);
@@ -1021,6 +1035,7 @@ abstract final class AccountProfileStoreBridge {
     if (!const {AccountChannel.custom, AccountChannel.instinct, AccountChannel.grok}.contains(account.channel)) {
       throw StateError('DOM_CHANNEL_ONLY');
     }
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     ChannelFlow.requireVerifiedSend(account);
@@ -1144,6 +1159,7 @@ abstract final class AccountProfileStoreBridge {
     if (!const {AccountChannel.cue, AccountChannel.xiaodou}.contains(account.channel)) {
       throw StateError('QUOTA_CHANNEL_ONLY');
     }
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(account.channel);
     ChannelFlow.requireVerifiedSend(account);
@@ -1166,6 +1182,7 @@ abstract final class AccountProfileStoreBridge {
     required int limit,
   }) async {
     if (account.channel != AccountChannel.xiaodou) throw StateError('XIAODOU_ONLY');
+    _requireNoProxy(account);
     _requireValidIds(account);
     AccountChannelGate.require(AccountChannel.xiaodou);
     ChannelFlow.requireVerifiedSend(account);

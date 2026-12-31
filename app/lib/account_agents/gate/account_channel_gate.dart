@@ -162,6 +162,8 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
   static const _masterKey = 'account_agents_master';
   static const _epochKey = 'account_agents_epoch';
   static String _key(AccountChannel c) => 'account_agents_${c.name}';
+  static List<String> get _legacyKeys =>
+      [_masterKey, _epochKey, for (final c in AccountChannel.values) _key(c)];
   // 关闭墓碑 epoch 递增封顶上限:超界写盘会被 _decode 判损坏
   // 循环清盘;封顶后重开由 copyWith 上限守卫强制全关。
   static int _closedEpoch(int a, [int b = 0, int c = 0]) {
@@ -181,6 +183,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
 
   @override
   AccountChannelSwitches build() {
+    AccountChannelGate._resetToUnloaded();
     _loaded = _load();
     return const AccountChannelSwitches();
   }
@@ -300,7 +303,8 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
       }
       // 双控制器:本实例态与全局记忆交集,过期开态不得覆盖已关。
       // 未加载记忆不算权威关闭,不交集不落盘。
-      final memRaw = AccountChannelGate._memory;
+      final memRaw = AccountChannelGate._mergeMemory ?? AccountChannelGate._memory;
+      AccountChannelGate._mergeMemory = null;
       final mem = (memRaw?.loaded ?? false) ? memRaw : null;
       final merged = mem == null
           ? loaded
@@ -336,9 +340,9 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
         final enc = _encode(closed);
         if (!await prefs.setString(_stateKey, enc) ||
             prefs.getString(_stateKey) != enc) {
-          // 墓碑写不进则删键:无键加载走旧键(已清)全关,
-          // 不留磁盘开态重启复活。
-          await prefs.remove(_stateKey);
+          if (!legacyKeys.any(prefs.containsKey)) {
+            await prefs.remove(_stateKey);
+          }
         }
       } catch (_) {}
       AccountChannelGate._remember(closed, authoritative: true);
@@ -422,7 +426,7 @@ class AccountChannelGateController extends Notifier<AccountChannelSwitches> {
           // 回滚写失败:退而写未确认全关(加载按全关)或删键,防重启复活开态。
           final tomb = _encode(AccountChannelSwitches(loaded: true, epoch: rolledBack.epoch), confirmed: false);
           rollbackPersisted = await prefs.setString(_stateKey, tomb) && prefs.getString(_stateKey) == tomb;
-          if (!rollbackPersisted) {
+          if (!rollbackPersisted && !_legacyKeys.any(prefs.containsKey)) {
             rollbackPersisted = await prefs.remove(_stateKey) && !prefs.containsKey(_stateKey);
           }
         }
@@ -463,6 +467,14 @@ typedef AccountGateFlipListener = void Function(AccountChannel channel, int oldE
 
 abstract final class AccountChannelGate {
   static AccountChannelSwitches? _memory;
+
+  static AccountChannelSwitches? _mergeMemory;
+  static void _resetToUnloaded() {
+    final old = _memory;
+    if (old != null && old.loaded) _mergeMemory = old;
+    _memory = AccountChannelSwitches(epoch: old?.epoch ?? 0);
+    _notifyFlip(old, _memory!);
+  }
   static final _flipListeners = <AccountGateFlipListener>{};
   static void addFlipListener(AccountGateFlipListener l) => _flipListeners.add(l);
   static void removeFlipListener(AccountGateFlipListener l) => _flipListeners.remove(l);

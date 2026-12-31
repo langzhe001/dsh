@@ -272,9 +272,17 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private val supported: Boolean
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
+    /**
+     * cookie 主密钥:已存密文而密钥缺失一律显式抛
+     * COOKIE_KEY_MISSING,绝不静默生成新钥让旧密文解不开
+     * 冒充未登录;仅 vault 全空时才许首次生成。
+     */
     private fun cookieKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey(COOKIE_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        if (cookieVault().all.values.any { it is String && it.isNotEmpty() }) {
+            throw IllegalStateException("COOKIE_KEY_MISSING")
+        }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
             KeyGenParameterSpec.Builder(
@@ -289,12 +297,18 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return gen.generateKey()
     }
 
-    /** 加密落盘,返回掩码;原始 cookie 不出原生。 */
+    // v2 格式 "v2:<ivB64>:<ctB64>",AAD 绑 profileId 防密文
+    // 跨 profile 搬运串号;legacy "<ivB64>:<ctB64>" 无 AAD 仅回退读。
+    private fun cookieAad(profileId: String): ByteArray =
+        "account-cookie-v2\u0000$profileId".toByteArray(Charsets.UTF_8)
+
+    /** 加密落盘(v2+AAD),返回掩码;原始 cookie 不出原生。 */
     private fun storeCookieEncrypted(profileId: String, cookie: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, cookieKey())
+        cipher.updateAAD(cookieAad(profileId))
         val ct = cipher.doFinal(cookie.toByteArray(Charsets.UTF_8))
-        val stored = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+        val stored = "v2:" + Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(ct, Base64.NO_WRAP)
         if (!cookieVault().edit().putString(profileId, stored).commit() ||
             cookieVault().getString(profileId, null) != stored
@@ -693,11 +707,29 @@ class AccountProfilePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun decryptCookie(profileId: String): String? {
         val stored = cookieVault().getString(profileId, null) ?: return null
-        val parts = stored.split(":", limit = 2)
-        if (parts.size != 2) return null
+        // 密钥缺失显式抛 COOKIE_KEY_MISSING(cookieKey 内判),
+        // 不生成新钥、不回 null 冒充未登录掩盖密钥丢失。
+        val key = cookieKey()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        if (stored.startsWith("v2:")) {
+            val parts = stored.removePrefix("v2:").split(":", limit = 2)
+            if (parts.size != 2) throw IllegalStateException("COOKIE_RECORD_CORRUPT")
+            cipher.init(
+                Cipher.DECRYPT_MODE, key,
+                GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)),
+            )
+            cipher.updateAAD(cookieAad(profileId))
+            return String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
+        }
+        if (Regex("^v[0-9]+:").containsMatchIn(stored)) {
+            // 未知版本不猜格式回退,显式损坏。
+            throw IllegalStateException("COOKIE_RECORD_VERSION_UNKNOWN")
+        }
+        // legacy 无 AAD 回退读(兼容旧落盘);下次捕获重写为 v2。
+        val parts = stored.split(":", limit = 2)
+        if (parts.size != 2) throw IllegalStateException("COOKIE_RECORD_CORRUPT")
         cipher.init(
-            Cipher.DECRYPT_MODE, cookieKey(),
+            Cipher.DECRYPT_MODE, key,
             GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)),
         )
         return String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)

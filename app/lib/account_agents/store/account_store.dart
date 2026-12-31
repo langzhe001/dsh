@@ -281,6 +281,7 @@ final class AccountStore {
 
   /// 新建账号:id 已存在拒绝(不覆盖既有账号/凭据绑定)。
   Future<AccountRecord> create(AccountRecord record) => _serialized(() async {
+    await AntiBanPolicy.loadQuarantine();
     if ((await _list()).any((a) => a.id == record.id)) {
       throw StateError('ACCOUNT_ALREADY_EXISTS:${record.id}');
     }
@@ -289,6 +290,7 @@ final class AccountStore {
 
   /// 更新既有账号:id 不存在拒绝(不静默新建);字段/转移守卫同 upsert。
   Future<AccountRecord> update(AccountRecord record) => _serialized(() async {
+    await AntiBanPolicy.loadQuarantine();
     if (!(await _list()).any((a) => a.id == record.id)) {
       throw StateError('ACCOUNT_NOT_FOUND:${record.id}');
     }
@@ -437,19 +439,27 @@ final class AccountStore {
       for (final e in entries)
         if (validId(e['profileId'])) e['profileId'],
     ];
-    if (ids.toSet().length != ids.length || profiles.toSet().length != profiles.length) {
-      throw StateError('ACCOUNT_STORE_DUPLICATE_ID_OR_PROFILE');
-    }
+    final duplicate = ids.toSet().length != ids.length ||
+        profiles.toSet().length != profiles.length;
     // 迁移只校验已知合法条目;未知/畸形条目的明文代理直接抹除不进 vault。
     var migrated = sanitized;
     // schema 外秘密字段(access_token/ProxyUrl/嵌套 refreshToken 等)
-    // 在供数前抹除并落盘,不等下次保存才清。
+    // 在供数前抹除并落盘,不等下次保存才清。F6:重复 id 抛错前
+    // 同样先剥秘密并落盘,不得让秘密明文因抛错长期残留 prefs。
     for (var i = 0; i < entries.length; i++) {
       final stripped = _stripSecrets(entries[i]) as Map<String, Object?>;
       if (jsonEncode(stripped) != jsonEncode(entries[i])) {
         entries[i] = stripped.cast<String, dynamic>();
         migrated = true;
       }
+    }
+    if (duplicate) {
+      // 重复条目归属不明:明文 proxyUrl 不迁移进 vault,直接抹除。
+      for (final e in entries) {
+        if (e.remove('proxyUrl') != null) migrated = true;
+      }
+      if (migrated) await _saveRaw(prefs, entries);
+      throw StateError('ACCOUNT_STORE_DUPLICATE_ID_OR_PROFILE');
     }
     for (final e in entries) {
       if (!e.containsKey('proxyUrl')) continue;
@@ -544,7 +554,10 @@ final class AccountStore {
   /// hasProxy=false=清除 vault 代理,proxyUrl null 且 hasProxy=true=
   /// 保留已有代理。元数据落盘失败时 vault 回滚到写前真值
   /// (旧值恢复/新写删除/已清恢复),不留元数据与 vault 不一致。
-  Future<AccountRecord> upsert(AccountRecord record) => _serialized(() => _upsert(record));
+  Future<AccountRecord> upsert(AccountRecord record) => _serialized(() async {
+    await AntiBanPolicy.loadQuarantine();
+    return _upsert(record);
+  });
 
   /// 测试种子(debug 封死):绕转移守卫仅限测试构造既有状态。
   Future<AccountRecord> seedForTest(AccountRecord record) {

@@ -277,9 +277,7 @@ abstract final class MainChatAccountRoleCatalog {
           selectable: selectable,
           channel: channel,
           accountId: m.id,
-          unavailableReason: selectable
-              ? null
-              : unavailableReason(m, nowMs),
+          unavailableReason: selectable ? null : unavailableReason(m, nowMs),
           supportsOnAccepted: mainChatOnAcceptedChannels.contains(channel),
         ),
       );
@@ -351,8 +349,9 @@ typedef MainChatDispatchTargets =
       String? outboxKeyPrefix,
     });
 typedef MainChatQuotaEnsure = Future<bool> Function(AccountRecord account);
-typedef MainChatBootstrapExecutors =
-    void Function(List<AccountRecord> accounts);
+typedef MainChatBootstrapExecutors = void Function(
+  List<AccountRecord> accounts,
+);
 
 class MainChatAccountRoleAdapter {
   MainChatAccountRoleAdapter({
@@ -413,7 +412,7 @@ class MainChatAccountRoleAdapter {
   }) {
     final sections = <String>[];
     final sys = system?.trim() ?? '';
-    if (sys.isNotEmpty) sections.add('[系统]\n$sys');
+    if (sys.isNotEmpty) sections.add('[系统]\n${escapeRoleHeaders(sys)}');
     var hasUser = false;
     for (final m in messages) {
       if (m.role == MainChatMessageRole.tool) {
@@ -443,7 +442,7 @@ class MainChatAccountRoleAdapter {
         MainChatMessageRole.assistant => '助手',
         MainChatMessageRole.tool => '工具', // 上方已拒,不可达
       };
-      sections.add('[$tag]\n${texts.join('\n')}');
+      sections.add('[$tag]\n${escapeRoleHeaders(texts.join('\n'))}');
     }
     if (!hasUser) {
       throw const MainChatAccountRoleException('prompt_no_user_turn');
@@ -453,6 +452,18 @@ class MainChatAccountRoleAdapter {
       throw const MainChatAccountRoleException('prompt_too_long');
     }
     return prompt;
+  }
+
+  /// 转义消息正文里形似角色段头([系统]/[用户]/[助手]/[工具] 或
+  /// system:/user: 等行首)的行,防正文伪造系统段。loopback 扁平化
+  /// 同口径(account_loopback_server.escapeRoleHeaders)。
+  static String escapeRoleHeaders(String text) {
+    final header = RegExp(
+      r'^(\s*)(\[(?:system|developer|user|assistant|系统|用户|助手|工具)\]|(?:system|developer|user|assistant)\s*:)',
+      caseSensitive: false,
+      multiLine: true,
+    );
+    return text.replaceAllMapped(header, (m) => '${m.group(1)}\\${m.group(2)}');
   }
 
   Future<List<AccountRecord>> _load() async {
@@ -534,9 +545,7 @@ class MainChatAccountRoleAdapter {
           ? apiDescriptor != null
           : cliDescriptor != null;
       throw MainChatAccountRoleException(
-        present
-            ? '${parsed.channelName}_chat_not_wired'
-            : 'role_not_found',
+        present ? '${parsed.channelName}_chat_not_wired' : 'role_not_found',
       );
     }
     final channel = AccountChannel.values
@@ -583,8 +592,7 @@ class MainChatAccountRoleAdapter {
       );
     } on AccountGateClosedException catch (e) {
       throw MainChatAccountRoleException(
-        channel == AccountChannel.custom &&
-                AccountChannelGate.allows(channel)
+        channel == AccountChannel.custom && AccountChannelGate.allows(channel)
             ? 'custom_origin_not_opted_in'
             : 'gate_closed',
         mayRetry: true,
@@ -610,9 +618,9 @@ class MainChatAccountRoleAdapter {
 
     // 3) selectable 全查 + 同渠道全成员 resolve(停轮不绕):
     // 只发选定账号,resolve 选到兄号释放并拒绝,不改道。
-    final members = AccountRegistry.fromAccounts(
-      accounts,
-    ).where((m) => m.channel == channel).toList();
+    final members = AccountRegistry.fromAccounts(accounts)
+        .where((m) => m.channel == channel)
+        .toList();
     final member = members.where((m) => m.id == account.id).firstOrNull;
     if (member == null) {
       throw const MainChatAccountRoleException('role_not_found');
@@ -725,6 +733,15 @@ class MainChatAccountRoleAdapter {
   static MainChatAccountRoleException _mapError(
     Object e, {
     OutboxState? outboxState,
+  }) => mapDispatchError(e, outboxState: outboxState);
+
+  /// 同 [_mapError],公开供桥接/测试复用同一映射口径。
+  /// 残差:outbox tombstone 淘汰(maxEntries)后同键重发可能再次
+  /// 派发——淘汰策略归 orchestrator 切片,本层只如实映射错误码,
+  /// 不在此假装已防住。
+  static MainChatAccountRoleException mapDispatchError(
+    Object e, {
+    OutboxState? outboxState,
   }) {
     if (e is MainChatAccountRoleException) return e;
     if (e is OutboxNotResentException) {
@@ -788,6 +805,65 @@ class MainChatAccountRoleAdapter {
         detail: _detail(e),
       );
     }
+    // OUTBOX_* 全映射(StateError/ArgumentError/FormatException
+    // 三种载体):冲突/已接受/未知键/不重发一律 mayRetry=false
+    // (结局可能已提交,重发即双发);满/键格式问题确知未提交,
+    // mayRetry=true;损坏/落盘失败状态不明,false。
+    final rawMessage = switch (e) {
+      StateError(:final message) => message,
+      ArgumentError(:final message) => '$message',
+      FormatException(:final message) => message,
+      _ => null,
+    };
+    if (rawMessage != null) {
+      final m = rawMessage;
+      const outboxMap = <String, (String, bool)>{
+        'OUTBOX_KEY_CONFLICT': ('idempotency_key_conflict', false),
+        'OUTBOX_NOT_RESENT': ('already_submitted_no_resend', false),
+        'OUTBOX_ACCEPTED_AFTER_NO_REPLY': (
+          'already_submitted_no_resend',
+          false,
+        ),
+        'OUTBOX_ACCEPTED_BEFORE_DISPATCH': (
+          'already_submitted_no_resend',
+          false,
+        ),
+        'OUTBOX_ACCEPTED_IRREVERSIBLE': ('already_submitted_no_resend', false),
+        'OUTBOX_NO_REPLY_BEFORE_DISPATCH': (
+          'already_submitted_no_resend',
+          false,
+        ),
+        'OUTBOX_UNKNOWN_KEY': ('outbox_unknown_key', false),
+        'OUTBOX_CORRUPT': ('outbox_corrupt', false),
+        'OUTBOX_SCHEMA_INVALID': ('outbox_schema_invalid', false),
+        'OUTBOX_PERSIST_FAILED': ('outbox_persist_failed', false),
+        'OUTBOX_FULL': ('outbox_full', true),
+        'OUTBOX_KEY_INVALID': ('outbox_key_invalid', true),
+        'OUTBOX_KEY_PREFIX_REQUIRED': ('outbox_key_prefix_required', true),
+      };
+      for (final entry in outboxMap.entries) {
+        if (m.startsWith(entry.key)) {
+          return MainChatAccountRoleException(
+            entry.value.$1,
+            outcome: outcome ?? outboxState?.name,
+            partialText: partialText,
+            mayRetry: entry.value.$2,
+            detail: _detail(e),
+          );
+        }
+      }
+      // 未知 OUTBOX_* 前缀:保码(小写)上抛,默认不许重发。
+      final outboxPrefix = RegExp(r'^OUTBOX_[A-Z0-9_]+').firstMatch(m);
+      if (outboxPrefix != null) {
+        return MainChatAccountRoleException(
+          outboxPrefix.group(0)!.toLowerCase(),
+          outcome: outcome ?? outboxState?.name,
+          partialText: partialText,
+          mayRetry: false,
+          detail: _detail(e),
+        );
+      }
+    }
     if (e is StateError) {
       final m = e.message;
       const passthrough = <String, String>{
@@ -798,7 +874,6 @@ class MainChatAccountRoleAdapter {
         'ACCOUNT_NOT_FOUND': 'role_not_found',
         'PROVIDER_MANUAL_ONLY': 'channel_not_wired',
         'PROVIDER_ON_ACCEPTED_UNSUPPORTED': 'channel_not_wired',
-        'OUTBOX_KEY_CONFLICT': 'idempotency_key_conflict',
         'DISPATCH_QUOTA_SNAPSHOT_STALE': 'account_not_selectable',
         'DISPATCH_CHANNEL_PLACEHOLDER_BUSY': 'account_not_selectable',
         'DISPATCH_STOP_ROUND': 'account_not_selectable',

@@ -1474,7 +1474,18 @@ abstract final class XiaodouSender {
       throw XiaodouSendException('小豆 prompt 为空或超长,拒绝发送',
           outcome: TurnOutcome.notSubmitted);
     }
-    ChannelFlow.requireVerifiedSend(account);
+    final guardBlock = ChannelFlow.sendOnceGuardBlock(
+        account, DateTime.now().millisecondsSinceEpoch);
+    if (guardBlock != null) {
+      throw XiaodouSendException(guardBlock.message,
+          outcome: TurnOutcome.notSubmitted, kind: guardBlock.kind);
+    }
+    try {
+      ChannelFlow.requireVerifiedSend(account);
+    } on ChannelSendException catch (e) {
+      throw XiaodouSendException(e.message,
+          outcome: TurnOutcome.notSubmitted, kind: e.kind);
+    }
     // 门 epoch:注入 transport 与生产原生桥同查,直调 sendOnce
     // 不得绕门(无 Zone epoch 时捕获当前 epoch 逐阶段复查)。
     final epoch0 = Zone.current[#accountGateEpoch] as int? ?? AccountChannelGate.epoch;

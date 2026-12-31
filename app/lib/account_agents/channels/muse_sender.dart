@@ -1252,20 +1252,23 @@ abstract final class MuseSender {
     // 直调 sendOnce 同样守抗风控硬线,不因绕过 sendWithAntiBan
     // 选号而放行:渠道/verified/额度未知·过期·来源伪造·>=85/
     // 代理未接线/UA 注入形态/prompt 与 nodeId 畸形一律未提交拒发。
-    MuseSendException refuse(String m) =>
-        MuseSendException(m, outcome: TurnOutcome.notSubmitted);
+    MuseSendException refuse(String m,
+            [ChannelErrorKind kind = ChannelErrorKind.unknown]) =>
+        MuseSendException(m, outcome: TurnOutcome.notSubmitted, kind: kind);
     if (account.channel != AccountChannel.muse) {
       throw refuse('Muse 渠道账号不匹配,拒绝发送');
     }
-    ChannelFlow.requireVerifiedSend(account);
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (account.quotaUsedPercent == null ||
-        account.quotaStale(nowMs) ||
-        !AntiBanPolicy.validQuotaSource(account)) {
-      throw refuse('Muse 额度未知/过期,加严拒发保号(先确认额度已用 <85%)');
+    // 共享硬线:needsAuth/未启用/未确认风险/冷却/额度未知·
+    // 过期·来源不符/>=100,muse >=85 加严,未提交拒发。
+    final guardBlock = ChannelFlow.sendOnceGuardBlock(
+        account, DateTime.now().millisecondsSinceEpoch);
+    if (guardBlock != null) {
+      throw refuse(guardBlock.message, guardBlock.kind);
     }
-    if (account.quotaUsedPercent! >= AntiBanPolicy.quotaWarnPercent) {
-      throw refuse('Muse 额度已用 >=85%,加严拒发保号');
+    try {
+      ChannelFlow.requireVerifiedSend(account);
+    } on ChannelSendException catch (e) {
+      throw refuse(e.message, e.kind);
     }
     if (account.hasProxy || (account.proxyUrl != null && account.proxyUrl!.isNotEmpty)) {
       throw refuse('代理尚未接线:拒绝直连发送防出口泄漏');

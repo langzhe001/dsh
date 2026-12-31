@@ -67,12 +67,15 @@ const _roleReasonLabels = <String, String>{
   'not_authenticated': '未登录确认',
   'risk_not_acknowledged': '未确认封号风险',
   'quota_exhausted': '额度已达停号线',
+  'quota_at_or_over_warn': '额度已达警告线(该渠道达警告线即停选)',
   'cooldown': '冷却停号中',
   'busy': '忙碌/发送间隔未到',
   'channel_quarantined': '渠道隔离中',
   'custom_origin_not_opted_in': '自定义站点未逐 origin 开启',
   'account_not_selectable': '账号当前不可选',
   'no_selectable_roles': '没有可选账号角色',
+  'start_superseded': '开启已被关闭操作取代',
+  'non_local_backend': '当前为远程引擎,账号渠道桥只能注册在本机引擎',
 };
 
 String _humanizeRoleReason(String raw) =>

@@ -54,11 +54,38 @@ typedef AccountLoopbackHandler = FutureOr<String> Function(
   String prompt,
 );
 
+/// Richer handler form carrying the per-request nonce ([requestId]:
+/// `Idempotency-Key`/`X-Request-Id` header, or body `idempotency_key` /
+/// `request_id` / `metadata.request_id`), when the engine sent one.
+/// The bridge keys outbox idempotency on it so an engine retry of the
+/// same turn replays instead of double-submitting; without a nonce the
+/// bridge falls back to a per-process turn counter (distinct turns stay
+/// distinct, but a nonce-less retry cannot be told from a new turn —
+/// documented residual).
+typedef AccountLoopbackRequestHandler = FutureOr<String> Function(
+  AccountLoopbackRequestContext context,
+);
+
+class AccountLoopbackRequestContext {
+  const AccountLoopbackRequestContext({
+    required this.roleId,
+    required this.prompt,
+    this.requestId,
+  });
+
+  final String roleId;
+  final String prompt;
+
+  /// Engine-supplied per-request nonce, sanitised (printable, <=256
+  /// chars); null when the request carried none.
+  final String? requestId;
+}
+
 /// Supplies the roles currently on offer, consulted fresh on every
 /// request (both for `GET /v1/models` and to validate `model`), so
 /// roles can appear/disappear without restarting the server.
-typedef AccountLoopbackCatalog = FutureOr<List<AccountLoopbackModel>>
-    Function();
+typedef AccountLoopbackCatalog =
+    FutureOr<List<AccountLoopbackModel>> Function();
 
 /// Per-request permission check. Returning `false` — or throwing —
 /// denies the request. When omitted, every request is denied.
@@ -71,6 +98,8 @@ class AccountLoopbackModel {
     required this.id,
     this.ownedBy = 'account-agents',
     this.created,
+    this.selectable = true,
+    this.unavailableReason,
   });
 
   /// Role id, e.g. `muse` or `xiaodou`. Must be non-empty to be listed.
@@ -81,6 +110,16 @@ class AccountLoopbackModel {
 
   /// OpenAI `created` epoch seconds; defaults to the server clock.
   final int? created;
+
+  /// False for a known role that cannot currently serve (disabled,
+  /// quota, gate, ...). Such roles are omitted from `GET /v1/models`
+  /// but a send naming one gets a granular 409 (see
+  /// [unavailableReason]) instead of a misleading 404; 404 is reserved
+  /// for roles the catalog has never heard of.
+  final bool selectable;
+
+  /// Machine-readable reason when [selectable] is false.
+  final String? unavailableReason;
 
   Map<String, Object?> toJson({required int fallbackCreated}) {
     return <String, Object?>{
@@ -96,10 +135,13 @@ class AccountLoopbackModel {
       other is AccountLoopbackModel &&
       other.id == id &&
       other.ownedBy == ownedBy &&
-      other.created == created;
+      other.created == created &&
+      other.selectable == selectable &&
+      other.unavailableReason == unavailableReason;
 
   @override
-  int get hashCode => Object.hash(id, ownedBy, created);
+  int get hashCode =>
+      Object.hash(id, ownedBy, created, selectable, unavailableReason);
 
   @override
   String toString() => 'AccountLoopbackModel($id)';
@@ -147,8 +189,8 @@ class AccountLoopbackResponse {
     required this.statusCode,
     required Map<String, String> headers,
     required List<int> bodyBytes,
-  })  : headers = Map<String, String>.unmodifiable(headers),
-        bodyBytes = Uint8List.fromList(bodyBytes);
+  }) : headers = Map<String, String>.unmodifiable(headers),
+       bodyBytes = Uint8List.fromList(bodyBytes);
 
   factory AccountLoopbackResponse.json(
     int statusCode,
@@ -176,18 +218,14 @@ class AccountLoopbackResponse {
     String? param,
     Map<String, String> headers = const <String, String>{},
   }) {
-    return AccountLoopbackResponse.json(
-      statusCode,
-      <String, Object?>{
-        'error': <String, Object?>{
-          'message': message,
-          'type': type,
-          'param': param,
-          'code': code,
-        },
+    return AccountLoopbackResponse.json(statusCode, <String, Object?>{
+      'error': <String, Object?>{
+        'message': message,
+        'type': type,
+        'param': param,
+        'code': code,
       },
-      headers: headers,
-    );
+    }, headers: headers);
   }
 
   final int statusCode;
@@ -214,20 +252,23 @@ class AccountLoopbackHandlerException implements Exception {
 class AccountLoopbackServer {
   AccountLoopbackServer({
     required String bearerToken,
-    required AccountLoopbackHandler handler,
+    AccountLoopbackHandler? handler,
+    AccountLoopbackRequestHandler? requestHandler,
     required AccountLoopbackCatalog catalog,
     AccountLoopbackGate? gate,
     this.maxBodyBytes = defaultMaxBodyBytes,
     this.bodyReadTimeout = const Duration(seconds: 30),
     this.handlerTimeout,
+    this.totalTimeout = const Duration(minutes: 10),
     DateTime Function()? now,
     String Function()? idGenerator,
-  })  : _bearerToken = bearerToken,
-        _handler = handler,
-        _catalog = catalog,
-        _gate = gate ?? _denyAll,
-        _now = now ?? DateTime.now,
-        _idGenerator = idGenerator {
+  }) : _bearerToken = bearerToken,
+       _handler = handler,
+       _requestHandler = requestHandler,
+       _catalog = catalog,
+       _gate = gate ?? _denyAll,
+       _now = now ?? DateTime.now,
+       _idGenerator = idGenerator {
     if (bearerToken.isEmpty ||
         bearerToken.contains(RegExp(r'\s')) ||
         bearerToken.codeUnits.any((unit) => unit < 0x20 || unit == 0x7f)) {
@@ -247,6 +288,16 @@ class AccountLoopbackServer {
         'must be positive or null',
       );
     }
+    if (handler == null && requestHandler == null) {
+      throw ArgumentError('handler or requestHandler is required');
+    }
+    if (totalTimeout != null && totalTimeout! <= Duration.zero) {
+      throw ArgumentError.value(
+        totalTimeout,
+        'totalTimeout',
+        'must be positive or null',
+      );
+    }
     if (handlerTimeout != null && handlerTimeout! <= Duration.zero) {
       throw ArgumentError.value(
         handlerTimeout,
@@ -260,29 +311,33 @@ class AccountLoopbackServer {
   /// ids, consulted fresh on every request like [AccountLoopbackCatalog].
   AccountLoopbackServer.withRoleIds({
     required String bearerToken,
-    required AccountLoopbackHandler handler,
+    AccountLoopbackHandler? handler,
+    AccountLoopbackRequestHandler? requestHandler,
     required FutureOr<List<String>> Function() roleIds,
     String ownedBy = 'account-agents',
     AccountLoopbackGate? gate,
     int maxBodyBytes = defaultMaxBodyBytes,
     Duration? bodyReadTimeout = const Duration(seconds: 30),
     Duration? handlerTimeout,
+    Duration? totalTimeout = const Duration(minutes: 10),
     DateTime Function()? now,
     String Function()? idGenerator,
   }) : this(
-          bearerToken: bearerToken,
-          handler: handler,
-          catalog: () async => <AccountLoopbackModel>[
-            for (final id in await roleIds())
-              AccountLoopbackModel(id: id, ownedBy: ownedBy),
-          ],
-          gate: gate,
-          maxBodyBytes: maxBodyBytes,
-          bodyReadTimeout: bodyReadTimeout,
-          handlerTimeout: handlerTimeout,
-          now: now,
-          idGenerator: idGenerator,
-        );
+         bearerToken: bearerToken,
+         handler: handler,
+         requestHandler: requestHandler,
+         catalog: () async => <AccountLoopbackModel>[
+           for (final id in await roleIds())
+             AccountLoopbackModel(id: id, ownedBy: ownedBy),
+         ],
+         gate: gate,
+         maxBodyBytes: maxBodyBytes,
+         bodyReadTimeout: bodyReadTimeout,
+         handlerTimeout: handlerTimeout,
+         totalTimeout: totalTimeout,
+         now: now,
+         idGenerator: idGenerator,
+       );
 
   /// Default request-body cap: 1 MiB, ample for a flattened prompt
   /// history while bounding what an unauthenticated peer can make us
@@ -302,7 +357,8 @@ class AccountLoopbackServer {
   static bool _denyAll() => false;
 
   final String _bearerToken;
-  final AccountLoopbackHandler _handler;
+  final AccountLoopbackHandler? _handler;
+  final AccountLoopbackRequestHandler? _requestHandler;
   final AccountLoopbackCatalog _catalog;
   final AccountLoopbackGate _gate;
   final DateTime Function() _now;
@@ -320,6 +376,13 @@ class AccountLoopbackServer {
   /// cancelling account-channel work is the handler's own concern.
   /// `null` (default) waits as long as the channel takes.
   final Duration? handlerTimeout;
+
+  /// Total per-request deadline (auth/gate/catalog/body/handler),
+  /// enforced in [handle]; expiry is `504 handler_timeout`. The
+  /// handler keeps running past it — a retry carrying the same
+  /// request nonce replays from the bridge cache/outbox instead of
+  /// double-submitting. `null` disables (not recommended).
+  final Duration? totalTimeout;
 
   HttpServer? _server;
   StreamSubscription<HttpRequest>? _subscription;
@@ -406,7 +469,26 @@ class AccountLoopbackServer {
   /// loopback peer, bearer auth, the per-request gate, routing, body
   /// cap, and tools/images rejection. The socket layer is a shell
   /// around this; tests can drive it directly without binding a port.
-  Future<AccountLoopbackResponse> handle(
+  Future<AccountLoopbackResponse> handle(AccountLoopbackRequest request) async {
+    final deadline = totalTimeout;
+    if (deadline == null) return _handle(request);
+    try {
+      return await _handle(request).timeout(deadline);
+    } on TimeoutException {
+      return _error(
+        504,
+        message: 'The account channel did not answer in time.',
+        type: 'server_error',
+        code: 'handler_timeout',
+      );
+    }
+  }
+
+  /// Loopback-peer + bearer + gate check, shared by [handle] and by
+  /// the socket layer, which runs it BEFORE reading the request body
+  /// so an unauthenticated/gate-closed peer cannot make us buffer.
+  /// Null means allowed.
+  Future<AccountLoopbackResponse?> _precheck(
     AccountLoopbackRequest request,
   ) async {
     if (!request.remoteIsLoopback) {
@@ -440,6 +522,14 @@ class AccountLoopbackServer {
         code: 'gate_denied',
       );
     }
+    return null;
+  }
+
+  Future<AccountLoopbackResponse> _handle(
+    AccountLoopbackRequest request,
+  ) async {
+    final denied = await _precheck(request);
+    if (denied != null) return denied;
 
     var path = request.uri.path;
     while (path.length > 1 && path.endsWith('/')) {
@@ -480,13 +570,179 @@ class AccountLoopbackServer {
     return diff == 0;
   }
 
+  /// Escapes lines inside message text that look like flattened role
+  /// segment headers (`[system]`, `[用户]`, `user:` ... at line start),
+  /// so user/assistant content cannot forge a system segment in the
+  /// flattened prompt the account channel receives.
+  static String escapeRoleHeaders(String text) {
+    final header = RegExp(
+      r'^(\s*)(\[(?:system|developer|user|assistant|系统|用户|助手|工具)\]|(?:system|developer|user|assistant)\s*:)',
+      caseSensitive: false,
+      multiLine: true,
+    );
+    return text.replaceAllMapped(header, (m) => '${m.group(1)}\\${m.group(2)}');
+  }
+
+  /// Whitelist: handler/catalog machine code -> HTTP status. Codes not
+  /// listed here are never surfaced to the client (generic 502), and
+  /// exception detail text is never surfaced at all.
+  static int? httpStatusForCode(String code) {
+    if (code.startsWith('outbox_')) {
+      return switch (code) {
+        'outbox_corrupt' ||
+        'outbox_schema_invalid' ||
+        'outbox_persist_failed' ||
+        'outbox_full' ||
+        'outbox_unavailable' => 503,
+        _ => 409,
+      };
+    }
+    return _codeStatuses[code];
+  }
+
+  static const Map<String, int> _codeStatuses = <String, int>{
+    // Needs a human / state conflict: retrying unchanged will not help.
+    'approval_required': 409,
+    'account_unknown_outcome': 409,
+    'unknown_outcome': 409,
+    'already_submitted_no_resend': 409,
+    'already_submitted': 409,
+    'idempotency_key_conflict': 409,
+    'account_not_selectable': 409,
+    'role_not_selectable': 409,
+    'channel_not_wired': 409,
+    'api_chat_not_wired': 409,
+    'cli_chat_not_wired': 409,
+    'api_channel_disabled': 409,
+    'cli_channel_disabled': 409,
+    'account_disabled': 409,
+    'needs_auth': 409,
+    'not_authenticated': 409,
+    'auth_not_verified': 409,
+    'account_auth_required': 409,
+    'account_captcha_required': 409,
+    'account_risk_control': 409,
+    'account_banned': 409,
+    'risk_not_acknowledged': 409,
+    'proxy_not_wired': 409,
+    'custom_origin_not_opted_in': 409,
+    'quota_unknown': 409,
+    'role_account_mismatch': 409,
+    'no_selectable_roles': 409,
+    'start_superseded': 409,
+    // Throttling / quota: back off, then retry.
+    'account_rate_limited': 429,
+    'account_quota_exhausted': 429,
+    'quota_exhausted': 429,
+    'quota_at_or_over_warn': 429,
+    'cooldown': 429,
+    'busy': 429,
+    'account_busy': 429,
+    'channel_quarantined': 429,
+    // Client request problems.
+    'prompt_too_long': 413,
+    'prompt_no_user_turn': 400,
+    'empty_message': 400,
+    'unsupported_content': 400,
+    'idempotency_key_required': 400,
+    'role_id_invalid': 400,
+    'role_not_found': 404,
+    'model_not_found': 404,
+    'gate_closed': 403,
+    // Upstream / local infrastructure.
+    'executor_not_ready': 503,
+    'quota_sync_failed': 503,
+    'store_not_configured': 503,
+    'non_local_backend': 503,
+    'account_network_error': 502,
+    'account_protocol_changed': 502,
+  };
+
+  /// Maps a handler exception to a whitelisted-code response, or null
+  /// for the generic handler_error. Reads only a String `code`
+  /// property (MainChatAccountRoleException shape) — never `detail`,
+  /// `message`, or `toString()`, which may carry internals. For
+  /// `account_not_selectable` the granular reason in `detail` is
+  /// surfaced as the code when it is itself whitelisted.
+  AccountLoopbackResponse? _mappedHandlerError(Object e) {
+    String? code;
+    String? detail;
+    try {
+      final v = (e as dynamic).code;
+      if (v is String) code = v;
+    } catch (_) {}
+    if (code == null) return null;
+    if (code == 'account_not_selectable') {
+      try {
+        final v = (e as dynamic).detail;
+        if (v is String) detail = v;
+      } catch (_) {}
+      if (detail != null && httpStatusForCode(detail) != null) code = detail;
+    }
+    final status = httpStatusForCode(code);
+    if (status == null) return null;
+    return _error(
+      status,
+      message: switch (status) {
+        429 => 'The account channel is throttled or out of quota.',
+        413 => 'The prompt is too long for the account channel.',
+        403 => 'The account-channel gate is closed.',
+        404 => 'The requested model (role) is not available.',
+        400 => 'The request cannot be served by an account-channel role.',
+        503 => 'The account channel is temporarily unavailable.',
+        502 => 'The account channel failed to produce a response.',
+        _ => 'The account channel cannot serve this request now.',
+      },
+      type: switch (status) {
+        429 => 'rate_limit_error',
+        403 => 'permission_error',
+        400 || 404 || 413 => 'invalid_request_error',
+        _ => 'server_error',
+      },
+      code: code,
+    );
+  }
+
+  /// Per-request nonce from header or body, sanitised. The engine's
+  /// own request/idempotency id is what lets a retry replay instead
+  /// of double-submitting; anything unusable is treated as absent.
+  static String? _requestNonce(
+    AccountLoopbackRequest request,
+    Map<String, dynamic> root,
+  ) {
+    String? clean(Object? v) {
+      if (v is! String) return null;
+      final t = v.trim();
+      if (t.isEmpty || t.length > 256) return null;
+      if (t.codeUnits.any((u) => u < 0x21 || u == 0x7f)) return null;
+      return t;
+    }
+
+    final fromHeader =
+        clean(request.header('idempotency-key')) ??
+        clean(request.header('x-idempotency-key')) ??
+        clean(request.header('x-request-id'));
+    if (fromHeader != null) return fromHeader;
+    final fromBody =
+        clean(root['idempotency_key']) ?? clean(root['request_id']);
+    if (fromBody != null) return fromBody;
+    final metadata = root['metadata'];
+    if (metadata is Map) {
+      return clean(metadata['request_id']) ??
+          clean(metadata['idempotency_key']);
+    }
+    return null;
+  }
+
   bool _isAuthorized(AccountLoopbackRequest request) {
     final header = request.header('authorization') ?? '';
     final separator = header.indexOf(' ');
-    final scheme =
-        separator < 0 ? '' : header.substring(0, separator).toLowerCase();
-    final presented =
-        separator < 0 ? '' : header.substring(separator + 1).trim();
+    final scheme = separator < 0
+        ? ''
+        : header.substring(0, separator).toLowerCase();
+    final presented = separator < 0
+        ? ''
+        : header.substring(separator + 1).trim();
     // Compare even when the scheme is wrong, so the token check is
     // not short-circuited into a timing signal.
     final tokenMatches = constantTimeEquals(presented, _bearerToken);
@@ -501,7 +757,7 @@ class AccountLoopbackServer {
       'object': 'list',
       'data': <Map<String, Object?>>[
         for (final model in catalog)
-          model.toJson(fallbackCreated: created),
+          if (model.selectable) model.toJson(fallbackCreated: created),
       ],
     });
   }
@@ -568,16 +824,32 @@ class AccountLoopbackServer {
     final parsed = _parseMessages(root['messages']);
     if (parsed.error != null) return parsed.error!;
     final messages = parsed.messages!;
+    // No user turn (assistant/system-only history) is not a request:
+    // dispatching it would make the account channel answer a prompt
+    // nobody asked. Reject before catalog/handler, zero side effects.
+    if (!messages.any((m) => m.role == 'user' && m.text.trim().isNotEmpty)) {
+      return _error(
+        400,
+        message: 'messages must contain a user turn.',
+        type: 'invalid_request_error',
+        code: 'prompt_no_user_turn',
+        param: 'messages',
+      );
+    }
     final prompt = messages.length == 1
         ? messages.single.text
-        : messages.map((m) => '${m.role}: ${m.text}').join('\n\n');
+        : messages
+              .map((m) => '[${m.role}]\n${escapeRoleHeaders(m.text)}')
+              .join('\n\n');
     if (prompt.trim().isEmpty) {
       return _invalid('messages must contain some text.', param: 'messages');
     }
 
     final catalog = await _loadCatalog();
     if (catalog == null) return _catalogError();
-    if (!catalog.any((entry) => entry.id == model)) {
+    final entry = catalog.where((e) => e.id == model).firstOrNull;
+    if (entry == null) {
+      // 404 only for a role the catalog has never heard of.
       return _error(
         404,
         message: 'The requested model (role) is not available.',
@@ -586,10 +858,32 @@ class AccountLoopbackServer {
         param: 'model',
       );
     }
+    if (!entry.selectable) {
+      // Known but currently unselectable: granular reason, not 404.
+      final reason = entry.unavailableReason;
+      final code = (reason != null && httpStatusForCode(reason) != null)
+          ? reason
+          : 'role_not_selectable';
+      return _error(
+        httpStatusForCode(code) ?? 409,
+        message: 'The requested model (role) is not currently available.',
+        type: 'invalid_request_error',
+        code: code,
+        param: 'model',
+      );
+    }
 
     final String answer;
     try {
-      final pending = Future<String>.sync(() => _handler(model, prompt));
+      final context = AccountLoopbackRequestContext(
+        roleId: model,
+        prompt: prompt,
+        requestId: _requestNonce(request, root),
+      );
+      final rich = _requestHandler;
+      final pending = Future<String>.sync(
+        () => rich != null ? rich(context) : _handler!(model, prompt),
+      );
       final timeout = handlerTimeout;
       answer = timeout == null ? await pending : await pending.timeout(timeout);
     } on TimeoutException {
@@ -601,9 +895,9 @@ class AccountLoopbackServer {
       );
     } on AccountLoopbackHandlerException catch (e) {
       return _error(409, message: e.message, type: 'server_error', code: e.code);
-    } catch (_) {
-      // Generic on purpose: the exception may embed credentials or
-      // channel internals and must not reach the client or any log.
+    } catch (e) {
+      final mapped = _mappedHandlerError(e);
+      if (mapped != null) return mapped;
       return _error(
         502,
         message: 'The account channel failed to produce a response.',
@@ -623,10 +917,7 @@ class AccountLoopbackServer {
       'choices': <Map<String, Object?>>[
         <String, Object?>{
           'index': 0,
-          'message': <String, Object?>{
-            'role': 'assistant',
-            'content': answer,
-          },
+          'message': <String, Object?>{'role': 'assistant', 'content': answer},
           'finish_reason': 'stop',
         },
       ],
@@ -669,10 +960,7 @@ class AccountLoopbackServer {
 
     final body = StringBuffer()
       ..write(
-        'data: ${jsonEncode(chunk(<String, Object?>{
-              'role': 'assistant',
-              'content': answer,
-            }, null))}\n\n',
+        'data: ${jsonEncode(chunk(<String, Object?>{'role': 'assistant', 'content': answer}, null))}\n\n',
       )
       ..write(
         'data: ${jsonEncode(chunk(const <String, Object?>{}, 'stop'))}\n\n',
@@ -876,21 +1164,27 @@ class AccountLoopbackServer {
         );
         return;
       }
-      final headers = <String, String>{};
-      httpRequest.headers.forEach((name, values) {
-        headers[name] = values.join(', ');
-      });
       final response = await handle(
         AccountLoopbackRequest(
           method: httpRequest.method,
           uri: httpRequest.uri,
-          headers: headers,
+          headers: headers0,
           bodyBytes: body,
           remoteIsLoopback:
               httpRequest.connectionInfo?.remoteAddress.isLoopback ?? false,
         ),
       );
       await _writeQuietly(httpRequest.response, response);
+    } on TimeoutException {
+      await _writeQuietly(
+        httpRequest.response,
+        _error(
+          504,
+          message: 'The account channel did not answer in time.',
+          type: 'server_error',
+          code: 'handler_timeout',
+        ),
+      );
     } catch (_) {
       await _writeQuietly(
         httpRequest.response,
@@ -915,7 +1209,15 @@ class AccountLoopbackServer {
     Stream<List<int>> stream = httpRequest;
     final timeout = bodyReadTimeout;
     if (timeout != null) stream = stream.timeout(timeout);
+    // Total deadline for the whole body, not just idle gaps: a peer
+    // trickling one byte per idle window still gets cut off.
+    final totalDeadline = totalTimeout;
+    if (totalDeadline != null) stream = stream.timeout(totalDeadline);
+    final stopwatch = Stopwatch()..start();
     await for (final chunk in stream) {
+      if (totalDeadline != null && stopwatch.elapsed > totalDeadline) {
+        throw TimeoutException('request body deadline exceeded');
+      }
       total += chunk.length;
       if (total > maxBodyBytes) return null;
       builder.add(chunk);

@@ -132,7 +132,8 @@ void main() {
     expect(await q.enqueue(r), isTrue);
     // 未注册 opt-in:自称不作数
     expect(await q.tryAutoApprove('auto1', nowMs: realNow), ApprovalOutcome.invalid);
-    ApprovalQueue.registerAutoApproveTool('read_file');
+    await ApprovalQueue.setAuditConsent(true);
+    await ApprovalQueue.registerAutoApproveTool('read_file');
     expect(await q.tryAutoApprove('auto1', nowMs: realNow), ApprovalOutcome.approved);
     ApprovalQueue.unregisterAutoApproveTool('read_file');
   });

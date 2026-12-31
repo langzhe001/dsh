@@ -3,7 +3,8 @@
 // and the room pages show is worked out here from what [HiveWatch] brings, now or at
 // an earlier moment, so playing the last hour again needs nothing more than a time.
 
-import '../account_agents/mainchat/account_route_registration.dart' show filterHiveDefaults, hiveBypassModeFor;
+import '../account_agents/mainchat/account_route_registration.dart'
+    show filterHiveDefaults, guardedHiveSeatMode, hiveBypassModeFor, isAccountSeat;
 import 'dart:async';
 
 import 'package:dsh_client/dsh_client.dart';
@@ -79,7 +80,9 @@ final _hiveDefaultsProvider = Provider.autoDispose.family<void, _HiveHostClient>
     }
   }
   if (!allLoaded) return;
-  unawaited(ref.read(hiveWatchProvider(target.client)).keepDefaults(filterHiveDefaults(defaults)).then((_) {}, onError: (Object _) {}));
+  // Account seats (by agent id OR picked account model) never get
+  // global defaults: no mode/effort knob exists behind the channel.
+  unawaited(ref.read(hiveWatchProvider(target.client)).keepDefaults(filterHiveDefaults(defaults, modelOf: (d) => d.model)).then((_) {}, onError: (Object _) {}));
 });
 
 /// Keeps this phone's cross-device [HiveNode] bridge alive while connected to a paired
@@ -1234,6 +1237,30 @@ final hiveProvider = Provider.autoDispose<HiveModel>((ref) {
   return model;
 });
 
+/// Account seats (agent id, model, or route says so) carry no
+/// permission mode or effort: strip both before the spec reaches the
+/// Host, so a bypass/default mode can never attach to a web-account
+/// channel seat seated on a generic backend.
+List<RoomMemberSpec>? _guardedMembers(List<RoomMemberSpec>? members) {
+  if (members == null) return null;
+  return [
+    for (final m in members)
+      if (isAccountSeat(agentId: m.agent, model: m.model))
+        RoomMemberSpec(
+          agent: m.agent,
+          name: m.name,
+          cwd: m.cwd,
+          mode: guardedHiveSeatMode(m.agent, m.mode, model: m.model),
+          model: m.model,
+          effort: null,
+          first: m.first,
+          session: m.session,
+        )
+      else
+        m,
+  ];
+}
+
 /// Opens a Hive room on [source] with structured multi-instance [members] (or legacy [agents]).
 Future<String> openHiveRoom(
   HiveSource source, {
@@ -1251,12 +1278,15 @@ Future<String> openHiveRoom(
   if (watch == null) throw const DshClosedException('room host is not connected');
   return watch.openRoom(
     text: text,
-    members: members,
+    members: _guardedMembers(members),
     agents: agents,
     title: title,
     cwd: cwd,
     folders: folders,
-    modes: modes,
+    modes: {
+      for (final e in modes.entries)
+        if (!isAccountSeat(agentId: e.key)) e.key: e.value,
+    },
     each: each,
     first: first,
   );
@@ -1266,7 +1296,7 @@ Future<String> openHiveRoom(
 Future<List<RoomSeat>> addHiveSeat(HiveRoom room, List<RoomMemberSpec> members) async {
   final watch = room.source.watch;
   if (watch == null) throw const DshClosedException('room host is not connected');
-  return watch.addSeat(room.id, members);
+  return watch.addSeat(room.id, _guardedMembers(members)!);
 }
 
 /// Updates [seatId]'s configuration in [room] (name, model, effort, cwd, mode, agent, session, reset).
@@ -1289,6 +1319,11 @@ Future<HiveSeatConfigResult> configureHiveSeat(
 }) async {
   final watch = room.source.watch;
   if (watch == null) throw const DshClosedException('room host is not connected');
+  final seat = room.view.seats[seatId];
+  final accountSeat = isAccountSeat(
+    agentId: agent ?? seat?.agent,
+    model: model ?? seat?.model,
+  );
   return watch.configureSeat(
     room.id,
     seatId,
@@ -1296,12 +1331,12 @@ Future<HiveSeatConfigResult> configureHiveSeat(
     clearName: clearName,
     model: model,
     clearModel: clearModel,
-    effort: effort,
-    clearEffort: clearEffort,
+    effort: accountSeat ? null : effort,
+    clearEffort: accountSeat ? true : clearEffort,
     cwd: cwd,
     clearCwd: clearCwd,
-    mode: mode,
-    clearMode: clearMode,
+    mode: accountSeat ? null : mode,
+    clearMode: accountSeat ? true : clearMode,
     agent: agent,
     session: session,
     reset: reset,
@@ -1310,7 +1345,12 @@ Future<HiveSeatConfigResult> configureHiveSeat(
 
 /// Changes [seatId]'s permission mode in [room] (persisted in the room log and
 /// applied to its live session). Throws when the room's Host is unreachable.
+/// Account seats (by agent/model/route) have no permission mode: refused.
 Future<void> setHiveSeatMode(HiveRoom room, String seatId, String mode) async {
+  final seat = room.view.seats[seatId];
+  if (seat != null && isAccountSeat(agentId: seat.agent, model: seat.model)) {
+    throw StateError('account seat has no permission mode');
+  }
   final watch = room.source.watch;
   if (watch == null) throw const DshClosedException('room host is not connected');
   await watch.setSeatMode(room.id, seatId, mode);
@@ -1348,6 +1388,11 @@ Future<void> rebindHiveSeat(
 }) async {
   final watch = room.source.watch;
   if (watch == null) throw const DshClosedException('room host is not connected');
+  final seat = room.view.seats[seatId];
+  final accountSeat = isAccountSeat(
+    agentId: agent ?? seat?.agent,
+    model: model ?? seat?.model,
+  );
   await watch.rebindSeat(
     room.id,
     seatId,
@@ -1356,10 +1401,10 @@ Future<void> rebindHiveSeat(
     name: name,
     clearName: clearName,
     cwd: cwd,
-    mode: mode,
+    mode: accountSeat ? null : mode,
     model: model,
     clearModel: clearModel,
-    effort: effort,
+    effort: accountSeat ? null : effort,
     clearEffort: clearEffort,
     reset: reset,
   );
@@ -1428,10 +1473,21 @@ bool hiveSeatSyntheticBypass(HiveRoom room, HiveCell? cell) =>
 /// sits in [room], else on its live session), falling back to answering [ask]
 /// once on older Hosts that predate seat/session mode switching.
 Future<void> allowHiveCellForRoom(HiveRoom? room, HiveSource source, HiveCell cell, HiveAsk ask) async {
-  final bypassMode = hiveBypassModeFor(cell.agent, fallbackMode: agentBypassModeFor(cell.agent));
-  final allowOnce = ask.options.where((o) => o.kind == 'allow-once').firstOrNull?.id;
   final seatId = room?.cells.entries.where((e) => e.key != roomYou && e.value == cell.id).firstOrNull?.key;
-  if (room != null && seatId != null && room.source.watch != null) {
+  final seat = seatId == null ? null : room?.view.seats[seatId];
+  // Judge by seat model/route as well as agent id: a generic-backend
+  // seat on an account model must never escalate to bypass.
+  final bypassMode = hiveBypassModeFor(
+    cell.agent,
+    fallbackMode: agentBypassModeFor(cell.agent),
+    model: cell.model ?? seat?.model,
+  );
+  final accountSeat = isAccountSeat(
+    agentId: seat?.agent ?? cell.agent,
+    model: cell.model ?? seat?.model,
+  );
+  final allowOnce = ask.options.where((o) => o.kind == 'allow-once').firstOrNull?.id;
+  if (room != null && seatId != null && room.source.watch != null && !accountSeat) {
     try {
       if (bypassMode != null) await setHiveSeatMode(room, seatId, bypassMode);
       return;
